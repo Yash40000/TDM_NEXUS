@@ -18,13 +18,28 @@ class GeneratorsTest {
         assertUniqueCards("CREDIT_CARD_VISA", 16, value -> value.startsWith("4"));
         assertUniqueCards("CREDIT_CARD_MC", 16, value -> value.matches("5[1-5].*"));
         assertUniqueCards("CREDIT_CARD_AMEX", 15, value -> value.startsWith("34") || value.startsWith("37"));
+        assertUniqueCards("CREDIT_CARD_DISCOVER", 16, value -> value.startsWith("6011"));
+        assertUniqueCards("CREDIT_CARD_JCB", 16, value -> value.startsWith("35"));
+        assertUniqueCards("CREDIT_CARD_DINERS", 14, value -> value.startsWith("36") || value.startsWith("38"));
+        assertUniqueCards("CREDIT_CARD_UNIONPAY", 16, value -> value.startsWith("62"));
     }
 
     @Test void cardCapacityMatchesEverySupportedNetworkAndRejectsOverflow() {
         assertEquals(100_000_000_000_000L, Generators.cardCapacity("CREDIT_CARD_VISA"));
         assertEquals(50_000_000_000_000L, Generators.cardCapacity("CREDIT_CARD_MC"));
         assertEquals(2_000_000_000_000L, Generators.cardCapacity("CREDIT_CARD_AMEX"));
+        assertEquals(100_000_000_000L, Generators.cardCapacity("CREDIT_CARD_DISCOVER"));
+        assertEquals(10_000_000_000_000L, Generators.cardCapacity("CREDIT_CARD_JCB"));
+        assertEquals(200_000_000_000L, Generators.cardCapacity("CREDIT_CARD_DINERS"));
+        assertEquals(10_000_000_000_000L, Generators.cardCapacity("CREDIT_CARD_UNIONPAY"));
         assertEquals(0L, Generators.cardCapacity("EMAIL"));
+        assertEquals(16, Generators.cardLength("CREDIT_CARD_VISA"));
+        assertEquals(16, Generators.cardLength("CREDIT_CARD_MC"));
+        assertEquals(15, Generators.cardLength("CREDIT_CARD_AMEX"));
+        assertEquals(16, Generators.cardLength("CREDIT_CARD_DISCOVER"));
+        assertEquals(16, Generators.cardLength("CREDIT_CARD_JCB"));
+        assertEquals(14, Generators.cardLength("CREDIT_CARD_DINERS"));
+        assertEquals(16, Generators.cardLength("CREDIT_CARD_UNIONPAY"));
 
         var amex = Generators.of("CREDIT_CARD_AMEX", null, null, 42L, "cards.pan");
         assertThrows(IllegalArgumentException.class,
@@ -99,6 +114,10 @@ class GeneratorsTest {
     @Test void catalogIncludesEnterpriseGeneratorBreadth() {
         assertTrue(Generators.catalog().size() >= 50);
         assertTrue(Generators.catalog().contains("ACCOUNT_NUMBER"));
+        assertTrue(Generators.catalog().contains("CREDIT_CARD_DISCOVER"));
+        assertTrue(Generators.catalog().contains("CREDIT_CARD_JCB"));
+        assertTrue(Generators.catalog().contains("CREDIT_CARD_DINERS"));
+        assertTrue(Generators.catalog().contains("CREDIT_CARD_UNIONPAY"));
         assertTrue(Generators.catalog().contains("ROUTING_NUMBER_US"));
         assertTrue(Generators.catalog().contains("IPV4"));
         assertTrue(Generators.catalog().contains("JSON_OBJECT"));

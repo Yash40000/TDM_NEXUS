@@ -393,7 +393,9 @@ public class ProvisioningService {
         if ("RUNNING".equals(s) || "PENDING".equals(s) || "CANCEL_REQUESTED".equals(s))
             throw ApiException.bad("Cannot delete a job that is currently " + s + ". Cancel it first.");
         jobs.deleteById(id);
-        audit.log("system", "JOB_DELETED", "id=" + id + " name='" + job.getName() + "'");
+        audit.record(currentActor(), "PROVISION_JOB_DELETED", "PROVISIONING", "provision-job",
+                String.valueOf(id), job.getName(), "SUCCESS", "Deleted provisioning job",
+                "{\"previousStatus\":\"" + jsonSafe(s) + "\"}");
     }
 
     /** Daily auto-purge: remove terminal jobs whose finishedAt exceeds the configured retention window.
@@ -449,6 +451,13 @@ public class ProvisioningService {
             out.put("jobId", jobId); out.put("table", table); out.put("columns", columns);
             out.put("sourceRows", sourceRows); out.put("targetRows", targetRows);
             out.put("inPlace", inPlace); out.put("message", message);
+            audit.record(currentActor(), "PROVISION_SAMPLE_EXPORTED", "PROVISIONING", "provision-job",
+                    String.valueOf(jobId), job.getName(), "SUCCESS", "Exported provisioning sample",
+                    "{\"table\":\"" + jsonSafe(table) + "\",\"limit\":" + max
+                            + ",\"columnCount\":" + columns.size()
+                            + ",\"sourceRowCount\":" + sourceRows.size()
+                            + ",\"targetRowCount\":" + targetRows.size()
+                            + ",\"inPlace\":" + inPlace + "}");
             return out;
         } catch (ApiException e) { throw e; }
         catch (Exception e) { throw ApiException.bad("Sample failed: " + e.getMessage()); }

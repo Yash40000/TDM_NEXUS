@@ -32,6 +32,7 @@ public class EnterpriseSelfServiceController {
     @PostMapping("/orders/{id}/fulfill") public Map<String, Object> fulfill(@PathVariable String id) { return service.fulfill(id); }
     @PostMapping("/orders/{id}/cancel") public Map<String, Object> cancel(@PathVariable String id, @RequestBody EnterpriseSelfServiceService.Comment reason) { return service.cancel(id, reason); }
     @PostMapping("/orders/{id}/comments") public Map<String, Object> comment(@PathVariable String id, @RequestBody EnterpriseSelfServiceService.Comment comment) { return service.comment(id, comment); }
+    @GetMapping("/orders/{id}/execution") public Map<String, Object> execution(@PathVariable String id) { return service.executionStatus(id); }
     @GetMapping("/orders/{id}/runner") public Map<String, Object> runner(@PathVariable String id) { return service.runner(id); }
     @GetMapping("/metrics") public Map<String, Object> metrics() { return service.metrics(); }
 }

@@ -1,5 +1,6 @@
 package io.forgetdm.core.mask;
 
+import io.forgetdm.core.swift.SwiftMtCodec;
 import io.forgetdm.core.temenos.TemenosCodec;
 import io.forgetdm.core.util.Determinism;
 import io.forgetdm.core.util.Luhn;
@@ -149,9 +150,36 @@ public class MaskingEngine {
             case SSN_SPLIT:   return splitDigits(value, param1, param2, ctx, "ssn", true);
             case DATE_SPLIT:  return splitDate(value, param1, param2, ctx);
             case AGE:         return age(value, param1, param2);
+            case SWIFT_MT:    return swiftMt(salt, value);
             case SCRIPT:      throw new IllegalStateException("SCRIPT must be evaluated before null handling");
             default: return value;
         }
+    }
+
+    /**
+     * Structure-preserving masking of a SWIFT MT (FIN) message: mask BICs, accounts, party names and
+     * references in place (deterministically, reusing the field maskers so referential integrity holds
+     * across messages) and repack so the message still validates. Non-SWIFT input passes through.
+     */
+    private String swiftMt(String salt, String value) {
+        if (!SwiftMtCodec.isSwiftMt(value)) return value;
+        SwiftMtCodec.FieldMasker fm = new SwiftMtCodec.FieldMasker() {
+            @Override public String bic(String s, String v) {
+                return maskScalar(MaskFunction.SWIFT_BIC, s, v, null, null, null);
+            }
+            @Override public String account(String s, String v) {
+                boolean iban = v.matches("[A-Z]{2}[0-9]{2}[A-Za-z0-9]{10,30}");
+                return iban ? maskScalar(MaskFunction.IBAN, s, v, null, null, null)
+                            : maskScalar(MaskFunction.BANK_ACCOUNT, s, v, "FORMAT_PRESERVE", null, null);
+            }
+            @Override public String name(String s, String v) {
+                return maskScalar(MaskFunction.FULL_NAME, s, v, null, null, null);
+            }
+            @Override public String reference(String s, String v) {
+                return maskScalar(MaskFunction.FORMAT_PRESERVE, s, v, null, null, null);
+            }
+        };
+        return SwiftMtCodec.mask(value, salt, fm);
     }
 
     // ---------- field implementations ----------
@@ -1503,11 +1531,7 @@ public class MaskingEngine {
     /** Wired by the host application (DB-backed script registry). */
     public void setScriptProvider(MaskScriptProvider provider) { this.scriptProvider = provider; }
 
-    // LuaJ Globals are not thread-safe → one sandbox + compiled-chunk cache per thread (partitioned loads).
-    private static final ThreadLocal<org.luaj.vm2.Globals> LUA = ThreadLocal.withInitial(MaskingEngine::luaSandbox);
-    private static final ThreadLocal<java.util.Map<String, org.luaj.vm2.LuaValue>> LUA_CACHE =
-            ThreadLocal.withInitial(java.util.HashMap::new);
-
+    // LuaJ Globals are mutable. Use a fresh sandbox for every execution so script globals cannot leak.
     /** Sandbox: base/string/table/math only — no os, no io, no require, no file loading, no Java access. */
     private static org.luaj.vm2.Globals luaSandbox() {
         org.luaj.vm2.Globals g = new org.luaj.vm2.Globals();
@@ -1535,7 +1559,7 @@ public class MaskingEngine {
     public String checkScriptSyntax(String source) {
         if (source == null || source.isBlank()) return "script is empty";
         try {
-            LUA.get().load(source, "script");
+            luaSandbox().load(source, "script");
             return null;
         } catch (org.luaj.vm2.LuaError e) {
             return e.getMessage();
@@ -1560,16 +1584,9 @@ public class MaskingEngine {
         if (source == null)
             throw new IllegalStateException("Masking script '" + name.trim() + "' not found (or not GLOBAL)");
 
-        String key = name.trim().toLowerCase(Locale.ROOT) + "#" + source.hashCode();
         try {
-            org.luaj.vm2.Globals g = LUA.get();
-            java.util.Map<String, org.luaj.vm2.LuaValue> cache = LUA_CACHE.get();
-            org.luaj.vm2.LuaValue chunk = cache.get(key);
-            if (chunk == null) {
-                if (cache.size() > 64) cache.clear();
-                chunk = g.load(source, "@" + name.trim());
-                cache.put(key, chunk);
-            }
+            org.luaj.vm2.Globals g = luaSandbox();
+            org.luaj.vm2.LuaValue chunk = g.load(source, "@" + name.trim());
             bindScriptGlobals(g, salt, value, param, ctx);
             org.luaj.vm2.LuaValue out = chunk.call();
             return out.isnil() ? null : out.tojstring();

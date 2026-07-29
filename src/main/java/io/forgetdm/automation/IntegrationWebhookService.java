@@ -86,20 +86,29 @@ public class IntegrationWebhookService {
             id = UUID.randomUUID().toString();
             jdbc.update("INSERT INTO integration_endpoints(id,name,kind,url,event_types,secret_env,enabled,created_by,created_at,updated_at) " +
                             "VALUES (?,?,?,?,?,?,?,?,?,?)", id, name, kind, url, events, secretEnv, enabled, actor, ts(now), ts(now));
-            audit.log(actor, "INTEGRATION_ENDPOINT_CREATED", "endpoint=" + id + " kind=" + kind);
+            audit.record(actor, "INTEGRATION_ENDPOINT_CREATED", "INTEGRATION", "integration-endpoint", id, name,
+                    "SUCCESS", "Created integration endpoint",
+                    auditMetadata(Map.of("kind", kind, "eventTypes", events == null ? "*" : events,
+                            "enabled", enabled, "secretConfigured", secretEnv != null)));
         } else {
             int changed = jdbc.update("UPDATE integration_endpoints SET name=?,kind=?,url=?,event_types=?,secret_env=?,enabled=?,updated_at=? WHERE id=?",
                     name, kind, url, events, secretEnv, enabled, ts(now), id);
             if (changed == 0) throw ApiException.notFound("Integration endpoint " + id + " not found");
-            audit.log(actor, "INTEGRATION_ENDPOINT_UPDATED", "endpoint=" + id + " kind=" + kind);
+            audit.record(actor, "INTEGRATION_ENDPOINT_UPDATED", "INTEGRATION", "integration-endpoint", id, name,
+                    "SUCCESS", "Updated integration endpoint",
+                    auditMetadata(Map.of("kind", kind, "eventTypes", events == null ? "*" : events,
+                            "enabled", enabled, "secretConfigured", secretEnv != null)));
         }
         return find(id);
     }
 
     public void delete(String id) {
+        Map<String, Object> endpoint = find(id);
         if (jdbc.update("DELETE FROM integration_endpoints WHERE id = ?", id) == 0)
             throw ApiException.notFound("Integration endpoint " + id + " not found");
-        audit.log(AccessContext.current().map(p -> p.username()).orElse("system"), "INTEGRATION_ENDPOINT_DELETED", "endpoint=" + id);
+        audit.record(AccessContext.current().map(p -> p.username()).orElse("system"), "INTEGRATION_ENDPOINT_DELETED",
+                "INTEGRATION", "integration-endpoint", id, str(endpoint.get("name")), "SUCCESS",
+                "Deleted integration endpoint", auditMetadata(Map.of("kind", str(endpoint.get("kind")))));
     }
 
     public void emit(String eventType, Map<String, Object> data) {
@@ -135,9 +144,15 @@ public class IntegrationWebhookService {
                     "tenant", System.getenv().getOrDefault("FORGETDM_TENANT_ID", "default"),
                     "data", Map.of("endpointId", id, "message", "ForgeTDM integration test")));
         } catch (Exception e) { throw new IllegalStateException("Cannot serialize integration test", e); }
+        String deliveryId = UUID.randomUUID().toString();
         jdbc.update("INSERT INTO integration_outbox(id,endpoint_id,event_type,payload_json,status,attempts,next_attempt_at,created_at,updated_at) " +
                         "VALUES (?,?, 'INTEGRATION_TEST',?, 'PENDING',0,?,?,?)",
-                UUID.randomUUID().toString(), id, payload, ts(now), ts(now), ts(now));
+                deliveryId, id, payload, ts(now), ts(now), ts(now));
+        String actor = AccessContext.current().map(p -> p.username()).orElse("system");
+        audit.record(actor, "INTEGRATION_TEST_DELIVERY_QUEUED", "INTEGRATION", "integration-delivery",
+                deliveryId, str(endpoint.get("name")), "SUCCESS", "Queued integration test delivery",
+                auditMetadata(Map.of("endpointId", id, "endpointName", str(endpoint.get("name")),
+                        "kind", str(endpoint.get("kind")), "eventType", "INTEGRATION_TEST")));
         return Map.of("queued", true, "endpoint", endpoint.get("name"));
     }
 
@@ -159,7 +174,10 @@ public class IntegrationWebhookService {
         jdbc.update("UPDATE integration_outbox SET status='PENDING',next_attempt_at=?,updated_at=? WHERE id=?",
                 ts(now), ts(now), deliveryId);
         String actor = AccessContext.current().map(p -> p.username()).orElse("system");
-        audit.log(actor, "INTEGRATION_DELIVERY_RETRIED", "delivery=" + deliveryId + " endpoint=" + row.get("endpointId"));
+        audit.record(actor, "INTEGRATION_DELIVERY_RETRIED", "INTEGRATION", "integration-delivery", deliveryId,
+                str(row.get("endpointName")), "SUCCESS", "Retried integration delivery",
+                auditMetadata(Map.of("endpointId", str(row.get("endpointId")),
+                        "endpointName", str(row.get("endpointName")), "previousStatus", status)));
         return Map.of("queued", true, "deliveryId", deliveryId, "endpoint", row.get("endpointName"));
     }
 
@@ -233,7 +251,12 @@ public class IntegrationWebhookService {
     }
 
     private static String clean(String value) { return value == null || value.isBlank() ? null : value.trim(); }
+    private static String str(Object value) { return value == null ? null : String.valueOf(value); }
     private static String required(String value, String label) { String clean = clean(value); if (clean == null) throw ApiException.bad(label + " is required"); return clean; }
     private static String trim(String value, int max) { String clean = value == null ? "Unknown error" : value; return clean.length() <= max ? clean : clean.substring(0, max); }
+    private String auditMetadata(Map<String, Object> metadata) {
+        try { return json.writeValueAsString(metadata == null ? Map.of() : metadata); }
+        catch (Exception e) { return "{}"; }
+    }
     private static Timestamp ts(Instant value) { return Timestamp.from(value); }
 }

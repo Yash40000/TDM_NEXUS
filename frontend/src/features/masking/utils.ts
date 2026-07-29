@@ -315,6 +315,7 @@ export function functionSummary(fn: string) {
   if (fn === 'REDACT' || fn === 'REDACT_KEEP_LAST4') return 'Configurable full or partial redaction without exposing the source.';
   if (fn === 'NUMERIC_NOISE') return 'Deterministic percentage or absolute noise with optional regulatory bounds.';
   if (fn === 'MIN_MAX') return 'Generate a deterministic numeric value inside an enforced minimum and maximum.';
+  if (fn === 'SWIFT_MT') return 'Structure-preserving masking of SWIFT MT (FIN) messages: masks BICs, accounts, party names and references, then repacks a valid message (amounts/dates/currencies kept).';
   if (['BANK_ACCOUNT', 'IBAN', 'SWIFT_BIC', 'ABA_ROUTING', 'NATIONAL_ID'].includes(fn)) return 'Checksum- and format-aware protection for regulated identifiers.';
   if (fn === 'IP_ADDRESS' || fn === 'MAC_ADDRESS') return 'Valid, deterministic network identifier using safe or local ranges.';
   if (fn === 'UUID') return 'Deterministic RFC 4122 version-4-shaped identifier replacement.';
@@ -328,7 +329,7 @@ export function functionSummary(fn: string) {
 }
 
 export function functionCategory(fn: string) {
-  if (['BANK_ACCOUNT', 'IBAN', 'SWIFT_BIC', 'ABA_ROUTING', 'CREDIT_CARD', 'NUMERIC_NOISE', 'MIN_MAX'].includes(fn)) return 'Financial';
+  if (['BANK_ACCOUNT', 'IBAN', 'SWIFT_BIC', 'SWIFT_MT', 'ABA_ROUTING', 'CREDIT_CARD', 'NUMERIC_NOISE', 'MIN_MAX'].includes(fn)) return 'Financial';
   if (['FIRST_NAME', 'LAST_NAME', 'FULL_NAME', 'EMAIL', 'PHONE', 'SSN', 'NATIONAL_ID', 'COMPANY'].includes(fn)) return 'Identity';
   if (fn.includes('ADDRESS') || fn.includes('CITY')) return 'Location';
   if (fn.includes('DATE') || fn === 'AGE') return 'Date';

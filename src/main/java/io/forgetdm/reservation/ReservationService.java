@@ -7,6 +7,7 @@ import io.forgetdm.common.ApiException;
 import io.forgetdm.datasource.ConnectionFactory;
 import io.forgetdm.datasource.DataSourceEntity;
 import io.forgetdm.datasource.DataSourceService;
+import io.forgetdm.security.AccessContext;
 import io.forgetdm.subset.SubsetService;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
@@ -84,7 +85,9 @@ public class ReservationService {
         try { r.setRowKeysJson(json.writeValueAsString(picked)); }
         catch (Exception e) { throw new IllegalStateException(e); }
         ReservationEntity saved = repo.save(r);
-        audit.log(r.getReservedBy(), "DATA_RESERVED", table + " x" + picked.size() + " until " + r.getExpiresAt());
+        audit.record(auditActor(r.getReservedBy()), "DATA_RESERVED", "RESERVE", "RESERVATION",
+                String.valueOf(saved.getId()), safeName(table), "SUCCESS",
+                "Reserved " + picked.size() + " rows from " + safeName(table), reservationMetadata(saved, picked.size(), ttlHours, "ACTIVE"));
         return saved;
     }
 
@@ -101,9 +104,13 @@ public class ReservationService {
         ReservationEntity r = repo.findById(id).orElseThrow(() -> ApiException.notFound("Reservation " + id + " not found"));
         // Releasing another group's reservation would free their test data underneath them.
         ownership.assertCanSee("reservation", id, r.getOwnerUserId(), r.getOwnerGroupId(), r.getVisibility());
+        String previousStatus = r.getStatus();
         r.setStatus("RELEASED");
-        audit.log(r.getReservedBy(), "DATA_RELEASED", "reservation=" + id);
-        return repo.save(r);
+        ReservationEntity saved = repo.save(r);
+        audit.record(auditActor(r.getReservedBy()), "DATA_RELEASED", "RESERVE", "RESERVATION",
+                String.valueOf(saved.getId()), safeName(saved.getTableName()), "SUCCESS",
+                "Released reservation " + saved.getId(), reservationMetadata(saved, parseKeys(saved.getRowKeysJson()).size(), null, previousStatus));
+        return saved;
     }
 
     /** Tenant-scoped: only reservations the caller owns, their group owns, or that are SHARED. */
@@ -125,6 +132,37 @@ public class ReservationService {
     private List<String> parseKeys(String jsonStr) {
         try { return json.readValue(jsonStr, new TypeReference<List<String>>() {}); }
         catch (Exception e) { return List.of(); }
+    }
+
+    private String reservationMetadata(ReservationEntity r, int reservedCount, Integer ttlHours, String previousStatus) {
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("reservationId", r.getId());
+        metadata.put("dataSourceId", r.getDataSourceId());
+        metadata.put("tableName", safeName(r.getTableName()));
+        metadata.put("reservedCount", Math.max(0, reservedCount));
+        metadata.put("status", r.getStatus());
+        if (previousStatus != null) metadata.put("previousStatus", previousStatus);
+        if (ttlHours != null) metadata.put("ttlHours", Math.max(1, ttlHours));
+        if (r.getExpiresAt() != null) metadata.put("expiresAt", r.getExpiresAt().toString());
+        metadata.put("criteriaProvided", r.getCriteria() != null && !r.getCriteria().isBlank());
+        metadata.put("purposeLength", r.getPurpose() == null ? 0 : r.getPurpose().length());
+        metadata.put("ownerUserId", r.getOwnerUserId());
+        metadata.put("ownerGroupId", r.getOwnerGroupId());
+        metadata.put("visibility", r.getVisibility());
+        return toJson(metadata);
+    }
+
+    private String toJson(Map<String, Object> metadata) {
+        try { return json.writeValueAsString(metadata); }
+        catch (Exception e) { return "{}"; }
+    }
+
+    private static String auditActor(String fallback) {
+        return AccessContext.current().map(p -> p.username()).orElse(fallback == null || fallback.isBlank() ? "system" : fallback);
+    }
+
+    private static String safeName(String value) {
+        return value == null ? "" : value.trim();
     }
 
     private static String q(String ident) {

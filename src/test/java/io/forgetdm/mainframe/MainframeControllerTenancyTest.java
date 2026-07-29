@@ -10,6 +10,7 @@ import io.forgetdm.security.AccessPrincipal;
 import io.forgetdm.security.OwnershipGuard;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.http.HttpStatus;
 
 import java.util.ArrayList;
@@ -24,6 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -43,6 +45,7 @@ class MainframeControllerTenancyTest {
     private MainframeJobFileRepository jobFiles;
     private TransportFactory transports;
     private MainframeMaskingService masking;
+    private AuditService audit;
     private MainframeController controller;
 
     @BeforeEach
@@ -54,9 +57,9 @@ class MainframeControllerTenancyTest {
         jobFiles = mock(MainframeJobFileRepository.class);
         transports = mock(TransportFactory.class);
         masking = mock(MainframeMaskingService.class);
-        AuditService audit = mock(AuditService.class);
+        audit = mock(AuditService.class);
         controller = new MainframeController(connections, copybooks, masks, jobs, jobFiles, transports,
-                masking, mock(MainframeGenService.class), new OwnershipGuard(audit));
+                masking, mock(MainframeGenService.class), new OwnershipGuard(audit), audit);
     }
 
     @Test
@@ -212,6 +215,101 @@ class MainframeControllerTenancyTest {
         mask.setCopybookId(31L);
         when(masks.findByCopybookId(31L)).thenReturn(List.of(mask));
         assertEquals(1, as(ALPHA_PEER, () -> controller.copybookMasks(31L)).size());
+    }
+
+    @Test
+    void registryMutationsWriteStructuredAuditWithoutSecretsOrCopybookBodies() {
+        MainframeConnectionEntity submitted = connection(null, null, null, OwnershipGuard.GROUP);
+        submitted.setName("alpha-zowe");
+        submitted.setType("ZOWE");
+        submitted.setHost("zowe.secret.example");
+        submitted.setPort(443);
+        submitted.setBasePath("/zosmf");
+        submitted.setUsername("mf-user");
+        submitted.setPassword("do-not-log");
+        submitted.setBaseDir(null);
+        when(connections.findByName("alpha-zowe")).thenReturn(Optional.empty());
+        when(connections.save(any())).thenAnswer(call -> {
+            MainframeConnectionEntity value = call.getArgument(0);
+            if (value.getId() == null) value.setId(41L);
+            return value;
+        });
+
+        MainframeConnectionEntity createdConnection = as(ALPHA, () -> controller.createConnection(submitted));
+        when(connections.findById(41L)).thenReturn(Optional.of(createdConnection));
+        when(connections.findByName("alpha-zowe")).thenReturn(Optional.of(createdConnection));
+        MainframeConnectionEntity update = connection(null, null, null, OwnershipGuard.GROUP);
+        update.setName("alpha-zowe");
+        update.setType("ZOWE");
+        update.setHost("zowe.secret.example");
+        update.setPort(443);
+        update.setBasePath("/zosmf2");
+        update.setUsername("mf-user");
+        update.setPassword("new-secret");
+        update.setBaseDir(null);
+        as(ALPHA, () -> controller.updateConnection(41L, update));
+        as(ALPHA, () -> controller.deleteConnection(41L));
+
+        String source = String.join("\n", "01 CUSTOMER-RECORD.", "   05 SECRET-ACCOUNT PIC X(20).");
+        MainframeController.CopybookReq createCopybook = new MainframeController.CopybookReq("alpha-copybook", source, "Cp037");
+        when(copybooks.findByName("alpha-copybook")).thenReturn(Optional.empty());
+        when(copybooks.save(any())).thenAnswer(call -> {
+            CopybookDefEntity value = call.getArgument(0);
+            if (value.getId() == null) value.setId(51L);
+            return value;
+        });
+        CopybookDefEntity createdCopybook = as(ALPHA, () -> controller.createCopybook(createCopybook));
+        when(copybooks.findById(51L)).thenReturn(Optional.of(createdCopybook));
+        when(masks.findByCopybookId(51L)).thenReturn(List.of());
+        as(ALPHA, () -> controller.updateCopybook(51L, createCopybook));
+
+        when(masks.save(any())).thenAnswer(call -> {
+            CopybookMaskEntity value = call.getArgument(0);
+            if (value.getId() == null) value.setId(61L);
+            return value;
+        });
+        List<MainframeController.MaskReq> rules = List.of(
+                new MainframeController.MaskReq("CUSTOMER-RECORD.SECRET-ACCOUNT", "LITERAL", "plain-secret", "another-secret"));
+        as(ALPHA, () -> controller.saveCopybookMasks(51L, rules));
+
+        CopybookMaskEntity existingMask = new CopybookMaskEntity();
+        existingMask.setId(61L);
+        existingMask.setCopybookId(51L);
+        existingMask.setFieldPath("CUSTOMER-RECORD.SECRET-ACCOUNT");
+        existingMask.setFunction("LITERAL");
+        when(masks.findByCopybookId(51L)).thenReturn(List.of(existingMask));
+        as(ALPHA, () -> controller.deleteCopybook(51L));
+
+        verify(audit).record(eq("alpha"), eq("MAINFRAME_CONNECTION_CREATED"), eq("MAINFRAME"),
+                eq("mainframe-connection"), eq("41"), eq("alpha-zowe"), eq("SUCCESS"), any(), any());
+        verify(audit).record(eq("alpha"), eq("MAINFRAME_CONNECTION_UPDATED"), eq("MAINFRAME"),
+                eq("mainframe-connection"), eq("41"), eq("alpha-zowe"), eq("SUCCESS"), any(), any());
+        verify(audit).record(eq("alpha"), eq("MAINFRAME_CONNECTION_DELETED"), eq("MAINFRAME"),
+                eq("mainframe-connection"), eq("41"), eq("alpha-zowe"), eq("SUCCESS"), any(), any());
+        verify(audit).record(eq("alpha"), eq("MAINFRAME_COPYBOOK_CREATED"), eq("MAINFRAME"),
+                eq("mainframe-copybook"), eq("51"), eq("alpha-copybook"), eq("SUCCESS"), any(), any());
+        verify(audit).record(eq("alpha"), eq("MAINFRAME_COPYBOOK_UPDATED"), eq("MAINFRAME"),
+                eq("mainframe-copybook"), eq("51"), eq("alpha-copybook"), eq("SUCCESS"), any(), any());
+        verify(audit).record(eq("alpha"), eq("MAINFRAME_COPYBOOK_MASKS_REPLACED"), eq("MAINFRAME"),
+                eq("mainframe-copybook"), eq("51"), eq("alpha-copybook"), eq("SUCCESS"), any(), any());
+        verify(audit).record(eq("alpha"), eq("MAINFRAME_COPYBOOK_DELETED"), eq("MAINFRAME"),
+                eq("mainframe-copybook"), eq("51"), eq("alpha-copybook"), eq("SUCCESS"), any(), any());
+
+        ArgumentCaptor<String> metadata = ArgumentCaptor.forClass(String.class);
+        verify(audit, org.mockito.Mockito.atLeast(7)).record(any(), any(), any(), any(), any(), any(), any(), any(), metadata.capture());
+        String combinedMetadata = String.join("\n", metadata.getAllValues());
+        assertTrue(combinedMetadata.contains("\"hostConfigured\":true"));
+        assertTrue(combinedMetadata.contains("\"sourceLength\""));
+        assertTrue(combinedMetadata.contains("\"maskRuleCount\":1"));
+        assertTrue(combinedMetadata.contains("\"functionCount\":1"));
+        assertTrue(combinedMetadata.contains("\"functions\":[\"LITERAL\"]"));
+        assertTrue(!combinedMetadata.contains("do-not-log"));
+        assertTrue(!combinedMetadata.contains("new-secret"));
+        assertTrue(!combinedMetadata.contains("zowe.secret.example"));
+        assertTrue(!combinedMetadata.contains("SECRET-ACCOUNT PIC"));
+        assertTrue(!combinedMetadata.contains("plain-secret"));
+        assertTrue(!combinedMetadata.contains("another-secret"));
+        assertTrue(!combinedMetadata.contains("CUSTOMER-RECORD.SECRET-ACCOUNT"));
     }
 
     @Test

@@ -1,6 +1,7 @@
 package io.forgetdm.ai;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.forgetdm.audit.AuditService;
 import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -11,9 +12,12 @@ import org.springframework.jdbc.datasource.init.ScriptUtils;
 import java.sql.Connection;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
 
 class ForgeIntelligenceStoreServiceTest {
     private JdbcTemplate jdbc;
+    private AuditService audit;
     private ForgeIntelligenceStoreService store;
 
     @BeforeEach
@@ -27,7 +31,8 @@ class ForgeIntelligenceStoreServiceTest {
             ScriptUtils.executeSqlScript(connection, new ClassPathResource("db/migration/V59__forge_intelligence_store_exclusions.sql"));
         }
         createMetadataTables();
-        store = new ForgeIntelligenceStoreService(jdbc, new ObjectMapper());
+        audit = mock(AuditService.class);
+        store = new ForgeIntelligenceStoreService(jdbc, new ObjectMapper(), audit);
     }
 
     @Test
@@ -74,6 +79,32 @@ class ForgeIntelligenceStoreServiceTest {
     }
 
     @Test
+    void manualKnowledgeAuditsCreateAndDeleteWithoutLeakingDocumentContent() {
+        var added = store.addManualDocument("DOMAIN_RULE", "Customer secrecy rule",
+                "Mask customer SSN 123-45-6789 and account 999888777 in every environment",
+                new ObjectMapper().createObjectNode().put("sample", "do-not-log-this"));
+
+        verify(audit).record(eq("system"), eq("FORGE_DATA_STORE_DOCUMENT_CREATED"), eq("AI"),
+                eq("forge-data-store-document"), eq(String.valueOf(added.id())), eq("Customer secrecy rule"),
+                eq("SUCCESS"), eq("Created Forge Data Store document"),
+                argThat(metadata -> metadata.contains("\"documentType\":\"DOMAIN_RULE\"")
+                        && metadata.contains("\"origin\":\"USER\"")
+                        && !metadata.contains("123-45-6789")
+                        && !metadata.contains("999888777")
+                        && !metadata.contains("do-not-log-this")));
+
+        store.removeDocument(added.id());
+
+        verify(audit).record(eq("system"), eq("FORGE_DATA_STORE_DOCUMENT_DELETED"), eq("AI"),
+                eq("forge-data-store-document"), eq(String.valueOf(added.id())), eq("Customer secrecy rule"),
+                eq("SUCCESS"), eq("Deleted Forge Data Store document"),
+                argThat(metadata -> metadata.contains("\"documentType\":\"DOMAIN_RULE\"")
+                        && metadata.contains("\"physicalDelete\":true")
+                        && !metadata.contains("123-45-6789")
+                        && !metadata.contains("999888777")));
+    }
+
+    @Test
     void excludedSystemKnowledgeDoesNotReturnAfterRefresh() {
         jdbc.update("INSERT INTO data_sources VALUES (1,'LegacyCore','DB2','SOURCE','UAT','banking')");
         store.sync();
@@ -86,6 +117,31 @@ class ForgeIntelligenceStoreServiceTest {
         assertTrue(store.search("LegacyCore", 5).isEmpty());
         assertEquals(Boolean.TRUE, jdbc.queryForObject(
                 "SELECT excluded FROM forge_ai_documents WHERE id=?", Boolean.class, document.id()));
+    }
+
+    @Test
+    void syncAndSystemExclusionUseStructuredAudit() {
+        jdbc.update("INSERT INTO data_sources VALUES (1,'LegacyCore','DB2','SOURCE','UAT','banking')");
+
+        store.sync();
+        var document = store.search("LegacyCore", 5).stream().findFirst().orElseThrow();
+
+        verify(audit).record(eq("system"), eq("FORGE_DATA_STORE_SYNCED"), eq("AI"),
+                eq("forge-data-store-sync"), anyString(), eq("Forge Data Store"), eq("SUCCESS"),
+                eq("Forge Data Store synchronized"),
+                argThat(metadata -> metadata.contains("\"documentCount\"")
+                        && metadata.contains("\"sourceTypeCount\"")
+                        && !metadata.contains("LegacyCore")));
+
+        store.removeDocument(document.id());
+
+        verify(audit).record(eq("system"), eq("FORGE_DATA_STORE_DOCUMENT_EXCLUDED"), eq("AI"),
+                eq("forge-data-store-document"), eq(String.valueOf(document.id())), eq(document.title()),
+                eq("SUCCESS"), eq("Excluded Forge Data Store document"),
+                argThat(metadata -> metadata.contains("\"documentType\":\"DATA_SOURCE\"")
+                        && metadata.contains("\"origin\":\"SYSTEM\"")
+                        && metadata.contains("\"physicalDelete\":false")
+                        && !metadata.contains("LegacyCore")));
     }
 
     private void createMetadataTables() {

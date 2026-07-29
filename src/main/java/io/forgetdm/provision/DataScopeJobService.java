@@ -71,7 +71,10 @@ public class DataScopeJobService {
         } catch (DuplicateKeyException e) {
             throw ApiException.conflict("You already have a saved DataScope job named " + name);
         }
-        audit.log(p.username(), "DATASCOPE_JOB_SAVED", "savedJob=" + id + " name=" + name);
+        audit.record(p.username(), "DATASCOPE_JOB_SAVED", "PROVISION", "DATASCOPE_SAVED_JOB",
+                id, name, "SUCCESS", "Created DataScope saved job",
+                "{\"ownerUserId\":" + p.userId() + ",\"jobType\":\""
+                        + jsonText(text(spec, "jobType", "")) + "\"}");
         return query(id);
     }
 
@@ -123,14 +126,20 @@ public class DataScopeJobService {
         } catch (DuplicateKeyException e) {
             throw ApiException.conflict("You already have a saved DataScope job named " + name);
         }
-        audit.log("system", "DATASCOPE_JOB_UPDATED", "savedJob=" + id + " name=" + name);
+        audit.record(currentActor(), "DATASCOPE_JOB_UPDATED", "PROVISION", "DATASCOPE_SAVED_JOB",
+                id, name, "SUCCESS", "Updated DataScope saved job",
+                "{\"previousName\":\"" + jsonText(String.valueOf(existing.get("name")))
+                        + "\",\"specReplaced\":" + (req != null && req.spec() != null) + "}");
         return query(id);
     }
 
     public void delete(String id) {
         Map<String, Object> existing = query(id);
         jdbc.update("DELETE FROM datascope_saved_jobs WHERE id = ?", id);
-        audit.log("system", "DATASCOPE_JOB_DELETED", "savedJob=" + id + " name=" + existing.get("name"));
+        audit.record(currentActor(), "DATASCOPE_JOB_DELETED", "PROVISION", "DATASCOPE_SAVED_JOB",
+                id, String.valueOf(existing.get("name")), "SUCCESS", "Deleted DataScope saved job",
+                "{\"scheduleEnabled\":" + Boolean.TRUE.equals(existing.get("scheduleEnabled"))
+                        + ",\"hadPreviousRun\":" + existing.containsKey("lastRunJobId") + "}");
     }
 
     // ─────────────────────────── Run ───────────────────────────
@@ -172,8 +181,12 @@ public class DataScopeJobService {
         ProvisionJobEntity submitted = provisioning.submit(job);
         jdbc.update("UPDATE datascope_saved_jobs SET last_run_job_id = ?, updated_at = ? WHERE id = ?",
                 submitted.getId(), Timestamp.from(Instant.now()), id);
-        audit.log("system", "DATASCOPE_JOB_RUN",
-                "savedJob=" + id + " run=" + submitted.getId() + " status=" + submitted.getStatus() + " trigger=" + trigger);
+        audit.record(currentActor(), "DATASCOPE_JOB_RUN", "PROVISION", "DATASCOPE_SAVED_JOB",
+                id, String.valueOf(saved.get("name")), "SUCCESS", "Launched DataScope saved job",
+                "{\"runId\":" + submitted.getId() + ",\"status\":\""
+                        + jsonText(submitted.getStatus()) + "\",\"approvalStatus\":\""
+                        + jsonText(submitted.getApprovalStatus()) + "\",\"trigger\":\""
+                        + jsonText(trigger) + "\"}");
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("savedJobId", id);
         out.put("runId", submitted.getId());
@@ -255,9 +268,13 @@ public class DataScopeJobService {
         jdbc.update("UPDATE datascope_saved_jobs SET schedule_cron = ?, schedule_zone = ?, schedule_enabled = ?, " +
                         "next_run_at = ?, updated_at = ? WHERE id = ?",
                 cron, zoneId.getId(), enabled, next, Timestamp.from(Instant.now()), id);
-        audit.log("system", "DATASCOPE_JOB_SCHEDULE_SET",
-                "savedJob=" + id + " cron=" + cron + " enabled=" + enabled + " next=" + next);
-        return query(id);
+        Map<String, Object> saved = query(id);
+        audit.record(currentActor(), "DATASCOPE_JOB_SCHEDULE_SET", "PROVISION", "DATASCOPE_SAVED_JOB",
+                id, String.valueOf(saved.get("name")), "SUCCESS", "Updated DataScope saved-job schedule",
+                "{\"enabled\":" + enabled + ",\"zone\":\"" + jsonText(zoneId.getId())
+                        + "\",\"cronLength\":" + (cron == null ? 0 : cron.length())
+                        + ",\"nextRunAt\":\"" + (next == null ? "" : next.toInstant()) + "\"}");
+        return saved;
     }
 
     /** Validate a cron expression and return its next run (for UI preview / validation), or throw. */
@@ -337,7 +354,10 @@ public class DataScopeJobService {
                 AccessPrincipal owner = access.principal(number.longValue());
                 AccessContext.callAs(owner, null, () -> runInternal(id, saved, "schedule"));
             } catch (Exception e) {
-                audit.log("system", "DATASCOPE_JOB_SCHEDULE_FAILED", "savedJob=" + id + " error=" + e.getMessage());
+                audit.record("system", "DATASCOPE_JOB_SCHEDULE_FAILED", "PROVISION",
+                        "DATASCOPE_SAVED_JOB", id, String.valueOf(row.get("name")), "FAILURE",
+                        "Scheduled DataScope saved-job launch failed",
+                        "{\"errorType\":\"" + jsonText(e.getClass().getSimpleName()) + "\"}");
             }
         }
     }
@@ -407,6 +427,14 @@ public class DataScopeJobService {
 
     private AccessPrincipal requirePrincipal() {
         return AccessContext.current().orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "Login required"));
+    }
+
+    private static String currentActor() {
+        return AccessContext.current().map(AccessPrincipal::username).orElse("system");
+    }
+
+    private static String jsonText(String value) {
+        return value == null ? "" : value.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 
     private String cleanName(String name) {

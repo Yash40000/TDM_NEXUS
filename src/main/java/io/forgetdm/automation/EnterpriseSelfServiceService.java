@@ -122,7 +122,10 @@ public class EnterpriseSelfServiceService {
                     clean(request.deliveryInstructions()), ts(now), id);
         }
         if ("DATASCOPE".equals(type)) jdbc.update("UPDATE datascope_saved_jobs SET self_service_enabled=TRUE,self_service_label=? WHERE id=?", label, artifactId);
-        audit.log(actor.username(), "SELF_SERVICE_PRODUCT_PUBLISHED", "product=" + id + " type=" + type + " artifact=" + artifactId);
+        audit.record(actor.username(), "SELF_SERVICE_PRODUCT_PUBLISHED", "SELF_SERVICE",
+                "self-service-product", id, label, "SUCCESS", "Published self-service product",
+                toJson(Map.of("productType", type, "artifactId", artifactId, "approvalMode", approval,
+                        "enabled", !Boolean.FALSE.equals(request.enabled()))));
         return product(id);
     }
 
@@ -130,7 +133,10 @@ public class EnterpriseSelfServiceService {
         AccessPrincipal actor = requireManager();
         int changed = jdbc.update("UPDATE self_service_products SET enabled=?,updated_at=? WHERE id=?", enabled, ts(Instant.now()), id);
         if (changed == 0) throw ApiException.notFound("Self-service product " + id + " not found");
-        audit.log(actor.username(), enabled ? "SELF_SERVICE_PRODUCT_ENABLED" : "SELF_SERVICE_PRODUCT_DISABLED", "product=" + id);
+        audit.record(actor.username(), enabled ? "SELF_SERVICE_PRODUCT_ENABLED" : "SELF_SERVICE_PRODUCT_DISABLED",
+                "SELF_SERVICE", "self-service-product", id, str(product(id).get("label")), "SUCCESS",
+                (enabled ? "Enabled" : "Disabled") + " self-service product",
+                toJson(Map.of("enabled", enabled)));
         return product(id);
     }
 
@@ -155,7 +161,8 @@ public class EnterpriseSelfServiceService {
         if (purpose.length() > 1000) throw ApiException.bad("Purpose must be 1000 characters or fewer");
         validateOrder(request, product);
         String approvalMode = String.valueOf(product.get("approvalMode"));
-        String status = "NONE".equals(approvalMode) ? "APPROVED" : "PENDING_APPROVAL";
+        boolean adminBypass = actor.hasPermission("admin.all");
+        String status = adminBypass || "NONE".equals(approvalMode) ? "APPROVED" : "PENDING_APPROVAL";
         String id = UUID.randomUUID().toString(); Instant now = Instant.now();
         jdbc.update("INSERT INTO self_service_orders(id,product_id,product_type,artifact_id,product_label,requested_by_id,requested_by,purpose,test_type,environment,parameters_json,requested_volume,requested_variety,delivery_mode,reservation_requested,reservation_hours,schedule_at,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 id, product.get("id"), product.get("productType"), product.get("artifactId"), product.get("label"),
@@ -163,8 +170,20 @@ public class EnterpriseSelfServiceService {
                 toJson(request.parameters() == null ? Map.of() : request.parameters()), request.requestedVolume(), clean(request.requestedVariety()),
                 clean(request.deliveryMode()), Boolean.TRUE.equals(request.reservationRequested()), request.reservationHours(),
                 request.scheduleAt() == null ? null : ts(request.scheduleAt()), status, ts(now), ts(now));
-        event(id, "REQUESTED", actor.username(), purpose, Map.of("status", status));
-        audit.log(actor.username(), "SELF_SERVICE_ORDER_REQUESTED", "order=" + id + " product=" + product.get("id"));
+        event(id, "REQUESTED", actor.username(), purpose, Map.of(
+                "status", status,
+                "approvalMode", adminBypass ? "ADMIN_BYPASS" : approvalMode));
+        if (adminBypass) {
+            event(id, "APPROVED", "SYSTEM", "Administrator request: approval bypassed by policy",
+                    Map.of("approvalMode", "ADMIN_BYPASS"));
+        }
+        audit.record(actor.username(), "SELF_SERVICE_ORDER_REQUESTED", "SELF_SERVICE",
+                "self-service-order", id, String.valueOf(product.get("label")), "SUCCESS",
+                "Requested self-service product",
+                toJson(Map.of("productId", String.valueOf(product.get("id")),
+                        "productType", String.valueOf(product.get("productType")),
+                        "status", status, "approvalMode", adminBypass ? "ADMIN_BYPASS" : approvalMode,
+                        "purposeLength", purpose.length())));
         integrations.emit("SELF_SERVICE_REQUESTED", Map.of("requestId", id, "productId", product.get("id"), "requestedBy", actor.username(), "purpose", purpose));
         return get(id);
     }
@@ -199,7 +218,11 @@ public class EnterpriseSelfServiceService {
         jdbc.update("UPDATE self_service_orders SET status=?,decision_by_id=?,decision_by=?,decision_note=?,decided_at=?,updated_at=? WHERE id=? AND status='PENDING_APPROVAL'",
                 status, actor.userId(), actor.username(), note, ts(now), ts(now), id);
         event(id, status, actor.username(), note, Map.of());
-        audit.log(actor.username(), "SELF_SERVICE_ORDER_" + status, "order=" + id);
+        audit.record(actor.username(), "SELF_SERVICE_ORDER_" + status, "SELF_SERVICE",
+                "self-service-order", id, String.valueOf(order.get("product_label")), "SUCCESS",
+                (approve ? "Approved" : "Rejected") + " self-service order",
+                toJson(Map.of("decision", status, "requester", String.valueOf(order.get("requested_by")),
+                        "reviewer", actor.username(), "noteLength", note.length())));
         integrations.emit("SELF_SERVICE_" + status, Map.of("requestId", id, "decisionBy", actor.username(), "note", note));
         return get(id);
     }
@@ -217,12 +240,44 @@ public class EnterpriseSelfServiceService {
         Map<String, Object> parameters = parseMap((String) order.get("parameters_json"));
         Execution execution = execute(String.valueOf(order.get("product_type")), String.valueOf(order.get("artifact_id")), parameters, order);
         Instant now = Instant.now();
-        jdbc.update("UPDATE self_service_orders SET status='FULFILLED',run_type=?,run_ref=?,result_json=?,fulfilled_at=?,updated_at=? WHERE id=? AND status='APPROVED'",
+        jdbc.update("UPDATE self_service_orders SET status='SUBMITTED',run_type=?,run_ref=?,result_json=?,fulfilled_at=?,updated_at=? WHERE id=? AND status='APPROVED'",
                 execution.type(), execution.reference(), toJson(execution.result()), ts(now), ts(now), id);
-        event(id, "FULFILLED", actor.username(), "Execution submitted", execution.result());
-        audit.log(actor.username(), "SELF_SERVICE_ORDER_FULFILLED", "order=" + id + " run=" + execution.reference());
+        event(id, "SUBMITTED", actor.username(), "Execution submitted", execution.result());
+        audit.record(actor.username(), "SELF_SERVICE_ORDER_FULFILLED", "SELF_SERVICE",
+                "self-service-order", id, String.valueOf(order.get("product_label")), "SUCCESS",
+                "Fulfilled self-service order",
+                toJson(Map.of("runType", execution.type(), "runRef", execution.reference())));
         integrations.emit("SELF_SERVICE_FULFILLED", Map.of("requestId", id, "runId", execution.reference(), "runType", execution.type()));
         return get(id);
+    }
+
+    public Map<String, Object> executionStatus(String id) {
+        Map<String, Object> order = get(id);
+        String runType = clean(str(order.get("runType")));
+        String runRef = clean(str(order.get("runRef")));
+        if (runType == null || runRef == null) {
+            return executionView(id, null, null, String.valueOf(order.get("status")), "Not launched",
+                    0, "This request has not launched an execution yet.", 0, 0, 0,
+                    order.get("createdAt"), null, List.of(), null);
+        }
+
+        Map<String, Object> status = switch (runType) {
+            case "DATASCOPE" -> dataScopeExecution(runRef);
+            case "SYNTHETIC" -> syntheticExecution(runRef);
+            case "MAPPING" -> mappingExecution(runRef);
+            case "RESERVATION" -> reservationExecution(runRef);
+            case "VIRTUALIZATION" -> virtualizationExecution(runRef);
+            default -> executionView(id, runType, runRef, "UNKNOWN", "Unknown execution",
+                    0, "Unsupported execution type " + runType, 0, 0, 0,
+                    order.get("fulfilledAt"), null, List.of(), null);
+        };
+        String normalized = normalizeExecutionStatus(str(status.get("status")));
+        status.put("status", normalized);
+        status.put("requestId", id);
+        status.put("runType", runType);
+        status.put("runRef", runRef);
+        synchronizeOrderStatus(id, String.valueOf(order.get("status")), normalized, status);
+        return status;
     }
 
     public Map<String, Object> cancel(String id, Comment reason) {
@@ -233,12 +288,23 @@ public class EnterpriseSelfServiceService {
         String note = required(reason == null ? null : reason.message(), "Cancellation reason");
         jdbc.update("UPDATE self_service_orders SET status='CANCELED',canceled_at=?,updated_at=? WHERE id=?", ts(Instant.now()), ts(Instant.now()), id);
         event(id, "CANCELED", actor.username(), note, Map.of());
+        audit.record(actor.username(), "SELF_SERVICE_ORDER_CANCELED", "SELF_SERVICE",
+                "self-service-order", id, String.valueOf(order.get("product_label")), "SUCCESS",
+                "Canceled self-service order",
+                toJson(Map.of("requester", String.valueOf(order.get("requested_by")),
+                        "previousStatus", String.valueOf(order.get("status")),
+                        "reasonLength", note.length())));
         return get(id);
     }
 
     public Map<String, Object> comment(String id, Comment comment) {
-        get(id); AccessPrincipal actor = current();
-        event(id, "COMMENT", actor.username(), required(comment == null ? null : comment.message(), "Comment"), Map.of());
+        Map<String, Object> order = get(id); AccessPrincipal actor = current();
+        String message = required(comment == null ? null : comment.message(), "Comment");
+        event(id, "COMMENT", actor.username(), message, Map.of());
+        audit.record(actor.username(), "SELF_SERVICE_ORDER_COMMENTED", "SELF_SERVICE",
+                "self-service-order", id, String.valueOf(order.get("productLabel")), "SUCCESS",
+                "Commented on self-service order",
+                toJson(Map.of("status", String.valueOf(order.get("status")), "messageLength", message.length())));
         return get(id);
     }
 
@@ -247,6 +313,13 @@ public class EnterpriseSelfServiceService {
         String path = "/api/self-service/v2/orders/" + id;
         String curl = "curl -sS -X POST \"$FORGETDM_URL" + path + "/fulfill\" -H \"Authorization: Bearer $FORGETDM_TOKEN\" -H \"Content-Type: application/json\" -d '{}'";
         String status = "curl -sS \"$FORGETDM_URL" + path + "\" -H \"Authorization: Bearer $FORGETDM_TOKEN\"";
+        AccessPrincipal actor = current();
+        audit.record(actor.username(), "SELF_SERVICE_ORDER_RUNNER_EXPORTED", "SELF_SERVICE",
+                "self-service-order", id, String.valueOf(order.get("productLabel")), "SUCCESS",
+                "Exported self-service runner commands",
+                toJson(Map.of("status", String.valueOf(order.get("status")),
+                        "productType", String.valueOf(order.get("productType")),
+                        "artifactId", String.valueOf(order.get("artifactId")))));
         return Map.of("requestId", id, "product", order.get("productLabel"), "launchCommand", curl, "statusCommand", status,
                 "note", "Use a personal API token with provision.run; secret values are never embedded in the command.");
     }
@@ -295,6 +368,244 @@ public class EnterpriseSelfServiceService {
         return new Execution(type, ref == null ? "submitted" : String.valueOf(ref), result);
     }
     private record Execution(String type, String reference, Map<String, Object> result) {}
+
+    private Map<String, Object> dataScopeExecution(String runRef) {
+        List<Map<String, Object>> rows = jdbc.queryForList("""
+                SELECT status, job_type AS "stage", message, rows_processed AS "rowsWritten",
+                       created_at AS "startedAt", started_at AS "engineStartedAt",
+                       finished_at AS "finishedAt", table_states_json AS "tableStates"
+                  FROM provision_jobs WHERE id = ?
+                """, Long.valueOf(runRef));
+        if (rows.isEmpty()) return missingExecution("DATASCOPE", runRef);
+        Map<String, Object> row = rows.get(0);
+        String status = str(row.get("status"));
+        List<Map<String, Object>> logs = new ArrayList<>();
+        addLog(logs, row.get("engineStartedAt"), level(status), str(row.get("stage")), str(row.get("message")));
+        JsonNode states = parseTree(str(row.get("tableStates")));
+        if (states != null) {
+            if (states.isArray()) states.forEach(state -> addLog(logs, null,
+                    level(state.path("status").asText()), state.path("table").asText("Table"),
+                    state.path("message").asText(state.path("status").asText())));
+            else if (states.isObject()) states.fields().forEachRemaining(entry -> addLog(logs, null,
+                    level(entry.getValue().path("status").asText()), entry.getKey(),
+                    entry.getValue().path("message").asText(entry.getValue().path("status").asText())));
+        }
+        int progress = terminalSuccess(status) ? 100 : terminalFailure(status) ? 100 : "RUNNING".equalsIgnoreCase(status) ? 50 : 5;
+        return executionView(null, "DATASCOPE", runRef, status, str(row.get("stage")), progress,
+                str(row.get("message")), 0, number(row.get("rowsWritten"), 0), 0,
+                first(row.get("engineStartedAt"), row.get("startedAt")), row.get("finishedAt"), logs, "/datascope");
+    }
+
+    private Map<String, Object> syntheticExecution(String runRef) {
+        List<Map<String, Object>> rows = jdbc.queryForList("""
+                SELECT status, stage, percent AS "progress", message, detail, current_table AS "currentTable",
+                       table_rows_done AS "tableRowsDone", table_rows_total AS "tableRowsTotal",
+                       rows_done AS "rowsWritten", rows_total AS "rowsTotal", error,
+                       started_at AS "startedAt", finished_at AS "finishedAt"
+                  FROM synthetic_generation_jobs WHERE id = ?
+                """, runRef);
+        if (rows.isEmpty()) return missingExecution("SYNTHETIC", runRef);
+        Map<String, Object> row = rows.get(0);
+        List<Map<String, Object>> logs = new ArrayList<>();
+        addLog(logs, row.get("startedAt"), level(str(row.get("status"))),
+                firstText(str(row.get("stage")), "Synthetic generation"),
+                firstText(str(row.get("error")), str(row.get("message")), str(row.get("detail"))));
+        List<Map<String, Object>> partitions = jdbc.queryForList("""
+                SELECT table_name AS "tableName", partition_number AS "partitionNumber", status,
+                       rows_completed AS "rowsCompleted", planned_rows AS "plannedRows",
+                       attempt_count AS "attemptCount", error, started_at AS "startedAt",
+                       finished_at AS "finishedAt"
+                  FROM synthetic_job_partitions
+                 WHERE job_id = ?
+                 ORDER BY dependency_wave, table_name, partition_number
+                 LIMIT 250
+                """, runRef);
+        for (Map<String, Object> partition : partitions) {
+            String label = partition.get("tableName") + " #" + partition.get("partitionNumber");
+            String message = partition.get("rowsCompleted") + " / " + partition.get("plannedRows") + " rows";
+            if (clean(str(partition.get("error"))) != null) message += " - " + partition.get("error");
+            addLog(logs, first(partition.get("finishedAt"), partition.get("startedAt")),
+                    level(str(partition.get("status"))), label, message);
+        }
+        Map<String, Object> view = executionView(null, "SYNTHETIC", runRef, str(row.get("status")),
+                str(row.get("stage")), (int) number(row.get("progress"), 0),
+                firstText(str(row.get("error")), str(row.get("message")), str(row.get("detail"))),
+                0, number(row.get("rowsWritten"), 0), 0, row.get("startedAt"), row.get("finishedAt"),
+                logs, "/synthetic");
+        view.put("currentTable", row.get("currentTable"));
+        view.put("rowsTotal", number(row.get("rowsTotal"), 0));
+        view.put("tableRowsDone", number(row.get("tableRowsDone"), 0));
+        view.put("tableRowsTotal", number(row.get("tableRowsTotal"), 0));
+        view.put("partitionCount", partitions.size());
+        return view;
+    }
+
+    private Map<String, Object> mappingExecution(String runRef) {
+        List<Map<String, Object>> rows = jdbc.queryForList("""
+                SELECT status, stage, progress, message, rows_read AS "rowsRead",
+                       rows_written AS "rowsWritten", rows_rejected AS "rowsRejected",
+                       error_message AS "error", started_at AS "startedAt", finished_at AS "finishedAt"
+                  FROM mapping_execution_runs WHERE id = ?
+                """, Long.valueOf(runRef));
+        if (rows.isEmpty()) return missingExecution("MAPPING", runRef);
+        Map<String, Object> row = rows.get(0);
+        List<Map<String, Object>> logs = new ArrayList<>();
+        addLog(logs, first(row.get("finishedAt"), row.get("startedAt")), level(str(row.get("status"))),
+                str(row.get("stage")), firstText(str(row.get("error")), str(row.get("message"))));
+        return executionView(null, "MAPPING", runRef, str(row.get("status")), str(row.get("stage")),
+                (int) number(row.get("progress"), 0), firstText(str(row.get("error")), str(row.get("message"))),
+                number(row.get("rowsRead"), 0), number(row.get("rowsWritten"), 0),
+                number(row.get("rowsRejected"), 0), row.get("startedAt"), row.get("finishedAt"),
+                logs, "/mapping");
+    }
+
+    private Map<String, Object> reservationExecution(String runRef) {
+        List<Map<String, Object>> rows = jdbc.queryForList("""
+                SELECT status, table_name AS "tableName", reserved_by AS "reservedBy",
+                       expires_at AS "expiresAt", created_at AS "startedAt"
+                  FROM reservations WHERE id = ?
+                """, Long.valueOf(runRef));
+        if (rows.isEmpty()) return missingExecution("RESERVATION", runRef);
+        Map<String, Object> row = rows.get(0);
+        List<Map<String, Object>> logs = new ArrayList<>();
+        addLog(logs, row.get("startedAt"), level(str(row.get("status"))), "Reservation",
+                "Reserved " + row.get("tableName") + " for " + row.get("reservedBy"));
+        Map<String, Object> view = executionView(null, "RESERVATION", runRef, str(row.get("status")),
+                "Reservation", 100, "Reservation expires " + row.get("expiresAt"), 0, 0, 0,
+                row.get("startedAt"), row.get("expiresAt"), logs, "/reservations");
+        view.put("expiresAt", row.get("expiresAt"));
+        return view;
+    }
+
+    private Map<String, Object> virtualizationExecution(String runRef) {
+        try {
+            Map<String, Object> operation = virtualization.operation(runRef);
+            List<Map<String, Object>> stages = operation.get("stages") instanceof List<?> list
+                    ? list.stream().filter(Map.class::isInstance).map(value -> (Map<String, Object>) value).toList()
+                    : List.of();
+            long completed = stages.stream().filter(stage -> "DONE".equalsIgnoreCase(str(stage.get("status")))).count();
+            int progress = stages.isEmpty()
+                    ? (terminalSuccess(str(operation.get("status"))) ? 100 : 5)
+                    : (int) Math.min(100, completed * 100 / stages.size());
+            List<Map<String, Object>> logs = new ArrayList<>();
+            for (Map<String, Object> stage : stages) {
+                addLog(logs, null, level(str(stage.get("status"))), str(stage.get("name")),
+                        stage.get("elapsedMs") + " ms");
+            }
+            return executionView(null, "VIRTUALIZATION", runRef, str(operation.get("status")),
+                    str(operation.get("kind")), progress,
+                    firstText(str(operation.get("error")), str(operation.get("message"))),
+                    0, 0, 0, operation.get("startedAt"), operation.get("finishedAt"), logs, "/virtualization");
+        } catch (ApiException missing) {
+            return missingExecution("VIRTUALIZATION", runRef);
+        }
+    }
+
+    private Map<String, Object> missingExecution(String runType, String runRef) {
+        return executionView(null, runType, runRef, "UNKNOWN", "Execution unavailable", 0,
+                "The execution record is no longer available on this server.", 0, 0, 0,
+                null, null, List.of(), modulePath(runType));
+    }
+
+    private Map<String, Object> executionView(String requestId, String runType, String runRef,
+                                               String status, String stage, int progress, String message,
+                                               long rowsRead, long rowsWritten, long rowsRejected,
+                                               Object startedAt, Object finishedAt,
+                                               List<Map<String, Object>> logs, String modulePath) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("requestId", requestId);
+        out.put("runType", runType);
+        out.put("runRef", runRef);
+        out.put("status", normalizeExecutionStatus(status));
+        out.put("stage", firstText(stage, "Submitted"));
+        out.put("progress", Math.max(0, Math.min(100, progress)));
+        out.put("message", firstText(message, "Execution submitted"));
+        out.put("rowsRead", rowsRead);
+        out.put("rowsWritten", rowsWritten);
+        out.put("rowsRejected", rowsRejected);
+        out.put("startedAt", startedAt);
+        out.put("finishedAt", finishedAt);
+        out.put("logs", logs == null ? List.of() : logs);
+        out.put("modulePath", modulePath);
+        return out;
+    }
+
+    private void synchronizeOrderStatus(String id, String previous, String current, Map<String, Object> detail) {
+        if (Objects.equals(previous, current) || "UNKNOWN".equals(current)) return;
+        if (Set.of("REJECTED", "CANCELED").contains(previous)) return;
+        int changed = jdbc.update("UPDATE self_service_orders SET status=?, updated_at=? WHERE id=? AND status=?",
+                current, ts(Instant.now()), id, previous);
+        if (changed == 1) {
+            event(id, current, "SYSTEM", firstText(str(detail.get("message")), "Execution status updated"),
+                    Map.of("runType", Objects.toString(detail.get("runType"), ""),
+                            "runRef", Objects.toString(detail.get("runRef"), ""),
+                            "progress", number(detail.get("progress"), 0)));
+        }
+    }
+
+    private static String normalizeExecutionStatus(String value) {
+        String status = clean(value) == null ? "UNKNOWN" : value.trim().toUpperCase(Locale.ROOT);
+        if (Set.of("DONE", "COMPLETED", "SUCCESS", "SUCCEEDED", "ACTIVE", "RESERVED", "FULFILLED").contains(status))
+            return "COMPLETED";
+        if (Set.of("FAILED", "ERROR", "DEAD").contains(status)) return "FAILED";
+        if (Set.of("CANCELED", "CANCELLED", "CANCELLING", "CANCEL_REQUESTED").contains(status)) return "CANCELED";
+        if (Set.of("RUNNING", "IN_PROGRESS", "EXECUTING").contains(status)) return "RUNNING";
+        if (Set.of("PENDING", "QUEUED", "SUBMITTED", "STARTING").contains(status)) return "SUBMITTED";
+        return status;
+    }
+
+    private static boolean terminalSuccess(String status) {
+        return "COMPLETED".equals(normalizeExecutionStatus(status));
+    }
+
+    private static boolean terminalFailure(String status) {
+        return Set.of("FAILED", "CANCELED").contains(normalizeExecutionStatus(status));
+    }
+
+    private JsonNode parseTree(String value) {
+        if (clean(value) == null) return null;
+        try { return json.readTree(value); } catch (Exception ignored) { return null; }
+    }
+
+    private static void addLog(List<Map<String, Object>> logs, Object at, String level,
+                               String label, String message) {
+        if (clean(label) == null && clean(message) == null) return;
+        Map<String, Object> row = new LinkedHashMap<>();
+        row.put("at", at);
+        row.put("level", firstText(level, "INFO"));
+        row.put("label", firstText(label, "Execution"));
+        row.put("message", firstText(message, "Status updated"));
+        logs.add(row);
+    }
+
+    private static String level(String status) {
+        String normalized = normalizeExecutionStatus(status);
+        if ("FAILED".equals(normalized)) return "ERROR";
+        if ("CANCELED".equals(normalized)) return "WARN";
+        if ("COMPLETED".equals(normalized)) return "SUCCESS";
+        return "INFO";
+    }
+
+    private static Object first(Object... values) {
+        for (Object value : values) if (value != null) return value;
+        return null;
+    }
+
+    private static String firstText(String... values) {
+        for (String value : values) if (clean(value) != null) return value.trim();
+        return null;
+    }
+
+    private static String modulePath(String runType) {
+        return switch (Objects.toString(runType, "")) {
+            case "DATASCOPE" -> "/datascope";
+            case "SYNTHETIC" -> "/synthetic";
+            case "MAPPING" -> "/mapping";
+            case "RESERVATION" -> "/reservations";
+            case "VIRTUALIZATION" -> "/virtualization";
+            default -> null;
+        };
+    }
 
     private void validateOrder(OrderRequest request, Map<String, Object> product) {
         List<String> allowed = (List<String>) product.getOrDefault("allowedEnvironments", List.of());

@@ -6,6 +6,7 @@ import io.forgetdm.config.ForgeProps;
 import io.forgetdm.core.mask.MaskingEngine;
 import io.forgetdm.dataset.DataSetService;
 import io.forgetdm.datasource.ConnectionFactory;
+import io.forgetdm.datasource.DataSourceEntity;
 import io.forgetdm.datasource.DataSourceService;
 import io.forgetdm.policy.MaskingRuleRepository;
 import io.forgetdm.ri.RiRegistryService;
@@ -17,10 +18,15 @@ import io.forgetdm.security.OwnershipGuard;
 import io.forgetdm.subset.SubsetService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.http.HttpStatus;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.Statement;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
@@ -30,6 +36,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
@@ -42,6 +50,8 @@ class ProvisioningTenancyTest {
 
     private ProvisionJobRepository jobs;
     private AuditService audit;
+    private DataSourceService dataSources;
+    private ConnectionFactory connections;
     private AccessControlService access;
     private ExecutorService executor;
     private Future<?> future;
@@ -59,13 +69,15 @@ class ProvisioningTenancyTest {
         doReturn(future).when(executor).submit(any(Runnable.class));
         datasets = mock(DataSetService.class);
         references = mock(GovernedReferenceGuard.class);
+        dataSources = mock(DataSourceService.class);
+        connections = mock(ConnectionFactory.class);
 
         OwnershipGuard ownership = new OwnershipGuard(audit);
         service = new ProvisioningService(
                 jobs,
                 mock(MaskingRuleRepository.class),
-                mock(DataSourceService.class),
-                mock(ConnectionFactory.class),
+                dataSources,
+                connections,
                 mock(MaskingEngine.class),
                 mock(SubsetService.class),
                 datasets,
@@ -190,6 +202,62 @@ class ProvisioningTenancyTest {
         assertEquals(HttpStatus.FORBIDDEN, denial.getStatus());
         verify(jobs, never()).save(any());
         verify(executor, never()).submit(any(Runnable.class));
+    }
+
+    @Test
+    void sampleExportUsesStructuredAuditWithoutLeakingSampleValues() throws Exception {
+        String url = "jdbc:h2:mem:provision_sample_audit;MODE=PostgreSQL;DB_CLOSE_DELAY=-1";
+        try (Connection c = DriverManager.getConnection(url); Statement st = c.createStatement()) {
+            st.execute("CREATE TABLE ACCOUNTS (ID INT PRIMARY KEY, SSN VARCHAR(20), BALANCE INT)");
+            st.execute("INSERT INTO ACCOUNTS VALUES (1, '123-45-6789', 100), (2, '987-65-4321', 200)");
+        }
+
+        ProvisionJobEntity job = job(51L, "alpha", 1L, 10L, OwnershipGuard.GROUP, "COMPLETED");
+        job.setSourceId(701L);
+        job.setTargetId(702L);
+        job.setSpecJson("{\"sourceSchema\":\"PUBLIC\",\"targetSchema\":\"PUBLIC\"}");
+        when(jobs.findById(51L)).thenReturn(Optional.of(job));
+        DataSourceEntity ds = new DataSourceEntity();
+        ds.setId(701L);
+        ds.setName("source-db");
+        when(dataSources.get(701L)).thenReturn(ds);
+        when(dataSources.get(702L)).thenReturn(ds);
+        when(connections.openPooled(any(DataSourceEntity.class)))
+                .thenAnswer(inv -> DriverManager.getConnection(url));
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> sample = as(alphaGroupMember(), () -> service.sample(51L, "ACCOUNTS", 10));
+
+        assertEquals(51L, sample.get("jobId"));
+        assertEquals("ACCOUNTS", sample.get("table"));
+        assertEquals(2, ((List<?>) sample.get("sourceRows")).size());
+
+        ArgumentCaptor<String> metadata = ArgumentCaptor.forClass(String.class);
+        verify(audit).record(eq("alpha-member"), eq("PROVISION_SAMPLE_EXPORTED"), eq("PROVISIONING"),
+                eq("provision-job"), eq("51"), eq("alpha job"), eq("SUCCESS"),
+                eq("Exported provisioning sample"), metadata.capture());
+        String captured = metadata.getValue();
+        assertEquals(true, captured.contains("\"table\":\"ACCOUNTS\""));
+        assertEquals(true, captured.contains("\"sourceRowCount\":2"));
+        assertEquals(true, captured.contains("\"targetRowCount\":2"));
+        assertEquals(false, captured.contains("123-45-6789"));
+        assertEquals(false, captured.contains("987-65-4321"));
+    }
+
+    @Test
+    void deleteUsesStructuredAuditWithResourceIdentity() {
+        ProvisionJobEntity job = job(61L, "alpha", 1L, 10L, OwnershipGuard.GROUP, "FAILED");
+        when(jobs.findById(61L)).thenReturn(Optional.of(job));
+
+        as(alphaGroupMember(), () -> {
+            service.delete(61L);
+            return null;
+        });
+
+        verify(jobs).deleteById(61L);
+        verify(audit).record(eq("alpha-member"), eq("PROVISION_JOB_DELETED"), eq("PROVISIONING"),
+                eq("provision-job"), eq("61"), eq("alpha job"), eq("SUCCESS"),
+                eq("Deleted provisioning job"), argThat(m -> m.contains("\"previousStatus\":\"FAILED\"")));
     }
 
     private static void assertForbidden(Runnable operation) {

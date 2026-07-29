@@ -2,6 +2,7 @@ package io.forgetdm.ai;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.forgetdm.audit.AuditService;
 import io.forgetdm.common.ApiException;
 import io.forgetdm.security.AccessContext;
 import org.springframework.dao.DataAccessException;
@@ -40,10 +41,12 @@ public class ForgeIntelligenceStoreService {
 
     private final JdbcTemplate jdbc;
     private final ObjectMapper json;
+    private final AuditService audit;
 
-    public ForgeIntelligenceStoreService(JdbcTemplate jdbc, ObjectMapper json) {
+    public ForgeIntelligenceStoreService(JdbcTemplate jdbc, ObjectMapper json, AuditService audit) {
         this.jdbc = jdbc;
         this.json = json;
+        this.audit = audit;
     }
 
     public record SearchHit(long id, String citation, String type, String origin, String title, String summary,
@@ -80,10 +83,18 @@ public class ForgeIntelligenceStoreService {
                     Timestamp.from(Instant.now()), syncId);
             Map<String, Object> out = status();
             out.put("warnings", warnings);
+            audit.record(actor, "FORGE_DATA_STORE_SYNCED", "AI", "forge-data-store-sync",
+                    String.valueOf(syncId), "Forge Data Store", warnings.isEmpty() ? "SUCCESS" : "WARNING",
+                    "Forge Data Store synchronized",
+                    write(Map.of("documentCount", total, "sourceTypeCount", counts.size(), "warningCount", warnings.size())));
             return out;
         } catch (Exception e) {
             jdbc.update("UPDATE forge_ai_store_sync_runs SET status='FAILED',message=?,finished_at=? WHERE id=?",
                     clip(e.getMessage(), 1900), Timestamp.from(Instant.now()), syncId);
+            audit.record(actor, "FORGE_DATA_STORE_SYNC_FAILED", "AI", "forge-data-store-sync",
+                    String.valueOf(syncId), "Forge Data Store", "FAILURE",
+                    "Forge Data Store synchronization failed",
+                    write(Map.of("errorType", e.getClass().getSimpleName())));
             throw ApiException.bad("Forge Data Store synchronization failed: " + e.getMessage());
         }
     }
@@ -179,7 +190,12 @@ public class ForgeIntelligenceStoreService {
         String key = "USER:" + UUID.randomUUID();
         upsert(key, normalizedType, "USER", cleanTitle, clip(content, 4000), clip(content, 100_000),
                 metadata == null ? json.createObjectNode() : metadata, "INTERNAL", actor());
-        return documents(key, null, 1).stream().findFirst().orElseGet(() -> search(title, 1).get(0));
+        SearchHit added = documents(key, null, 1).stream().findFirst().orElseGet(() -> search(title, 1).get(0));
+        audit.record(actor(), "FORGE_DATA_STORE_DOCUMENT_CREATED", "AI", "forge-data-store-document",
+                String.valueOf(added.id()), added.title(), "SUCCESS", "Created Forge Data Store document",
+                write(Map.of("documentType", added.type(), "origin", added.origin(),
+                        "titleLength", added.title().length(), "contentLength", content.length())));
+        return added;
     }
 
     public void removeDocument(long id) {
@@ -189,15 +205,23 @@ public class ForgeIntelligenceStoreService {
         if (denied) throw ApiException.forbidden("Data Store management permission is required");
 
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT id,origin,title FROM forge_ai_documents WHERE id=? AND active=TRUE", id);
+                "SELECT id,document_type,origin,title FROM forge_ai_documents WHERE id=? AND active=TRUE", id);
         if (rows.isEmpty()) throw ApiException.notFound("Data Store document " + id + " not found");
         String origin = str(rows.get(0).get("origin"));
+        String type = str(rows.get(0).get("document_type"));
+        String title = str(rows.get(0).get("title"));
         if ("USER".equalsIgnoreCase(origin)) {
             jdbc.update("DELETE FROM forge_ai_documents WHERE id=?", id);
+            audit.record(actor(), "FORGE_DATA_STORE_DOCUMENT_DELETED", "AI", "forge-data-store-document",
+                    String.valueOf(id), title, "SUCCESS", "Deleted Forge Data Store document",
+                    write(Map.of("documentType", type, "origin", origin, "physicalDelete", true)));
             return;
         }
         jdbc.update("UPDATE forge_ai_documents SET active=FALSE,excluded=TRUE,excluded_by=?,excluded_at=?,updated_at=? WHERE id=?",
                 actor(), Timestamp.from(Instant.now()), Timestamp.from(Instant.now()), id);
+        audit.record(actor(), "FORGE_DATA_STORE_DOCUMENT_EXCLUDED", "AI", "forge-data-store-document",
+                String.valueOf(id), title, "SUCCESS", "Excluded Forge Data Store document",
+                write(Map.of("documentType", type, "origin", origin, "physicalDelete", false)));
     }
 
     public void recordApprovedPlan(long runId, String goal, String summary, JsonNode intent, JsonNode plan,

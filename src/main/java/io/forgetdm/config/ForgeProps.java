@@ -14,6 +14,14 @@ public class ForgeProps {
     private Vault vault = new Vault();
     private Cdc cdc = new Cdc();
     private Staging staging = new Staging();
+    private TestData testData = new TestData();
+
+    /** Tester-first self-service: where provisioned test-data records land (a Postgres target). */
+    public static class TestData {
+        private Long targetDataSourceId;   // null = auto-pick the first PostgreSQL data source
+        public Long getTargetDataSourceId() { return targetDataSourceId; }
+        public void setTargetDataSourceId(Long v) { targetDataSourceId = v; }
+    }
 
     /** Zero-trust encrypted staging (RFP §3.1.2): extracted source data is encrypted at rest in the
      *  storage pool with a key derived from the (Vault-held) masking secret — only the engine can
@@ -185,4 +193,6 @@ public class ForgeProps {
     public void setCdc(Cdc c) { cdc = c; }
     public Staging getStaging() { return staging; }
     public void setStaging(Staging s) { staging = s; }
+    public TestData getTestData() { return testData; }
+    public void setTestData(TestData t) { testData = t; }
 }

@@ -73,6 +73,7 @@ public class MaskingScriptService {
         if (syntaxError != null)
             throw ApiException.bad("Lua syntax error — " + syntaxError);
         MaskingScriptEntity e = repo.findByNameIgnoreCase(name).orElseGet(MaskingScriptEntity::new);
+        boolean update = e.getId() != null;
         if (e.getId() != null) requireEditable(e);
         if (e.getId() == null) {
             e.setName(name);
@@ -83,7 +84,11 @@ public class MaskingScriptService {
         e.setVisibility("PRIVATE".equalsIgnoreCase(in.getVisibility()) ? "PRIVATE" : "GLOBAL");
         e.setUpdatedAt(Instant.now());
         MaskingScriptEntity saved = repo.save(e);
-        audit.log(currentUser(), "MASKING_SCRIPT_SAVED", saved.getName() + " (" + saved.getVisibility() + ")");
+        audit.record(currentUser(), "MASKING_SCRIPT_SAVED", "MASKING", "MASKING_SCRIPT",
+                String.valueOf(saved.getId()), saved.getName(), "SUCCESS",
+                update ? "Updated masking script" : "Created masking script",
+                "{\"operation\":\"" + (update ? "UPDATE" : "CREATE") + "\",\"visibility\":\""
+                        + saved.getVisibility() + "\",\"sourceLength\":" + saved.getLuaSource().length() + "}");
         return saved;
     }
 
@@ -91,7 +96,9 @@ public class MaskingScriptService {
         repo.findById(id).ifPresent(e -> {
             requireEditable(e);
             repo.deleteById(id);
-            audit.log(currentUser(), "MASKING_SCRIPT_DELETED", e.getName());
+            audit.record(currentUser(), "MASKING_SCRIPT_DELETED", "MASKING", "MASKING_SCRIPT",
+                    String.valueOf(id), e.getName(), "SUCCESS", "Deleted masking script",
+                    "{\"visibility\":\"" + e.getVisibility() + "\"}");
         });
     }
 

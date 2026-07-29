@@ -4,6 +4,7 @@ import io.forgetdm.audit.AuditService;
 import io.forgetdm.common.ApiException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.http.HttpStatus;
@@ -69,6 +70,27 @@ class BusinessEntityIdentityServiceTest {
                 new BusinessEntityIdentityService.CrosswalkRequest("CUST-20000", "CUSTOMER", "ACTIVE", 1.0,
                         Map.of(), List.of(link(11L, "10025", "SOURCE_DB2_PK")))));
         assertTrue(ex.getMessage().contains("already linked"));
+    }
+
+    @Test
+    void addLinkWritesStructuredAuditWithoutLeakingExternalId() {
+        Map<String, Object> saved = service.upsert(1L, new BusinessEntityIdentityService.CrosswalkRequest(
+                "CUST-10025", "CUSTOMER", "ACTIVE", 1.0, Map.of(), List.of()));
+        Long subjectId = ((Number) saved.get("id")).longValue();
+
+        service.addLink(1L, subjectId, link(12L, "CARD-778899", "ORACLE_CARD_REF"));
+
+        Long linkId = jdbc.queryForObject("SELECT id FROM be_identity_links WHERE subject_id = ?", Long.class, subjectId);
+        ArgumentCaptor<String> metadata = ArgumentCaptor.forClass(String.class);
+        verify(audit).record(eq("system"), eq("BUSINESS_ENTITY_IDENTITY_LINK_UPSERT"), eq("BUSINESS_ENTITY"),
+                eq("business-entity-identity-link"), eq(String.valueOf(linkId)), eq("entity 1 subject " + subjectId),
+                eq("SUCCESS"), eq("Business Entity identity link upserted"), metadata.capture());
+        String json = metadata.getValue();
+        assertTrue(json.contains("\"entityId\":1"));
+        assertTrue(json.contains("\"subjectId\":" + subjectId));
+        assertTrue(json.contains("\"memberId\":12"));
+        assertTrue(json.contains("\"identityKeyHash\""));
+        assertFalse(json.contains("CARD-778899"));
     }
 
     @Test

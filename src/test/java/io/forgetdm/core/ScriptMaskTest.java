@@ -70,8 +70,30 @@ class ScriptMaskTest {
 
     @Test void sandboxHasNoOsIoOrFiles() {
         MaskingEngine e = engineWith(Map.of(
-                "probe", "return tostring(os) .. \"/\" .. tostring(io) .. \"/\" .. tostring(loadfile) .. \"/\" .. tostring(require)"));
+                "probe", "return tostring(os) .. \"/\" .. tostring(io) .. \"/\" .. tostring(loadfile) .. \"/\" .. tostring(require) .. \"/\" .. tostring(package)"));
+        assertEquals("nil/nil/nil/nil/nil", e.mask(MaskFunction.SCRIPT, "s", "x", "probe", null, ctx()));
+    }
+
+    @Test void sandboxHasNoJavaDebugOrUnsafeRuntimeBridge() {
+        MaskingEngine e = engineWith(Map.of("probe",
+                "return tostring(java) .. \"/\" .. tostring(luajava) .. \"/\" .. tostring(debug) .. \"/\" .. tostring(coroutine)"));
         assertEquals("nil/nil/nil/nil", e.mask(MaskFunction.SCRIPT, "s", "x", "probe", null, ctx()));
+    }
+
+    @Test void scriptGlobalsDoNotLeakBetweenExecutions() {
+        MaskingEngine e = engineWith(Map.of(
+                "writer", "leaked_secret = value\nreturn forge.fpe(value)",
+                "reader", "return leaked_secret == nil and \"clean\" or leaked_secret"));
+        assertNotEquals("secret-123", e.mask(MaskFunction.SCRIPT, "s", "secret-123", "writer", null, ctx()));
+        assertEquals("clean", e.mask(MaskFunction.SCRIPT, "s", "x", "reader", null, ctx()));
+    }
+
+    @Test void helperMutationDoesNotLeakBetweenExecutions() {
+        MaskingEngine e = engineWith(Map.of(
+                "mutator", "forge.hash = function() return 7 end\nreturn tostring(forge.hash(value, 100))",
+                "reader", "return tostring(forge.hash(value, 100))"));
+        assertEquals("7", e.mask(MaskFunction.SCRIPT, "s", "abc", "mutator", null, ctx()));
+        assertNotEquals("7", e.mask(MaskFunction.SCRIPT, "s", "abc", "reader", null, ctx()));
     }
 
     @Test void scriptErrorsFailLoudlyNeverLeak() {

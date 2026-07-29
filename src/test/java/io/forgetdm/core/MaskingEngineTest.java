@@ -265,6 +265,39 @@ class MaskingEngineTest {
         assertEquals("OH", engine.mask(MaskFunction.ADDRESS_US, "addr.us", "12 Rosewood Ave, Columbus, OH 43004, USA", "STATE", "PRESERVE_STATE", ctx));
     }
 
+    @Test void usAddressPreservesEverySupportedState() {
+        Set<String> expectedStates = Set.of(
+                "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA",
+                "HI", "ID", "IL", "IN", "IA", "KS", "KY", "LA", "ME", "MD",
+                "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ",
+                "NM", "NY", "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC",
+                "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV", "WI", "WY");
+        for (String state : expectedStates) {
+            MaskContext row = new MaskContext(1);
+            row.row.put("country", "US");
+            row.row.put("state", state);
+            String full = engine.mask(MaskFunction.ADDRESS_US, "addr.us", "10 Main St, Anywhere, " + state + " 12345, USA",
+                    "FULL", "PRESERVE_STATE", row);
+            assertTrue(full.matches("\\d+ .+, Apt \\d+, .+, " + state + " \\d{5}, USA"), state + " -> " + full);
+            assertEquals(state, engine.mask(MaskFunction.ADDRESS_US, "addr.us", state,
+                    "STATE", "PRESERVE_STATE", row));
+        }
+    }
+
+    @Test void usAddressPartsComeFromTheSameMaskedAddress() {
+        String source = "12 Rosewood Ave, Austin, TX 73301, USA";
+        String full = engine.mask(MaskFunction.ADDRESS_US, "addr.us", source, "FULL", "PRESERVE_STATE", ctx);
+        String line1 = engine.mask(MaskFunction.ADDRESS_US, "addr.us", source, "LINE1", "PRESERVE_STATE", ctx);
+        String city = engine.mask(MaskFunction.ADDRESS_US, "addr.us", source, "CITY", "PRESERVE_STATE", ctx);
+        String state = engine.mask(MaskFunction.ADDRESS_US, "addr.us", source, "STATE", "PRESERVE_STATE", ctx);
+        String zip = engine.mask(MaskFunction.ADDRESS_US, "addr.us", source, "ZIP", "PRESERVE_STATE", ctx);
+
+        assertTrue(full.startsWith(line1 + ", Apt "));
+        assertTrue(full.contains(", " + city + ", " + state + " " + zip + ", USA"));
+        assertEquals("TX", state);
+        assertTrue(zip.matches("\\d{5}"));
+    }
+
     @Test void phoneKeepsCountryCode() {
         String m = engine.mask(MaskFunction.PHONE, "phone", "+1 (415) 555-0182", null, null, ctx);
         assertTrue(m.startsWith("+1 ("));
@@ -319,6 +352,17 @@ class MaskingEngineTest {
                 "SOURCE=region,tier;JOIN=~", composite));
     }
 
+    @Test void directLookupRejectsAmbiguousKeysAndUnknownFallbacks() {
+        assertThrows(IllegalStateException.class, () -> engine.mask(MaskFunction.DIRECT_LOOKUP, "ignored", "a",
+                "a=>Alpha| A =>AlsoAlpha", "TRIM=BOTH;CASE=UPPER", ctx));
+        assertThrows(IllegalStateException.class, () -> engine.mask(MaskFunction.DIRECT_LOOKUP, "ignored", "C",
+                "A=>Alpha|B=>Beta", "NOT_FOUND=SKIP", ctx));
+        assertEquals("Other", engine.mask(MaskFunction.DIRECT_LOOKUP, "ignored", "C",
+                "A=>Alpha|B=>Beta", "NOT_FOUND=DEFAULT;DEFAULT=Other", ctx));
+        assertNull(engine.mask(MaskFunction.DIRECT_LOOKUP, "ignored", "C",
+                "A=>Alpha|B=>Beta", "NOT_FOUND=NULL", ctx));
+    }
+
     @Test void hashLookupSupportsSequentialAndReservedOptimKeys() {
         String table = "-1=>Unknown|-2=>Blank|-3=>Empty|1=>Avery|2=>Jordan|3=>Taylor";
         String first = engine.mask(MaskFunction.HASH_LOOKUP, "table.one", "Customer-10025", table, "SEED=7", ctx);
@@ -330,6 +374,17 @@ class MaskingEngineTest {
         assertEquals("Empty", engine.mask(MaskFunction.HASH_LOOKUP, "ignored", "", table, null, ctx));
         assertThrows(IllegalStateException.class, () -> engine.mask(MaskFunction.HASH_LOOKUP, "ignored", "x",
                 "1=>A|3=>C", null, ctx));
+    }
+
+    @Test void hashLookupRejectsAmbiguousOrMalformedLookupTables() {
+        assertThrows(IllegalStateException.class, () -> engine.mask(MaskFunction.HASH_LOOKUP, "ignored", "x",
+                "1=>A|1=>B", null, ctx));
+        assertThrows(IllegalStateException.class, () -> engine.mask(MaskFunction.HASH_LOOKUP, "ignored", "x",
+                "-1=>Unknown|-1=>AlsoUnknown|1=>A", null, ctx));
+        assertThrows(IllegalStateException.class, () -> engine.mask(MaskFunction.HASH_LOOKUP, "ignored", "x",
+                "1=>A|2=>B|loose-row", null, ctx));
+        assertThrows(IllegalStateException.class, () -> engine.mask(MaskFunction.HASH_LOOKUP, "ignored", null,
+                "1=>A|2=>B", null, ctx));
     }
 
     @Test void hashLookupSupportsMultiColumnDestination() {
@@ -349,6 +404,24 @@ class MaskingEngineTest {
         // Selecting a column beyond the row's width fails closed.
         assertThrows(IllegalStateException.class, () -> engine.mask(MaskFunction.HASH_LOOKUP, "ignored", "Customer-10025",
                 table, "VALUE=3", ctx));
+    }
+
+    @Test void hashLookupCanUseExplicitSourceColumnsLikeOptim() {
+        String table = "1=>Olivia~Johnson|2=>Liam~Smith|3=>Ava~Brown|4=>Noah~Patel|5=>Mia~Davis";
+        MaskContext row = new MaskContext(1);
+        row.row.put("customer_no", "CUST-10025");
+        row.row.put("country_code", "US");
+
+        String first = engine.mask(MaskFunction.HASH_LOOKUP, "target.first_name", "ignored-current-column", table,
+                "SOURCE=customer_no,country_code;SEED=42;VALUE=1", row);
+        String last = engine.mask(MaskFunction.HASH_LOOKUP, "target.last_name", "different-current-column", table,
+                "SOURCE=customer_no,country_code;SEED=42;VALUE=2", row);
+        String whole = engine.mask(MaskFunction.HASH_LOOKUP, "target.full_name", "anything-here", table,
+                "SOURCE=customer_no,country_code;SEED=42", row);
+
+        assertEquals(whole, first + "~" + last);
+        assertThrows(IllegalStateException.class, () -> engine.mask(MaskFunction.HASH_LOOKUP, "target.first_name", "x",
+                table, "SOURCE=customer_no;SEED=42", null));
     }
 
     @Test void governedLookupProviderSupportsCacheControlAndSeededEngines() {

@@ -51,6 +51,30 @@ export const keys = {
     columns: (dataSourceId: number | null | undefined, table: string, schema?: string | null) =>
       ['datascope', 'columns', dataSourceId, schema || '', table] as const
   },
+  dataExplorer: {
+    table: (dataSourceId: number | null | undefined, schema?: string | null, table?: string | null,
+            offset?: number, limit?: number) =>
+      ['data-explorer', dataSourceId || '', schema || '', table || '', offset || 0, limit || 100] as const
+  },
+  topology: {
+    all: ['topology'] as const,
+    detail: (id: number | null | undefined) => ['topology', id || ''] as const,
+    sources: (id: number | null | undefined) => ['topology', id || '', 'sources'] as const,
+    discovery: (id: number | null | undefined) => ['topology', id || '', 'discovery'] as const,
+    graph: (id: number | null | undefined, query: string, sourceBindingId: number | null | undefined) =>
+      ['topology', id || '', 'graph', query, sourceBindingId || ''] as const,
+    columns: (id: number | null | undefined, nodeId: number | null | undefined) =>
+      ['topology', id || '', 'nodes', nodeId || '', 'columns'] as const,
+    versions: (id: number | null | undefined) => ['topology', id || '', 'versions'] as const
+  },
+  scenarioFabric: {
+    domains: ['scenario-fabric', 'domains'] as const,
+    domain: (id: number | null | undefined) => ['scenario-fabric', 'domains', id || ''] as const,
+    blueprints: (domainId?: number | null) =>
+      ['scenario-fabric', 'blueprints', domainId || 'all'] as const,
+    missions: ['scenario-fabric', 'missions'] as const,
+    mission: (id: string | null | undefined) => ['scenario-fabric', 'missions', id || ''] as const
+  },
   policies: {
     all: ['policies'] as const,
     rules: (policyId: number | null | undefined) => ['policy-rules', policyId] as const,
@@ -90,6 +114,11 @@ export const keys = {
   synthetic: {
     generators: ['synthetic', 'generators'] as const,
     valueLists: ['synthetic', 'value-lists'] as const,
+    assetTypes: ['synthetic', 'assets', 'types'] as const,
+    assets: (type?: string | null, status?: string | null, query?: string) =>
+      ['synthetic', 'assets', type || 'all', status || 'all', query || ''] as const,
+    asset: (id: string | null | undefined) => ['synthetic', 'assets', id || ''] as const,
+    assetPlugins: ['synthetic', 'assets', 'plugins'] as const,
     jobs: ['synthetic', 'jobs'] as const,
     job: (id: string | null | undefined) => ['synthetic', 'jobs', id || ''] as const,
     savedJobs: ['synthetic', 'saved-jobs'] as const,

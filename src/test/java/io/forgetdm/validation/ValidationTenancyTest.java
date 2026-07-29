@@ -92,6 +92,14 @@ class ValidationTenancyTest {
         assertEquals(OwnershipGuard.GROUP, saved.getVisibility());
         assertEquals("PASS", saved.getResult());
         verify(connection).close();
+        verify(h.audit).record(eq("alpha"), eq("VALIDATION_PASS"), eq("VALIDATION"),
+                eq("VALIDATION_REPORT"), eq("90"), eq("target-200"), eq("PASS"),
+                eq("Validation completed with 1 finding(s)"), argThat(metadata ->
+                        metadata.contains("\"targetId\":200")
+                                && metadata.contains("\"policyId\":70")
+                                && metadata.contains("\"jobId\":80")
+                                && metadata.contains("\"findingCount\":1")
+                                && !metadata.contains("All checks passed")));
     }
 
     @Test
@@ -151,6 +159,13 @@ class ValidationTenancyTest {
         assertEquals(true, result.get("ok"));
         assertEquals("EMAIL", rule.getFunction());
         verify(h.rules).save(rule);
+        verify(h.audit).record(eq("alpha"), eq("VALIDATION_FIX_APPLIED"), eq("VALIDATION"),
+                eq("MASKING_RULE"), eq("73:customers.email"), eq("customers.email"), eq("SUCCESS"),
+                eq("Applied validation masking fix"), argThat(metadata ->
+                        metadata.contains("\"policyId\":73")
+                                && metadata.contains("\"beforeFunction\":\"REDACT\"")
+                                && metadata.contains("\"afterFunction\":\"EMAIL\"")
+                                && !metadata.contains("param-value")));
     }
 
     private static final class Harness {

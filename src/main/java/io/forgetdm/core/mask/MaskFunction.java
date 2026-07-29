@@ -59,7 +59,13 @@ public enum MaskFunction {
                        // preserved (unlike DATE_SHIFT's per-value pseudo-random shift). param1 = shift spec
                        // "+1y -2m +3w +10d" (no sign = plus); param2 = date format (blank = auto-detect)
 
-    SCRIPT             // user-defined Lua (Optim-style exit) for anything not covered out of the box.
+    SCRIPT,            // user-defined Lua (Optim-style exit) for anything not covered out of the box.
                        // param1 = script name from the Masking Scripts registry, param2 = extra arg exposed
                        // to the script as "param". Sandboxed (no os/io/files); deterministic helpers via forge.*
+
+    SWIFT_MT           // structure-preserving masker for SWIFT MT (FIN) messages stored in a column/blob.
+                       // Parses the {1:}{2:}{4:...} block structure and masks BICs, account numbers, party
+                       // names and references in place — deterministically (BIC->valid BIC, account keeps
+                       // length, name->name) — then repacks so the message still validates. Amounts, dates
+                       // and currencies are left intact so the message stays financially coherent.
 }

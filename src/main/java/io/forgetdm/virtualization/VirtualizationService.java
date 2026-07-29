@@ -179,7 +179,29 @@ public class VirtualizationService {
     /** Cancel a running snapshot/provision op (kills the engine container + interrupts the worker). */
     public Map<String, Object> cancelOperation(String id) {
         if (!ops.cancel(id)) throw ApiException.bad("Operation is not running (already finished, or unknown id).");
-        return operation(id);
+        Map<String, Object> view = operation(id);
+        audit.record(currentActor(), "VIRT_OPERATION_CANCEL_REQUESTED", "VIRTUALIZATION", "virtual-operation",
+                id, String.valueOf(view.getOrDefault("label", id)), "SUCCESS",
+                "Virtualization operation cancellation requested", operationMetadata(view));
+        return view;
+    }
+
+    private static String currentActor() {
+        return io.forgetdm.security.AccessContext.current()
+                .map(io.forgetdm.security.AccessPrincipal::username).orElse("system");
+    }
+
+    private static String operationMetadata(Map<String, Object> view) {
+        Object stages = view.get("stages");
+        int stageCount = stages instanceof Collection<?> c ? c.size() : 0;
+        return "{\"kind\":\"" + jsonSafe(String.valueOf(view.getOrDefault("kind", ""))) + "\""
+                + ",\"status\":\"" + jsonSafe(String.valueOf(view.getOrDefault("status", ""))) + "\""
+                + ",\"stageCount\":" + stageCount + "}";
+    }
+
+    private static String jsonSafe(String value) {
+        return value == null ? "" : value.replace("\\", "\\\\").replace("\"", "\\\"")
+                .replace("\r", "\\r").replace("\n", "\\n");
     }
 
     // ------------------------------------------------------------ ingestion

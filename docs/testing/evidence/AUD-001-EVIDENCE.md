@@ -2,6 +2,19 @@
 
 **Story:** AUD-001 (P0, All lanes)
 **Spec:** `docs/testing/cases/ready/AUD-001.md`
+
+**Current disposition override (2026-07-24):** **PARTIAL / BLOCKED**. Current evidence position is
+**7 PASS / 3 PARTIAL**. Retained lifecycle evidence closes AUD-001-02. The request-level fallback
+audit guard closes silent material-action gaps but does not replace rich business-object audit
+identity, so AUD-001-01 remains partial. Synchronous synthetic direct generation now emits structured
+start/completed/failed audit events with sanitized plan metadata. DataScope nested design mutations now have structured
+domain audit coverage for table profiles, column overrides, tool PKs, tool relationships, and
+traversal rules. Provision job deletion and sample export now have structured resource audit,
+including protected sample-download evidence without row-value leakage. Agent action rejection and
+Forge Data Store sync/manual-document/delete operations now have structured AI audit events without
+document-body leakage. Virtualization operation cancellation now has structured audit coverage.
+Focused governance tests for Business Entity, classic self-service, enterprise
+self-service, and integrations pass for AUD-001-03, but live maker/checker evidence is still pending.
 **Execution status:** **FAIL → substantially remediated.** First pass 2026-07-18: 3 PASS / 5 FAIL / 2 NOT EXECUTED.
 After fixes and live re-verification: **6 PASS / 2 PARTIAL / 2 NOT EXECUTED**, with 5 defects closed.
 Story remains `status:blocked` pending DEF-0010 completion, cases 02/03, the coverage matrix,
@@ -37,6 +50,65 @@ re-verified and closed.
 | 09 | Leakage | **PASS (with hardening risk)** | Scanned all 3,010 events (1.48 MB): **no** passwords, API tokens, bearer headers, session cookies, SSN patterns or emails. However 14 events embed **raw JDBC URLs** (`jdbc:postgresql://localhost:5433/sourcedb`, `jdbc:oracle:thin:@…`), one with a query string. No credentials present today (`user=` 0, `//user:pass@` 0), but the URL is logged verbatim so a credential-bearing URL would be persisted in clear. → [DEF-0013](../defects/DEF-0013-audit-records-raw-jdbc-urls.md) |
 | 10 | Authorization | **PASS** | `rbac_engineer` (no `audit.read`) → **403** on both `/api/audit` and `/api/audit/export.csv`. `rbac_auditor` (has `audit.read`) → **200** on both. |
 
+## Current case disposition override (2026-07-24)
+
+| # | Case | Current result | Evidence |
+|---|---|---|---|
+| 01 | CRUD coverage | **PARTIAL** | `HTTP_MATERIAL_ACTION` fallback now records successful material API requests when no domain audit event was written. Synchronous synthetic direct generation now emits structured direct-run events; DataScope nested design mutations emit structured domain events for table profiles, column overrides, tool PKs, tool relationships, and traversal rules; provisioning delete/sample export and AI Data Store changes now emit structured resource events. Strict object-level forensic identity still requires migration of the remaining legacy/partial actions. |
+| 02 | Execution lifecycle | **PASS** | [AUD-001-LIFECYCLE-2026-07-18.md](AUD-001-LIFECYCLE-2026-07-18.md) proves mapping, provision, synthetic, unstructured, and mainframe complete/fail/retry/cancel events. |
+| 03 | Governance | **PARTIAL** | `BusinessEntityEnterpriseServiceTest`, `SelfServiceServiceTest`, `EnterpriseSelfServiceServiceTest`, and `IntegrationWebhookServiceTest` prove structured maker/checker governance, self-service approval, package promotion, integration endpoint/runner evidence, and secret-free decision metadata; live maker/checker script remains pending. |
+| 04 | Export events | **PASS** | `AUDIT_EXPORTED` live evidence retained below. |
+| 05 | Denial | **PASS** | Failed login, access denial, validation failure, and dependency failure audit paths are covered by live/focused gates. |
+| 06 | Search / facets / stats | **PASS** | Existing live evidence retained below. |
+| 07 | Export limits | **PASS** | Existing live evidence retained below. |
+| 08 | Integrity | **PARTIAL** | Active/post-fix chains verify and disposable tamper tests pass; historical live ledger still needs operator-approved re-anchor. |
+| 09 | Leakage | **PASS** | Existing live leak scan plus structured governance metadata tests. |
+| 10 | Authorization | **PASS** | Existing RBAC/audit-read evidence retained below. |
+
+## Re-verification after fallback audit guard (2026-07-24)
+
+| Gate | Result | Evidence |
+|---|---|---|
+| Successful material request fallback | **PASS** | `AccessControlFilterAuditFallbackTest` proves a successful unaudited `POST /api/datasources` records `HTTP_MATERIAL_ACTION` with actor, path, outcome, status, method, and correlation metadata. |
+| Duplicate suppression | **PASS** | The fallback is suppressed when `AuditService` has already marked the request as audited, so explicit domain events remain authoritative. |
+| Read-noise suppression | **PASS** | Ordinary `GET /api/datasources` does not create fallback audit noise; material downloads/exports do. |
+| Failure separation | **PASS** | A 409 material request does not receive a success fallback; failures stay with denial/validation/dependency audit paths. |
+| Focused regression | **PASS** | `mvn "-Dtest=AccessControlFilterAuditFallbackTest,AuditContextTest,AuditControllerTenancyTest,AuditHashChainTest,Rbac001RoutePermissionMatrixTest,Rbac001ControllerInventoryTest,GlobalExceptionAuditTest" test` -> 115 tests, 0 failures, 0 errors. |
+| Governance focused gate | **PASS** | `mvn "-Dtest=BusinessEntityEnterpriseServiceTest" test` -> 11 tests, 0 failures, 0 errors. |
+| Self-service structured approval audit | **PASS** | Classic and enterprise self-service now use `audit.record(...)` for template/product publish, request, approve/reject, and fulfillment without persisting decision notes in audit metadata. `mvn "-Dtest=SelfServiceServiceTest,EnterpriseSelfServiceServiceTest" test` -> 3 tests, 0 failures, 0 errors. |
+| Integration structured audit | **PASS** | `IntegrationWebhookServiceTest` proves endpoint create/update/delete, test-delivery queue, and retry emit structured audit events with endpoint/delivery identity and without webhook URL, secret-env name, or payload leakage. |
+| Enterprise self-service operational audit | **PASS** | `EnterpriseSelfServiceServiceTest` proves cancel, comment, and runner export emit structured ledger events without raw cancellation reason, comment text, runner command, or token leakage. |
+| Automation/self-service focused gate | **PASS** | `mvn "-Dtest=IntegrationWebhookServiceTest,SelfServiceServiceTest,EnterpriseSelfServiceServiceTest" test` -> 8 tests, 0 failures, 0 errors. |
+| DataScope nested design audit | **PASS** | `DataSetAuditCoverageTest` proves table profile, column override, tool PK, tool relationship, and traversal rule mutations emit structured audit events without leaking profile filters, literal override values, relationship notes, or condition SQL. |
+| DataScope focused gate | **PASS** | `mvn "-Dtest=DataSetAuditCoverageTest,DataSetChildIsolationTest,DataSetReferenceIsolationTest,DataSetDirectiveTest" test` -> 14 tests, 0 failures, 0 errors. |
+| Provision sample/export audit | **PASS** | `ProvisioningTenancyTest` proves `PROVISION_JOB_DELETED` and `PROVISION_SAMPLE_EXPORTED` carry actor/job/resource/outcome metadata and that sample audit metadata excludes returned row values such as SSNs. |
+| Provision focused gate | **PASS** | `mvn "-Dtest=ProvisioningTenancyTest" test` -> 8 tests, 0 failures, 0 errors. |
+| AI and Forge Data Store audit | **PASS** | `AgentServiceTest` and `ForgeIntelligenceStoreServiceTest` prove agent action rejection plus Data Store sync/manual-document/delete/exclude emit structured audit events without raw document content, searchable text, warning bodies, or sample metadata leakage. |
+| AI focused gate | **PASS** | `mvn "-Dtest=ForgeIntelligenceStoreServiceTest,AgentServiceTest" test` -> 7 tests, 0 failures, 0 errors. |
+| Business-entity identity link audit | **PASS** | `BusinessEntityIdentityServiceTest` proves standalone identity-link creation records `BUSINESS_ENTITY_IDENTITY_LINK_UPSERT` with link/entity/subject identity and without raw external-id leakage. |
+| Business-entity identity focused gate | **PASS** | `mvn "-Dtest=BusinessEntityIdentityServiceTest" test` -> 5 tests, 0 failures, 0 errors. |
+| Mainframe registry audit | **PASS** | `MainframeControllerTenancyTest` proves connection create/update/delete, copybook create/update/delete, and copybook-mask replace emit structured audit events without passwords, host/path/user values, copybook source text, field paths, or mask params in metadata. |
+| Mainframe registry focused gate | **PASS** | `mvn "-Dtest=MainframeControllerTenancyTest" test` -> 9 tests, 0 failures, 0 errors. |
+| Virtualization cancel audit | **PASS** | `VirtualizationAuditCoverageTest` proves successful operation cancellation records structured operation identity/outcome and that an unknown/already-finished operation does not record a false success. |
+| Virtualization focused gate | **PASS** | `mvn "-Dtest=VirtualizationAuditCoverageTest" test` -> 2 tests, 0 failures, 0 errors. |
+| Synthetic direct generation audit | **PASS** | `SyntheticDirectGenerationAuditTest` proves synchronous generation records `SYNTHETIC_DIRECT_GENERATION_STARTED`, terminal success/failure, direct-run identity, plan hash, row/target metadata, and excludes literal/generated row payloads. |
+| Reservation and RI registry audit | **PASS** | `ReservationAuditCoverageTest` and `RiRegistryAuditCoverageTest` prove reservation find/release and RI PK/relationship create/update/delete emit structured events with safe resource metadata and no row-key, criteria SQL, purpose text, or relationship description leakage. |
+| Reservation/RI focused gate | **PASS** | `mvn "-Dtest=ReservationAuditCoverageTest,RiRegistryAuditCoverageTest" test` -> 2 tests, 0 failures, 0 errors. |
+| Authentication lifecycle audit | **PASS** | `AuthenticationAuditCoverageTest` proves structured login failure, login success, and logout events carry explicit auth-session identity/outcome while excluding attempted/correct passwords and session tokens. |
+| Authentication focused gate | **PASS** | `mvn "-Dtest=AuthenticationAuditCoverageTest" test` -> 1 test, 0 failures, 0 errors. |
+| Unstructured masking deletion audit | **PASS** | `UnstructuredMaskingTenancyTest` proves profile/job deletion carries explicit identity/outcome while excluding rule payloads and encrypted-vault storage keys. |
+| Unstructured focused gate | **PASS** | `mvn "-Dtest=UnstructuredMaskingTenancyTest" test` -> 7 tests, 0 failures, 0 errors. |
+| Validation report/fix audit | **PASS** | `ValidationTenancyTest` proves report creation and masking-rule remediation carry explicit report/rule identity and lineage without findings or rule-parameter leakage; the permission gate remains enforced. |
+| Validation focused gate | **PASS** | `mvn "-Dtest=ValidationTenancyTest,ValidationApplyFixPermissionTest" test` -> 6 tests, 0 failures, 0 errors. |
+| Masking script registry audit | **PASS** | `MaskingScriptAuditCoverageTest` proves save/delete events carry explicit script identity, operation, visibility, source length, and outcome without Lua-source leakage. |
+| Masking script focused gate | **PASS** | `mvn "-Dtest=MaskingScriptAuditCoverageTest" test` -> 1 test, 0 failures, 0 errors. |
+| DataScope saved-job audit | **PASS** | `DataScopeJobAuditCoverageTest` proves create/update/delete/run/schedule emit explicit saved-job identity, actor, run/approval state, and outcome without description, saved-spec, or subset-filter leakage. |
+| DataScope saved-job focused gate | **PASS** | `mvn "-Dtest=DataScopeJobAuditCoverageTest,DataScopeJobScheduleIsolationTest" test` -> 2 tests, 0 failures, 0 errors. |
+| Synthetic partition/saved-job audit | **PASS** | `SyntheticPartitionAndSavedJobAuditTest` proves partition cancel/retry and reusable-job launch carry explicit job/partition/table/saved-job identity, state transitions, actor, and outcome without raw partition errors, descriptions, or generator plan literals. |
+| Value-list audit | **PASS** | `ValueListAuditCoverageTest` proves manual save, live-column import, and delete carry explicit list/source identity and safe counts without reference values or descriptions. |
+| Synthetic/value-list focused gate | **PASS** | `mvn "-Dtest=ValueListAuditCoverageTest,SyntheticPartitionAndSavedJobAuditTest" test` -> 3 tests, 0 failures, 0 errors. |
+| AUD-001 focused rollup | **PASS** | Expanded focused set including authentication, unstructured, validation, masking scripts, DataScope saved jobs, synthetic partitions/saved-job launch, and value lists -> 203 tests, 0 failures, 0 errors. |
+
 ## Key root causes (source-corroborated)
 
 **DEF-0008 — failed-login audit is rolled back.** The code *does* call
@@ -63,7 +135,7 @@ distinguish a structural fork from real tampering, and tampering *after* the bre
 | 07 Export limits | FAIL | **PASS** | `X-Total-Count: 3016`, `X-Exported-Count: 3016`, `X-Export-Limit: 5000`, `X-Truncated: false`; `# TRUNCATED` row appended when capped. |
 | 08 Integrity | FAIL | **PARTIAL** | Verified events **11 → 2,345**; walk reaches seq **3,052** (was 702); 10 breaks reported with seq + reason; 10 valid segments. Chain no longer aborts. Still `valid:false` — 7 genuine historical `LINK_BREAK`s plus 3 false `CONTENT_MISMATCH` now tracked as [DEF-0015](../defects/DEF-0015-audit-hash-timestamp-rounding.md). |
 | 09 Leakage | PASS (risk) | **PASS (hardened)** | Credential-bearing URL recorded as `jdbc:postgresql://dbhost:5432/salesdb?user=***&password=***&ssl=true` (68 chars vs 104 raw) — userinfo and both credential params removed, host/db/benign param kept. |
-| 01 CRUD | FAIL | **PARTIAL** | Resource identity now populated on policy/ACCESS_DENIED/export events (`resourceType=policy`, `resourceId=37`, `resourceName=…`) and the `resourceType=policy` filter returns results (was 0). Remaining ~90 actions still use the legacy 3-arg `log()` → DEF-0010 stays open. |
+| 01 CRUD | FAIL | **PARTIAL** | Resource identity now populated on policy/ACCESS_DENIED/export events (`resourceType=policy`, `resourceId=37`, `resourceName=…`) and the `resourceType=policy` filter returns results (was 0). The current matrix still has 78 partial mutation rows and 123 legacy 3-arg `log()` call sites → DEF-0010 stays open. |
 
 **DEF-0015 re-verified and closed (2026-07-18).** After the millisecond-truncation fix: total events
 3,013 → 3,058 (+45) and `verifiedCount` 2,345 → 2,390 (+45) — every post-fix event verified, with
@@ -86,10 +158,11 @@ alarm is the worst outcome for this control, so this is treated as HIGH.
 ## Verdict
 
 AUD-001 does **not** pass. Its exit criteria require "complete coverage, valid hash chain, and zero
-secret/clear-PII leakage". Export and failed-auth auditing now pass, and resource identity is present
-on the hardened paths, but coverage remains incomplete across legacy actions and cases 02/03 have not
-been executed. The historical chain remains invalid by design until an operator-approved re-anchor.
-Leakage is clean.
+secret/clear-PII leakage". Export, failed-auth auditing, retained lifecycle coverage, DataScope
+nested design audit, protected provision sample export audit, AI Data Store audit, virtualization cancel audit, reservation/RI registry audit, and focused governance/self-service/integration gates now pass, and resource
+identity is present on the hardened paths. Coverage remains incomplete across other legacy actions,
+and the historical chain remains invalid by design until an operator-approved re-anchor. Leakage is
+clean.
 
 ## Exit checklist
 
@@ -97,8 +170,9 @@ Leakage is clean.
 - [ ] DEF-0010 completed; DEF-0011 and DEF-0012 are closed.
 - [x] DEF-0013 (LOW) hardening.
 - [x] DEF-0015 false tamper alarm fixed and verified live.
-- [ ] AUD-001-02 and AUD-001-03 executed (job lifecycle + governance).
-- [ ] Coverage matrix built mapping every material controller action to its expected event.
+- [x] AUD-001-02 retained lifecycle evidence executed (job lifecycle).
+- [ ] AUD-001-03 live governance evidence executed; focused governance gates pass.
+- [x] Coverage matrix built mapping every material controller action to its expected event.
 - [ ] Second reviewer sign-off; story stays `status:blocked`.
 
 ## V62 first-boot verification (2026-07-18)

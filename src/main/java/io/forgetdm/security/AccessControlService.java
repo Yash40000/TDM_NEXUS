@@ -165,7 +165,9 @@ public class AccessControlService {
         UserSecret candidate = rows.isEmpty() ? null : rows.get(0);
         boolean passwordOk = PasswordHasher.verify(password, candidate == null ? dummyHash : candidate.passwordHash);
         if (candidate == null || !candidate.active || !passwordOk) {
-            audit.log(username == null || username.isBlank() ? "anonymous" : username, "LOGIN_FAILED", "Invalid username/password");
+            String attemptedUsername = username == null || username.isBlank() ? "anonymous" : username.trim();
+            audit.record(attemptedUsername, "LOGIN_FAILED", "SECURITY", "auth-session", null,
+                    attemptedUsername, "FAILURE", "Authentication rejected", null);
             throw new ApiException(HttpStatus.UNAUTHORIZED, "Invalid username or password");
         }
 
@@ -176,14 +178,17 @@ public class AccessControlService {
         jdbc.update("INSERT INTO forge_sessions(token_hash, user_id, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?)",
                 tokenHash(token), user.id, ts(now), ts(expires), ts(now));
         AccessPrincipal principal = principal(user.id);
-        audit.log(user.username, "LOGIN_SUCCESS", "User signed in");
+        audit.record(user.username, "LOGIN_SUCCESS", "SECURITY", "auth-session",
+                String.valueOf(user.id), user.username, "SUCCESS", "User signed in",
+                "{\"expiresAt\":\"" + expires + "\"}");
         return new LoginResult(token, expires, principal);
     }
 
     @Transactional
     public void logout(String token) {
         if (token == null || token.isBlank()) return;
-        principalFromToken(token).ifPresent(p -> audit.log(p.username(), "LOGOUT", "User signed out"));
+        principalFromToken(token).ifPresent(p -> audit.record(p.username(), "LOGOUT", "SECURITY",
+                "auth-session", String.valueOf(p.userId()), p.username(), "SUCCESS", "User signed out", null));
         jdbc.update("DELETE FROM forge_sessions WHERE token_hash = ?", tokenHash(token));
     }
 

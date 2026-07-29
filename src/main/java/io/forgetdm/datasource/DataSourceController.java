@@ -41,6 +41,13 @@ public class DataSourceController {
     public List<Map<String, Object>> tables(@PathVariable Long id, @RequestParam(required = false) String schema) {
         return svc.tables(id, schema);
     }
+    @GetMapping("/{id}/resolve")
+    public Map<String, Object> resolve(@PathVariable Long id,
+                                       @RequestParam(required = false) String schema,
+                                       @RequestParam String table,
+                                       @RequestParam(required = false) String column) {
+        return svc.resolveMetadataReference(id, schema, table, column);
+    }
     @GetMapping("/{id}/tables/{table}/columns")
     public List<Map<String, Object>> columns(@PathVariable Long id, @PathVariable String table,
                                              @RequestParam(required = false) String schema) {

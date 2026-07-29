@@ -11,6 +11,7 @@ import {
   Loader,
   Modal,
   Paper,
+  Portal,
   Select,
   Stack,
   Text,
@@ -688,6 +689,7 @@ export function PiiDiscoveryPage() {
           </section>
 
           {workspace ? (
+            <Portal>
             <div className="pii-focus-workspace" role="dialog" aria-modal="true" aria-label={`${workspaceTitle(workspace)} workspace`}>
               <header className="pii-focus-workspace-head">
                 <Group gap="sm" wrap="nowrap">
@@ -711,19 +713,24 @@ export function PiiDiscoveryPage() {
                       Download CSV
                     </Button>
                   ) : null}
-                  <Tooltip label="Close workspace">
-                    <ActionIcon size="lg" variant="subtle" aria-label="Close focused workspace" onClick={() => setWorkspace(null)}><IconX size={20} /></ActionIcon>
-                  </Tooltip>
+                  <Button
+                    size="xs"
+                    variant="default"
+                    leftSection={<IconX size={15} />}
+                    onClick={() => setWorkspace(null)}
+                  >
+                    Close
+                  </Button>
                 </Group>
               </header>
-              <div className="pii-focus-workspace-body">
+              <div className={`pii-focus-workspace-body${workspace === 'findings' && !selectedPolicy ? ' is-findings' : ''}`}>
 
             {workspace === 'findings' && selectedPolicy ? (
               <PolicyRulesWorkspace policy={selectedPolicy} rules={policyRules} loading={policyRulesQuery.isLoading || policyRulesQuery.isFetching} />
             ) : null}
 
             {workspace === 'findings' && !selectedPolicy ? (
-              <Paper className="pii-panel" p={0}>
+              <Paper className="pii-panel pii-findings-panel" p={0}>
                 <div className="pii-panel-head">
                   <div>
                     <Text fw={760}>Findings review</Text>
@@ -805,6 +812,7 @@ export function PiiDiscoveryPage() {
 
               </div>
             </div>
+            </Portal>
           ) : null}
         </Stack>
 

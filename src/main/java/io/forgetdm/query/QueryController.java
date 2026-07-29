@@ -23,4 +23,41 @@ public class QueryController {
         Long id = (idNode.isMissingNode() || idNode.isNull()) ? null : idNode.asLong();
         return svc.run(id, body.path("sql").asText(null));
     }
+
+    @PostMapping("/execute")
+    public Map<String, Object> execute(@RequestBody JsonNode body) {
+        JsonNode idNode = body.path("dataSourceId");
+        Long id = (idNode.isMissingNode() || idNode.isNull()) ? null : idNode.asLong();
+        return svc.execute(id, body.path("sql").asText(null));
+    }
+
+    @PostMapping("/table/read")
+    public Map<String, Object> readTable(@RequestBody TableReadRequest request) {
+        return svc.readTable(request);
+    }
+
+    @PostMapping("/table/insert")
+    public Map<String, Object> insert(@RequestBody TableInsertRequest request) {
+        return svc.insert(request);
+    }
+
+    @PostMapping("/table/update")
+    public Map<String, Object> update(@RequestBody TableUpdateRequest request) {
+        return svc.update(request);
+    }
+
+    @PostMapping("/table/delete")
+    public Map<String, Object> delete(@RequestBody TableDeleteRequest request) {
+        return svc.delete(request);
+    }
+
+    public record TableReadRequest(Long dataSourceId, String schema, String table, Integer limit, Integer offset) {}
+
+    public record TableInsertRequest(Long dataSourceId, String schema, String table, Map<String, Object> values) {}
+
+    public record TableUpdateRequest(Long dataSourceId, String schema, String table,
+                                     Map<String, Object> keyValues, Map<String, Object> values) {}
+
+    public record TableDeleteRequest(Long dataSourceId, String schema, String table,
+                                     Map<String, Object> keyValues) {}
 }

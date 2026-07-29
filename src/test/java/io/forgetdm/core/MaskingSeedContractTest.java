@@ -206,7 +206,22 @@ class MaskingSeedContractTest {
         add(cases, MaskFunction.DATE_SPLIT, "1987", "dob_year", "dd=dob_day,mm=dob_month,yyyy=dob_year");
         add(cases, MaskFunction.AGE, "2026-01-31", "+1y -2m +3d", "yyyy-MM-dd");
         add(cases, MaskFunction.SCRIPT, "Jane1234", "mask003-script", "reference");
+        add(cases, MaskFunction.SWIFT_MT, swiftMt(), null, null);
         return cases;
+    }
+
+    private static String swiftMt() {
+        return String.join("\r\n",
+                "{1:F01BANKBEBBAXXX0000000000}{2:I103DEUTDEFFXXXXN}{4:",
+                ":20:REF20240719",
+                ":23B:CRED",
+                ":32A:240719USD1500,00",
+                ":50K:/12345678",
+                "JOHN DOE",
+                ":59:/87654321",
+                "JANE SMITH",
+                ":71A:SHA",
+                "-}");
     }
 
     private static String lookupValues() {

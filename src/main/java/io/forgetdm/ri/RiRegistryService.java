@@ -1,13 +1,18 @@
 package io.forgetdm.ri;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.forgetdm.audit.AuditService;
 import io.forgetdm.common.ApiException;
 import io.forgetdm.security.AccessContext;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.support.GeneratedKeyHolder;
+import org.springframework.jdbc.support.KeyHolder;
 import org.springframework.stereotype.Service;
 
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -29,6 +34,7 @@ public class RiRegistryService {
 
     private final JdbcTemplate jdbc;
     private final AuditService audit;
+    private final ObjectMapper json = new ObjectMapper();
 
     public RiRegistryService(JdbcTemplate jdbc, AuditService audit) {
         this.jdbc = jdbc;
@@ -59,14 +65,30 @@ public class RiRegistryService {
         String visibility = normalizeVisibility(req.visibility());
         Long groupId = resolveOwnerGroup(visibility, req.ownerGroupId());
         Instant now = Instant.now();
-        jdbc.update("INSERT INTO ri_primary_key(name, description, visibility, owner_user_id, owner_username, " +
-                        "owner_group_id, data_source_id, schema_name, table_name, key_columns, created_at, updated_at) " +
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                blankNull(req.name()), blankNull(req.description()), visibility, currentUserId(), currentUsername(),
-                groupId, req.dataSourceId(), blankNull(req.schemaName()), req.tableName().trim(),
-                normalizeColumns(req.keyColumns()), ts(now), ts(now));
-        audit.log(currentUsername(), "RI_PK_CREATED",
-                "table=" + req.tableName() + " cols=" + normalizeColumns(req.keyColumns()) + " visibility=" + visibility);
+        String keyColumns = normalizeColumns(req.keyColumns());
+        String sql = "INSERT INTO ri_primary_key(name, description, visibility, owner_user_id, owner_username, " +
+                "owner_group_id, data_source_id, schema_name, table_name, key_columns, created_at, updated_at) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        KeyHolder keys = new GeneratedKeyHolder();
+        jdbc.update(con -> {
+            PreparedStatement ps = con.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS);
+            ps.setObject(1, blankNull(req.name()));
+            ps.setObject(2, blankNull(req.description()));
+            ps.setString(3, visibility);
+            ps.setObject(4, currentUserId());
+            ps.setString(5, currentUsername());
+            ps.setObject(6, groupId);
+            ps.setLong(7, req.dataSourceId());
+            ps.setObject(8, blankNull(req.schemaName()));
+            ps.setString(9, req.tableName().trim());
+            ps.setString(10, keyColumns);
+            ps.setTimestamp(11, ts(now));
+            ps.setTimestamp(12, ts(now));
+            return ps;
+        }, keys);
+        Long id = generatedId(keys);
+        auditKey("RI_PK_CREATED", id, req.dataSourceId(), req.schemaName(), req.tableName(), keyColumns,
+                visibility, groupId, null);
         return Map.of("status", "created");
     }
 
@@ -79,14 +101,20 @@ public class RiRegistryService {
                         "schema_name=?, table_name=?, key_columns=?, updated_at=? WHERE id=?",
                 blankNull(req.name()), blankNull(req.description()), visibility, groupId,
                 blankNull(req.schemaName()), req.tableName().trim(), normalizeColumns(req.keyColumns()), ts(Instant.now()), id);
-        audit.log(currentUsername(), "RI_PK_UPDATED", "id=" + id + " table=" + req.tableName());
+        auditKey("RI_PK_UPDATED", id, valueAsLong(existing.get("dataSourceId"), req.dataSourceId()),
+                req.schemaName(), req.tableName(), normalizeColumns(req.keyColumns()), visibility, groupId,
+                safeString(existing.get("tableName")));
         return Map.of("status", "updated");
     }
 
     public void deleteKey(long id) {
-        requireManage(oneKey(id));
+        Map<String, Object> existing = oneKey(id);
+        requireManage(existing);
         jdbc.update("DELETE FROM ri_primary_key WHERE id=?", id);
-        audit.log(currentUsername(), "RI_PK_DELETED", "id=" + id);
+        auditKey("RI_PK_DELETED", id, valueAsLong(existing.get("dataSourceId"), null),
+                safeString(existing.get("schemaName")), safeString(existing.get("tableName")),
+                safeString(existing.get("keyColumns")), safeString(existing.get("visibility")),
+                valueAsLong(existing.get("ownerGroupId"), null), null);
     }
 
     // ----------------------------------------------------------------- relationships
@@ -109,41 +137,74 @@ public class RiRegistryService {
         String visibility = normalizeVisibility(req.visibility());
         Long groupId = resolveOwnerGroup(visibility, req.ownerGroupId());
         Instant now = Instant.now();
-        jdbc.update("INSERT INTO ri_relationship(name, description, visibility, owner_user_id, owner_username, " +
-                        "owner_group_id, data_source_id, child_schema, child_table, child_columns, parent_schema, " +
-                        "parent_table, parent_columns, relationship_type, cardinality_min, cardinality_max, created_at, updated_at) " +
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                blankNull(req.name()), blankNull(req.description()), visibility, currentUserId(), currentUsername(),
-                groupId, req.dataSourceId(), blankNull(req.childSchema()), req.childTable().trim(), childCols,
-                blankNull(req.parentSchema()), req.parentTable().trim(), parentCols, normalizeRelType(req.relationshipType()),
-                req.cardinalityMin(), req.cardinalityMax(), ts(now), ts(now));
-        audit.log(currentUsername(), "RI_REL_CREATED",
-                req.childTable() + "(" + childCols + ") -> " + req.parentTable() + "(" + parentCols + ") visibility=" + visibility);
+        String relType = normalizeRelType(req.relationshipType());
+        String sql = "INSERT INTO ri_relationship(name, description, visibility, owner_user_id, owner_username, " +
+                "owner_group_id, data_source_id, child_schema, child_table, child_columns, parent_schema, " +
+                "parent_table, parent_columns, relationship_type, cardinality_min, cardinality_max, created_at, updated_at) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+        KeyHolder keys = new GeneratedKeyHolder();
+        jdbc.update(con -> {
+            PreparedStatement ps = con.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS);
+            ps.setObject(1, blankNull(req.name()));
+            ps.setObject(2, blankNull(req.description()));
+            ps.setString(3, visibility);
+            ps.setObject(4, currentUserId());
+            ps.setString(5, currentUsername());
+            ps.setObject(6, groupId);
+            ps.setLong(7, req.dataSourceId());
+            ps.setObject(8, blankNull(req.childSchema()));
+            ps.setString(9, req.childTable().trim());
+            ps.setString(10, childCols);
+            ps.setObject(11, blankNull(req.parentSchema()));
+            ps.setString(12, req.parentTable().trim());
+            ps.setString(13, parentCols);
+            ps.setString(14, relType);
+            ps.setObject(15, req.cardinalityMin());
+            ps.setObject(16, req.cardinalityMax());
+            ps.setTimestamp(17, ts(now));
+            ps.setTimestamp(18, ts(now));
+            return ps;
+        }, keys);
+        Long id = generatedId(keys);
+        auditRelationship("RI_REL_CREATED", id, req.dataSourceId(), req.childSchema(), req.childTable(), childCols,
+                req.parentSchema(), req.parentTable(), parentCols, relType, visibility, groupId,
+                req.cardinalityMin(), req.cardinalityMax(), null);
         return Map.of("status", "created");
     }
 
     public Map<String, Object> updateRelationship(long id, RelationshipRequest req) {
-        requireManage(oneRelationship(id));
+        Map<String, Object> existing = oneRelationship(id);
+        requireManage(existing);
         String childCols = normalizeColumns(req.childColumns());
         String parentCols = normalizeColumns(req.parentColumns());
         if (childCols.split(",").length != parentCols.split(",").length)
             throw ApiException.bad("child and parent column counts must match");
         String visibility = normalizeVisibility(req.visibility());
         Long groupId = resolveOwnerGroup(visibility, req.ownerGroupId());
+        String relType = normalizeRelType(req.relationshipType());
         jdbc.update("UPDATE ri_relationship SET name=?, description=?, visibility=?, owner_group_id=?, child_schema=?, " +
                         "child_table=?, child_columns=?, parent_schema=?, parent_table=?, parent_columns=?, " +
                         "relationship_type=?, cardinality_min=?, cardinality_max=?, updated_at=? WHERE id=?",
                 blankNull(req.name()), blankNull(req.description()), visibility, groupId, blankNull(req.childSchema()),
                 req.childTable().trim(), childCols, blankNull(req.parentSchema()), req.parentTable().trim(), parentCols,
-                normalizeRelType(req.relationshipType()), req.cardinalityMin(), req.cardinalityMax(), ts(Instant.now()), id);
-        audit.log(currentUsername(), "RI_REL_UPDATED", "id=" + id);
+                relType, req.cardinalityMin(), req.cardinalityMax(), ts(Instant.now()), id);
+        auditRelationship("RI_REL_UPDATED", id, valueAsLong(existing.get("dataSourceId"), req.dataSourceId()),
+                req.childSchema(), req.childTable(), childCols, req.parentSchema(), req.parentTable(), parentCols,
+                relType, visibility, groupId, req.cardinalityMin(), req.cardinalityMax(),
+                safeString(existing.get("childTable")) + "->" + safeString(existing.get("parentTable")));
         return Map.of("status", "updated");
     }
 
     public void deleteRelationship(long id) {
-        requireManage(oneRelationship(id));
+        Map<String, Object> existing = oneRelationship(id);
+        requireManage(existing);
         jdbc.update("DELETE FROM ri_relationship WHERE id=?", id);
-        audit.log(currentUsername(), "RI_REL_DELETED", "id=" + id);
+        auditRelationship("RI_REL_DELETED", id, valueAsLong(existing.get("dataSourceId"), null),
+                safeString(existing.get("childSchema")), safeString(existing.get("childTable")), safeString(existing.get("childColumns")),
+                safeString(existing.get("parentSchema")), safeString(existing.get("parentTable")), safeString(existing.get("parentColumns")),
+                safeString(existing.get("relationshipType")), safeString(existing.get("visibility")),
+                valueAsLong(existing.get("ownerGroupId"), null), valueAsInteger(existing.get("cardinalityMin")),
+                valueAsInteger(existing.get("cardinalityMax")), null);
     }
 
     // ----------------------------------------------------------------- resolution (for consumers)
@@ -354,6 +415,90 @@ public class RiRegistryService {
         }
         return String.join(",", out);
     }
+
+    private void auditKey(String action, Long id, Long dataSourceId, String schemaName, String tableName,
+                          String keyColumns, String visibility, Long ownerGroupId, String previousTable) {
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("keyId", id);
+        metadata.put("dataSourceId", dataSourceId);
+        metadata.put("schemaName", blankNull(schemaName));
+        metadata.put("tableName", blankNull(tableName));
+        metadata.put("keyColumns", normalizeColumns(keyColumns));
+        metadata.put("keyColumnCount", columnCount(keyColumns));
+        metadata.put("visibility", normalizeVisibility(visibility));
+        metadata.put("ownerGroupId", ownerGroupId);
+        if (!blank(previousTable)) metadata.put("previousTable", previousTable);
+        audit.record(currentUsername(), action, "REFERENTIAL_INTEGRITY", "RI_PRIMARY_KEY",
+                id == null ? "" : String.valueOf(id), blank(tableName) ? "primary-key" : tableName.trim(),
+                "SUCCESS", actionDetail(action, id), toJson(metadata));
+    }
+
+    private void auditRelationship(String action, Long id, Long dataSourceId,
+                                   String childSchema, String childTable, String childColumns,
+                                   String parentSchema, String parentTable, String parentColumns,
+                                   String relationshipType, String visibility, Long ownerGroupId,
+                                   Integer cardinalityMin, Integer cardinalityMax, String previousLink) {
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("relationshipId", id);
+        metadata.put("dataSourceId", dataSourceId);
+        metadata.put("childSchema", blankNull(childSchema));
+        metadata.put("childTable", blankNull(childTable));
+        metadata.put("childColumns", normalizeColumns(childColumns));
+        metadata.put("parentSchema", blankNull(parentSchema));
+        metadata.put("parentTable", blankNull(parentTable));
+        metadata.put("parentColumns", normalizeColumns(parentColumns));
+        metadata.put("columnPairCount", Math.max(columnCount(childColumns), columnCount(parentColumns)));
+        metadata.put("relationshipType", normalizeRelType(relationshipType));
+        metadata.put("visibility", normalizeVisibility(visibility));
+        metadata.put("ownerGroupId", ownerGroupId);
+        metadata.put("cardinalityMin", cardinalityMin);
+        metadata.put("cardinalityMax", cardinalityMax);
+        if (!blank(previousLink)) metadata.put("previousLink", previousLink);
+        String resourceName = (blank(childTable) ? "child" : childTable.trim()) + "->" + (blank(parentTable) ? "parent" : parentTable.trim());
+        audit.record(currentUsername(), action, "REFERENTIAL_INTEGRITY", "RI_RELATIONSHIP",
+                id == null ? "" : String.valueOf(id), resourceName, "SUCCESS",
+                actionDetail(action, id), toJson(metadata));
+    }
+
+    private String toJson(Map<String, Object> metadata) {
+        try { return json.writeValueAsString(metadata); }
+        catch (Exception e) { return "{}"; }
+    }
+
+    private static String actionDetail(String action, Long id) {
+        return action + (id == null ? "" : " id=" + id);
+    }
+
+    private static Long generatedId(KeyHolder keys) {
+        Number key = keys.getKey();
+        if (key != null) return key.longValue();
+        if (!keys.getKeyList().isEmpty()) {
+            Object value = keys.getKeyList().get(0).values().stream().findFirst().orElse(null);
+            return valueAsLong(value, null);
+        }
+        return null;
+    }
+
+    private static int columnCount(String cols) {
+        String normalized = normalizeColumns(cols);
+        return normalized.isBlank() ? 0 : normalized.split(",").length;
+    }
+
+    private static Long valueAsLong(Object value, Long fallback) {
+        if (value instanceof Number n) return n.longValue();
+        if (value == null) return fallback;
+        try { return Long.parseLong(String.valueOf(value)); }
+        catch (RuntimeException ignored) { return fallback; }
+    }
+
+    private static Integer valueAsInteger(Object value) {
+        if (value instanceof Number n) return n.intValue();
+        if (value == null) return null;
+        try { return Integer.parseInt(String.valueOf(value)); }
+        catch (RuntimeException ignored) { return null; }
+    }
+
+    private static String safeString(Object value) { return value == null ? null : String.valueOf(value); }
 
     private static boolean blank(String s) { return s == null || s.isBlank(); }
     private static String blankNull(String s) { return s == null || s.isBlank() ? null : s.trim(); }

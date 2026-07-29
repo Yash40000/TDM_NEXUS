@@ -644,7 +644,7 @@ export function FindingsWorkspaceTable({
       {!visibleRows.length ? <div className="pii-empty-small">No findings match the selected table.</div> : null}
     </div>
 
-    <Modal opened={canManage && Boolean(editing)} onClose={() => setEditing(null)} title={editing ? `Configure ${editing.row.tableName}.${editing.row.columnName}` : 'Configure masking'} size="md" centered>
+    <Modal opened={canManage && Boolean(editing)} onClose={() => setEditing(null)} title={editing ? `Configure ${editing.row.tableName}.${editing.row.columnName}` : 'Configure masking'} size="md" centered zIndex={420}>
       {editing ? <Stack gap="sm">
         <Select
           label="Masking function"
@@ -742,7 +742,7 @@ export function ColumnReviewWorkspace({
           })}
         </div>}
 
-    <Modal opened={canManage && Boolean(editing)} onClose={() => setEditing(null)} title={editing ? `Configure ${editing.row.columnName}` : 'Configure column'} size="md" centered>
+    <Modal opened={canManage && Boolean(editing)} onClose={() => setEditing(null)} title={editing ? `Configure ${editing.row.columnName}` : 'Configure column'} size="md" centered zIndex={420}>
       {editing ? <Stack gap="sm">
         <Select
           label="PII type"
@@ -1328,6 +1328,7 @@ function ParamEditors({
           onClose={() => setLookupOpen(false)}
           title={`${fn} parameters`}
           size="lg"
+          zIndex={460}
         >
           <LookupOptionsBuilder
             functionName={fn as string}

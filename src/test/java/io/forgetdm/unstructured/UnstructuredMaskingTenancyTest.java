@@ -180,8 +180,11 @@ class UnstructuredMaskingTenancyTest {
         UnstructuredProfileRepository profiles = mock(UnstructuredProfileRepository.class);
         UnstructuredJobRepository jobs = mock(UnstructuredJobRepository.class);
         ManagedFileVault vault = mock(ManagedFileVault.class);
-        OwnershipGuard ownership = new OwnershipGuard(mock(AuditService.class));
-        UnstructuredMaskingService service = service(profiles, jobs, vault, ownership);
+        AuditService audit = mock(AuditService.class);
+        OwnershipGuard ownership = new OwnershipGuard(audit);
+        UnstructuredMaskingService service = new UnstructuredMaskingService(profiles, jobs, vault,
+                new MaskingEngine("secret"), new ObjectMapper(), audit, ownership,
+                10_000_000, 1_000_000, 72);
 
         UnstructuredJobEntity cancelable = job(35L, 2L, 10L, OwnershipGuard.GROUP);
         cancelable.setStatus("RUNNING");
@@ -214,6 +217,41 @@ class UnstructuredMaskingTenancyTest {
         verify(vault).delete("source-key");
         verify(vault).delete("failed-output-key");
         verify(jobs).delete(deletable);
+        verify(audit).record(eq("alpha-peer"), eq("UNSTRUCTURED_JOB_DELETED"), eq("MASKING"),
+                eq("UNSTRUCTURED_JOB"), eq("37"), eq("input.txt"), eq("SUCCESS"),
+                eq("Deleted unstructured masking job"), argThat(metadata ->
+                        metadata.contains("\"previousStatus\":\"FAILED\"")
+                                && metadata.contains("\"hadOutput\":true")
+                                && !metadata.contains("source-key")
+                                && !metadata.contains("failed-output-key")));
+        service.shutdown();
+    }
+
+    @Test
+    void profileDeletionRecordsStructuredIdentityWithoutRulePayload() {
+        UnstructuredProfileRepository profiles = mock(UnstructuredProfileRepository.class);
+        AuditService audit = mock(AuditService.class);
+        OwnershipGuard ownership = new OwnershipGuard(audit);
+        UnstructuredMaskingService service = new UnstructuredMaskingService(profiles,
+                mock(UnstructuredJobRepository.class), mock(ManagedFileVault.class),
+                new MaskingEngine("secret"), new ObjectMapper(), audit, ownership,
+                10_000_000, 1_000_000, 72);
+        UnstructuredProfileEntity profile = profile(51L, "alpha-profile", 1L, 10L, OwnershipGuard.GROUP);
+        profile.setStatus("ACTIVE");
+        profile.setRulesJson("[{\"pattern\":\"SECRET-RULE-PAYLOAD\"}]");
+        when(profiles.findById(51L)).thenReturn(Optional.of(profile));
+
+        AccessContext.callAs(alpha(), null, () -> {
+            service.deleteProfile(51L);
+            return null;
+        });
+
+        verify(profiles).delete(profile);
+        verify(audit).record(eq("alpha"), eq("UNSTRUCTURED_PROFILE_DELETED"), eq("MASKING"),
+                eq("UNSTRUCTURED_PROFILE"), eq("51"), eq("alpha-profile"), eq("SUCCESS"),
+                eq("Deleted unstructured masking profile"), argThat(metadata ->
+                        metadata.contains("\"status\":\"ACTIVE\"")
+                                && !metadata.contains("SECRET-RULE-PAYLOAD")));
         service.shutdown();
     }
 

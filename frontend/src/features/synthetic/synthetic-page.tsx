@@ -3,7 +3,7 @@
 import { memo, useCallback, useMemo, useState } from 'react';
 import { ActionIcon, Badge, Button, Group, Loader, Modal, Paper, Stack, Tabs, Text, Title, Tooltip } from '@mantine/core';
 import { useQueryClient } from '@tanstack/react-query';
-import { IconBooks, IconDeviceFloppy, IconFlask, IconHistory, IconListDetails, IconRefresh } from '@tabler/icons-react';
+import { IconBooks, IconDeviceFloppy, IconFlask, IconHistory, IconListDetails, IconRefresh, IconVersions } from '@tabler/icons-react';
 
 import { ErrorBoundary } from '@/components/error-boundary';
 import { QueryErrorBanner } from '@/components/query-error-banner';
@@ -16,6 +16,7 @@ import { GeneratorCatalogPanel } from './components/generator-catalog-panel';
 import { JobHistoryPanel } from './components/job-history-panel';
 import { SyntheticSavedJobsPanel } from './components/saved-jobs-panel';
 import { ValueListsPanel } from './components/value-lists-panel';
+import { SyntheticAssetLibrary } from './components/synthetic-asset-library';
 
 /* Memoized panels: while a run is polling every ~1.2s, only the history panel and metric
  * cards should re-render — the designer, catalog, and saved-jobs trees stay untouched. */
@@ -36,7 +37,7 @@ export function SyntheticPage() {
   const [loadedPlan, setLoadedPlan] = useState<SyntheticPlan | null>(null);
   const [designerVersion, setDesignerVersion] = useState(0);
   const [activeTab, setActiveTab] = useState<string | null>('build');
-  const [libraryWorkspace, setLibraryWorkspace] = useState<'catalog' | 'value-lists' | null>(null);
+  const [libraryWorkspace, setLibraryWorkspace] = useState<'catalog' | 'value-lists' | 'assets' | null>(null);
 
   const jobs = useMemo(() => jobsQuery.data || [], [jobsQuery.data]);
   const savedJobs = useMemo(() => savedJobsQuery.data || [], [savedJobsQuery.data]);
@@ -87,6 +88,9 @@ export function SyntheticPage() {
               </div>
             </Group>
             <Group className="synthetic-page-actions" gap="xs" wrap="nowrap">
+              <Button variant="light" size="compact-sm" leftSection={<IconVersions size={16} />} onClick={() => setLibraryWorkspace('assets')}>
+                Reusable assets
+              </Button>
               <Button variant="subtle" size="compact-sm" leftSection={<IconBooks size={16} />} onClick={() => setLibraryWorkspace('catalog')}>
                 Browse generators
               </Button>
@@ -178,6 +182,14 @@ export function SyntheticPage() {
                 >
                   <MemoValueLists lists={valueListsQuery.data || []} dataSources={dataSourcesQuery.data || []} />
                 </Modal>
+                <SyntheticAssetLibrary
+                  opened={libraryWorkspace === 'assets'}
+                  onClose={() => setLibraryWorkspace(null)}
+                  onLoadPlan={(plan) => {
+                    handleLoad(plan);
+                    setLibraryWorkspace(null);
+                  }}
+                />
               </>
             </ErrorBoundary>
           )}

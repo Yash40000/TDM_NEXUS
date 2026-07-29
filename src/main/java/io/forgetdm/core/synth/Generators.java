@@ -61,6 +61,10 @@ public final class Generators {
             spec("CREDIT_CARD_VISA", "Finance", "Collision-free, Luhn-valid Visa test number (100 trillion per column).", "", "", "4..."),
             spec("CREDIT_CARD_MC", "Finance", "Collision-free, Luhn-valid Mastercard test number (50 trillion per column).", "", "", "5..."),
             spec("CREDIT_CARD_AMEX", "Finance", "Collision-free, Luhn-valid American Express style test number (2 trillion per column).", "", "", "37..."),
+            spec("CREDIT_CARD_DISCOVER", "Finance", "Collision-free, Luhn-valid Discover test number (100 billion per column).", "", "", "6011..."),
+            spec("CREDIT_CARD_JCB", "Finance", "Collision-free, Luhn-valid JCB test number (10 trillion per column).", "", "", "35..."),
+            spec("CREDIT_CARD_DINERS", "Finance", "Collision-free, Luhn-valid Diners Club test number (200 billion per column).", "", "", "36..."),
+            spec("CREDIT_CARD_UNIONPAY", "Finance", "Collision-free, Luhn-valid UnionPay test number (10 trillion per column).", "", "", "62..."),
             spec("ACCOUNT_NUMBER", "Finance", "Numeric account identifier.", "length", "", "928104550127"),
             spec("ROUTING_NUMBER_US", "Finance", "ABA-style routing number with check digit.", "", "", "021000021"),
             spec("CURRENCY_USD", "Finance", "Decimal amount from 1 to max.", "max", "", "128.45"),
@@ -164,6 +168,10 @@ public final class Generators {
             case "CREDIT_CARD_VISA": return uniqueCardGenerator("CREDIT_CARD_VISA", new String[]{"4"}, 16, seed, namespace);
             case "CREDIT_CARD_MC":   return uniqueCardGenerator("CREDIT_CARD_MC", new String[]{"51", "52", "53", "54", "55"}, 16, seed, namespace);
             case "CREDIT_CARD_AMEX": return uniqueCardGenerator("CREDIT_CARD_AMEX", new String[]{"34", "37"}, 15, seed, namespace);
+            case "CREDIT_CARD_DISCOVER": return uniqueCardGenerator("CREDIT_CARD_DISCOVER", new String[]{"6011"}, 16, seed, namespace);
+            case "CREDIT_CARD_JCB": return uniqueCardGenerator("CREDIT_CARD_JCB", new String[]{"35"}, 16, seed, namespace);
+            case "CREDIT_CARD_DINERS": return uniqueCardGenerator("CREDIT_CARD_DINERS", new String[]{"36", "38"}, 14, seed, namespace);
+            case "CREDIT_CARD_UNIONPAY": return uniqueCardGenerator("CREDIT_CARD_UNIONPAY", new String[]{"62"}, 16, seed, namespace);
             case "ACCOUNT_NUMBER": return (i, r) -> digits(r, intOr(p1, 12));
             case "ROUTING_NUMBER_US": return (i, r) -> routingNumber(r);
             case "CURRENCY_USD": return (i, r) -> money(1, doubleOr(p1, 10000), r);
@@ -388,8 +396,26 @@ public final class Generators {
             case "CREDIT_CARD_VISA" -> 100_000_000_000_000L;
             case "CREDIT_CARD_MC" -> 50_000_000_000_000L;
             case "CREDIT_CARD_AMEX" -> 2_000_000_000_000L;
+            case "CREDIT_CARD_DISCOVER" -> 100_000_000_000L;
+            case "CREDIT_CARD_JCB" -> 10_000_000_000_000L;
+            case "CREDIT_CARD_DINERS" -> 200_000_000_000L;
+            case "CREDIT_CARD_UNIONPAY" -> 10_000_000_000_000L;
             default -> 0L;
         };
+    }
+
+    public static int cardLength(String generator) {
+        return switch (String.valueOf(generator).trim().toUpperCase(Locale.ROOT)) {
+            case "CREDIT_CARD_AMEX" -> 15;
+            case "CREDIT_CARD_DINERS" -> 14;
+            case "CREDIT_CARD_VISA", "CREDIT_CARD_MC", "CREDIT_CARD_DISCOVER",
+                    "CREDIT_CARD_JCB", "CREDIT_CARD_UNIONPAY" -> 16;
+            default -> 0;
+        };
+    }
+
+    public static boolean isCardGenerator(String generator) {
+        return cardCapacity(generator) > 0;
     }
 
     private static BiFunction<Long, Random, String> uniqueCardGenerator(String name, String[] prefixes,

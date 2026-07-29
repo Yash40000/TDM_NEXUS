@@ -18,6 +18,11 @@ frontend/node_modules/
 frontend/out/
 frontend/.env*.local
 frontend/next-dev*.log
+backend-*.log
+run-backend-*.log
+frontend/*.log
+frontend/tsconfig.tsbuildinfo
+frontend/test-results/
 frontend/test-results/**/trace.zip
 frontend/test-results/**/server.out.log
 frontend/test-results/**/server.err.log
@@ -25,3 +30,5 @@ jdbc-drivers/*.jar
 scripts/**/*.class
 test-results/**/*.dat
 test-results/**/*.csv
+src/main/resources/db/migration/Vseventy__cdc_capture_old.sql
+docs/rfp/

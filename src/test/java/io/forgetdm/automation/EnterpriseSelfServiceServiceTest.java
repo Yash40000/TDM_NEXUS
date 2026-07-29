@@ -34,9 +34,10 @@ class EnterpriseSelfServiceServiceTest {
         jdbc.update("INSERT INTO datascope_saved_jobs(id,name,description,owner_user_id,owner_username,self_service_enabled,self_service_label,updated_at) VALUES ('template-1','Customer QA','Masked customer slice',30,'architect',FALSE,NULL,CURRENT_TIMESTAMP)");
         DataScopeJobService jobs = mock(DataScopeJobService.class);
         when(jobs.runSelfService(eq("template-1"), anyMap())).thenReturn(Map.of("runId", 91L, "status", "QUEUED"));
+        AuditService audit = mock(AuditService.class);
         EnterpriseSelfServiceService service = new EnterpriseSelfServiceService(jdbc, new ObjectMapper(), jobs,
                 mock(SyntheticGenService.class), mock(MappingExecutionService.class), mock(ReservationService.class),
-                mock(VirtualizationService.class), mock(IntegrationWebhookService.class), mock(AuditService.class));
+                mock(VirtualizationService.class), mock(IntegrationWebhookService.class), audit);
         AccessPrincipal architect = new AccessPrincipal(30L, "architect", "Architect", Set.of("TDM_ARCHITECT"), Set.of("datascope.manage", "provision.read", "provision.run"));
         AccessPrincipal tester = new AccessPrincipal(10L, "tester", "Tester", Set.of("TESTER"), Set.of("provision.read", "provision.run"));
         AccessPrincipal approver = new AccessPrincipal(20L, "approver", "Approver", Set.of("ADMIN"), Set.of("admin.all", "provision.approve", "provision.read", "provision.run"));
@@ -54,11 +55,113 @@ class EnterpriseSelfServiceServiceTest {
         AccessContext.callAs(approver, null, () -> service.decide(orderId, true, new EnterpriseSelfServiceService.Decision("Approved for sprint 52")));
         Map<String, Object> fulfilled = AccessContext.callAs(tester, null, () -> service.fulfill(orderId));
 
-        assertEquals("FULFILLED", fulfilled.get("status"));
+        assertEquals("SUBMITTED", fulfilled.get("status"));
         assertEquals("91", String.valueOf(fulfilled.get("runRef")));
         assertEquals(3, ((List<?>) fulfilled.get("events")).size());
         verify(jobs).runSelfService(eq("template-1"), argThat(parameters ->
                 "Active retail customer".equals(parameters.get("selectionNote"))));
+        verify(audit).record(eq("architect"), eq("SELF_SERVICE_PRODUCT_PUBLISHED"), eq("SELF_SERVICE"),
+                eq("self-service-product"), eq(productId), eq("Customer 360 QA"), eq("SUCCESS"),
+                eq("Published self-service product"), argThat(metadata ->
+                        metadata.contains("\"productType\":\"DATASCOPE\"")
+                                && metadata.contains("\"approvalMode\":\"REQUIRED\"")));
+        verify(audit).record(eq("tester"), eq("SELF_SERVICE_ORDER_REQUESTED"), eq("SELF_SERVICE"),
+                eq("self-service-order"), eq(orderId), eq("Customer 360 QA"), eq("SUCCESS"),
+                eq("Requested self-service product"), argThat(metadata ->
+                        metadata.contains("\"productId\":\"" + productId + "\"")
+                                && !metadata.contains("Sprint regression")));
+        verify(audit).record(eq("approver"), eq("SELF_SERVICE_ORDER_APPROVED"), eq("SELF_SERVICE"),
+                eq("self-service-order"), eq(orderId), eq("Customer 360 QA"), eq("SUCCESS"),
+                eq("Approved self-service order"), argThat(metadata ->
+                        metadata.contains("\"decision\":\"APPROVED\"")
+                                && metadata.contains("\"requester\":\"tester\"")
+                                && !metadata.contains("Approved for sprint 52")));
+        verify(audit).record(eq("tester"), eq("SELF_SERVICE_ORDER_FULFILLED"), eq("SELF_SERVICE"),
+                eq("self-service-order"), eq(orderId), eq("Customer 360 QA"), eq("SUCCESS"),
+                eq("Fulfilled self-service order"), argThat(metadata ->
+                        metadata.contains("\"runType\":\"DATASCOPE\"")
+                                && metadata.contains("\"runRef\":\"91\"")));
+    }
+
+    @Test
+    void administratorRequestBypassesApprovalWithoutSelfApproval() {
+        JdbcTemplate jdbc = new JdbcTemplate(new DriverManagerDataSource("jdbc:h2:mem:self_service_admin_" + System.nanoTime() + ";MODE=PostgreSQL;DB_CLOSE_DELAY=-1", "sa", ""));
+        schema(jdbc);
+        jdbc.update("INSERT INTO forge_users(id,username) VALUES (20,'admin'),(30,'architect')");
+        jdbc.update("INSERT INTO datascope_saved_jobs(id,name,description,owner_user_id,owner_username,self_service_enabled,self_service_label,updated_at) VALUES ('template-1','Customer QA','Masked customer slice',30,'architect',FALSE,NULL,CURRENT_TIMESTAMP)");
+        EnterpriseSelfServiceService service = new EnterpriseSelfServiceService(jdbc, new ObjectMapper(),
+                mock(DataScopeJobService.class), mock(SyntheticGenService.class), mock(MappingExecutionService.class),
+                mock(ReservationService.class), mock(VirtualizationService.class),
+                mock(IntegrationWebhookService.class), mock(AuditService.class));
+        AccessPrincipal architect = new AccessPrincipal(30L, "architect", "Architect", Set.of("TDM_ARCHITECT"),
+                Set.of("datascope.manage", "provision.read", "provision.run"));
+        AccessPrincipal admin = new AccessPrincipal(20L, "admin", "Administrator", Set.of("ADMIN"),
+                Set.of("admin.all", "provision.approve", "provision.read", "provision.run"));
+
+        Map<String, Object> product = AccessContext.callAs(architect, null, () -> service.publish(
+                new EnterpriseSelfServiceService.ProductRequest("DATASCOPE", "template-1", 1, "Customer 360 QA",
+                        "Approved masked customer data", "Customer", "regression,masked", true, "REQUIRED",
+                        new ObjectMapper().createObjectNode(), new ObjectMapper().createObjectNode(),
+                        List.of("QA"), "Use in QA.")));
+        Map<String, Object> order = AccessContext.callAs(admin, null, () -> service.request(
+                new EnterpriseSelfServiceService.OrderRequest(String.valueOf(product.get("id")),
+                        "Administrator regression request", "REGRESSION", "QA", Map.of(), 100L,
+                        null, "DATABASE", false, null, null)));
+
+        assertEquals("APPROVED", order.get("status"));
+        List<?> events = (List<?>) order.get("events");
+        assertEquals(2, events.size());
+        assertEquals("REQUESTED", ((Map<?, ?>) events.get(0)).get("eventType"));
+        assertEquals("APPROVED", ((Map<?, ?>) events.get(1)).get("eventType"));
+    }
+
+    @Test
+    void cancelCommentAndRunnerExportUseStructuredAuditWithoutLeakingFreeText() {
+        JdbcTemplate jdbc = new JdbcTemplate(new DriverManagerDataSource("jdbc:h2:mem:self_service_ops_" + System.nanoTime() + ";MODE=PostgreSQL;DB_CLOSE_DELAY=-1", "sa", ""));
+        schema(jdbc);
+        jdbc.update("INSERT INTO forge_users(id,username) VALUES (10,'tester'),(30,'architect')");
+        jdbc.update("INSERT INTO datascope_saved_jobs(id,name,description,owner_user_id,owner_username,self_service_enabled,self_service_label,updated_at) VALUES ('template-1','Customer QA','Masked customer slice',30,'architect',FALSE,NULL,CURRENT_TIMESTAMP)");
+        AuditService audit = mock(AuditService.class);
+        EnterpriseSelfServiceService service = new EnterpriseSelfServiceService(jdbc, new ObjectMapper(),
+                mock(DataScopeJobService.class), mock(SyntheticGenService.class), mock(MappingExecutionService.class),
+                mock(ReservationService.class), mock(VirtualizationService.class),
+                mock(IntegrationWebhookService.class), audit);
+        AccessPrincipal architect = new AccessPrincipal(30L, "architect", "Architect", Set.of("TDM_ARCHITECT"),
+                Set.of("datascope.manage", "provision.read", "provision.run"));
+        AccessPrincipal tester = new AccessPrincipal(10L, "tester", "Tester", Set.of("TESTER"),
+                Set.of("provision.read", "provision.run"));
+
+        Map<String, Object> product = AccessContext.callAs(architect, null, () -> service.publish(
+                new EnterpriseSelfServiceService.ProductRequest("DATASCOPE", "template-1", 1, "Customer 360 QA",
+                        "Approved masked customer data", "Customer", "regression,masked", true, "REQUIRED",
+                        new ObjectMapper().createObjectNode(), new ObjectMapper().createObjectNode(),
+                        List.of("QA"), "Use in QA.")));
+        Map<String, Object> order = AccessContext.callAs(tester, null, () -> service.request(
+                new EnterpriseSelfServiceService.OrderRequest(String.valueOf(product.get("id")),
+                        "Need masked regression customers", "REGRESSION", "QA", Map.of(), 100L,
+                        null, "DATABASE", false, null, null)));
+        String orderId = String.valueOf(order.get("id"));
+        AccessContext.callAs(tester, null, () -> service.comment(orderId, new EnterpriseSelfServiceService.Comment("Please prioritize this request")));
+        AccessContext.callAs(tester, null, () -> service.runner(orderId));
+        AccessContext.callAs(tester, null, () -> service.cancel(orderId, new EnterpriseSelfServiceService.Comment("No longer needed for the release")));
+
+        verify(audit).record(eq("tester"), eq("SELF_SERVICE_ORDER_COMMENTED"), eq("SELF_SERVICE"),
+                eq("self-service-order"), eq(orderId), eq("Customer 360 QA"), eq("SUCCESS"),
+                eq("Commented on self-service order"), argThat(metadata ->
+                        metadata.contains("\"messageLength\":30")
+                                && !metadata.contains("Please prioritize this request")));
+        verify(audit).record(eq("tester"), eq("SELF_SERVICE_ORDER_RUNNER_EXPORTED"), eq("SELF_SERVICE"),
+                eq("self-service-order"), eq(orderId), eq("Customer 360 QA"), eq("SUCCESS"),
+                eq("Exported self-service runner commands"), argThat(metadata ->
+                        metadata.contains("\"productType\":\"DATASCOPE\"")
+                                && !metadata.contains("FORGETDM_TOKEN")
+                                && !metadata.contains("curl")));
+        verify(audit).record(eq("tester"), eq("SELF_SERVICE_ORDER_CANCELED"), eq("SELF_SERVICE"),
+                eq("self-service-order"), eq(orderId), eq("Customer 360 QA"), eq("SUCCESS"),
+                eq("Canceled self-service order"), argThat(metadata ->
+                        metadata.contains("\"previousStatus\":\"PENDING_APPROVAL\"")
+                                && metadata.contains("\"reasonLength\":32")
+                                && !metadata.contains("No longer needed for the release")));
     }
 
     private static void schema(JdbcTemplate jdbc) {

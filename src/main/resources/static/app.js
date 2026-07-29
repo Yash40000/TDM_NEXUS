@@ -394,7 +394,7 @@ let relPendingRel = { parentTable: null, childTable: null, colPairs: [] }; // ca
 let generatorCatalog = [], selectedGenerator = null;
 let virtualSnapshots = [], virtualDbs = [];
 let schemaCache = {}, tableCache = {};
-let GENERATORS = ["FIRST_NAME","LAST_NAME","FULL_NAME","MALE_FIRST_NAME","FEMALE_FIRST_NAME","FULL_NAME_BY_LOCALE","EMAIL","PHONE_US","SSN","CREDIT_CARD_VISA","CREDIT_CARD_MC",
+let GENERATORS = ["FIRST_NAME","LAST_NAME","FULL_NAME","MALE_FIRST_NAME","FEMALE_FIRST_NAME","FULL_NAME_BY_LOCALE","EMAIL","PHONE_US","SSN","CREDIT_CARD_VISA","CREDIT_CARD_MC","CREDIT_CARD_AMEX","CREDIT_CARD_DISCOVER","CREDIT_CARD_JCB","CREDIT_CARD_DINERS","CREDIT_CARD_UNIONPAY",
   "DOB_ADULT","DATE_RECENT","STREET_ADDRESS","CITY","STATE","ZIP","COMPANY","UUID","SEQUENCE","INT_RANGE",
   "DECIMAL_RANGE","BOOLEAN","STATUS","CURRENCY_USD","IBAN_LIKE"];
 
@@ -3165,7 +3165,9 @@ function suggestColumnName(generator) {
     FEMALE_FIRST_NAME:'first_name', FIRST_NAME_BY_LOCALE:'first_name', LAST_NAME_BY_LOCALE:'last_name',
     FULL_NAME_BY_LOCALE:'full_name', USERNAME:'username',
     EMAIL:'email', PHONE_US:'phone', SSN:'ssn', DOB_ADULT:'dob', CREDIT_CARD_VISA:'card_number',
-    CREDIT_CARD_MC:'card_number', CREDIT_CARD_AMEX:'card_number', ACCOUNT_NUMBER:'account_number',
+    CREDIT_CARD_MC:'card_number', CREDIT_CARD_AMEX:'card_number', CREDIT_CARD_DISCOVER:'card_number',
+    CREDIT_CARD_JCB:'card_number', CREDIT_CARD_DINERS:'card_number', CREDIT_CARD_UNIONPAY:'card_number',
+    ACCOUNT_NUMBER:'account_number',
     ROUTING_NUMBER_US:'routing_number', CURRENCY_USD:'amount', IBAN_LIKE:'iban', BIC:'bic',
     DATE_RECENT:'created_date', DATE_BETWEEN:'effective_date', TIMESTAMP_RECENT:'created_at',
     STREET_ADDRESS:'street', CITY:'city', STATE:'state', ZIP:'zip', GEO_TRIPLET:'city_state_zip',

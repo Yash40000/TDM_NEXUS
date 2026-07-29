@@ -214,6 +214,82 @@ export type SyntheticValueList = {
   updatedAt?: string | null;
 };
 
+export type SyntheticAssetType =
+  | 'DATA_MODEL'
+  | 'FIELD_CONTRACT'
+  | 'GENERATION_RULE'
+  | 'DELIVERY_PROFILE'
+  | 'GENERATION_SCENARIO';
+
+export type SyntheticAssetTypeDefinition = {
+  type: SyntheticAssetType;
+  label: string;
+  description: string;
+  starter: Record<string, unknown>;
+};
+
+export type SyntheticAssetSummary = {
+  id: string;
+  assetType: SyntheticAssetType;
+  name: string;
+  description?: string | null;
+  status: 'DRAFT' | 'PUBLISHED' | 'DEPRECATED' | 'ARCHIVED' | string;
+  currentVersion: number;
+  ownerUserId?: number | null;
+  ownerUsername?: string | null;
+  ownerGroupId?: number | null;
+  visibility: 'PRIVATE' | 'GROUP' | 'SHARED' | string;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+};
+
+export type SyntheticAssetVersion = {
+  id: string;
+  version: number;
+  schemaVersion: number;
+  contentHash: string;
+  compatibilityLevel: string;
+  publishedBy?: string | null;
+  publishedAt?: string | null;
+  dependencyCount: number;
+};
+
+export type SyntheticAssetDependency = {
+  assetId: string;
+  assetType: SyntheticAssetType;
+  name: string;
+  version: number;
+  kind: string;
+};
+
+export type SyntheticAssetImpact = {
+  assetId: string;
+  assetType: SyntheticAssetType;
+  name: string;
+  ownerVersion: number;
+  dependencyVersion: number;
+  kind: string;
+};
+
+export type SyntheticAssetDetail = {
+  asset: SyntheticAssetSummary;
+  draft: Record<string, unknown>;
+  versions: SyntheticAssetVersion[];
+  dependencies: SyntheticAssetDependency[];
+  impact: SyntheticAssetImpact[];
+};
+
+export type CompiledSyntheticScenario = {
+  manifestId: string;
+  scenarioAssetId: string;
+  scenarioVersion: number;
+  componentHash: string;
+  planHash: string;
+  components: Array<Record<string, unknown>>;
+  plan: SyntheticPlan;
+  compiledAt: string;
+};
+
 export type SyntheticPlanSummary = {
   error?: string;
   receiver?: string;

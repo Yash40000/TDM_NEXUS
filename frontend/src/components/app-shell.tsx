@@ -25,6 +25,7 @@ import {
   IconBook2,
   IconDatabase,
   IconDatabaseSearch,
+  IconTable,
   IconDatabaseExport,
   IconDatabaseImport,
   IconDeviceDesktop,
@@ -51,6 +52,9 @@ import {
   IconRobot,
   IconFileTextShield,
   IconServerCog,
+  IconSparkles,
+  IconWand,
+  IconTopologyComplex,
   IconLayoutSidebarLeftCollapse,
   IconLayoutSidebarLeftExpand,
   IconSun
@@ -99,6 +103,8 @@ const navigationGroups: NavigationGroup[] = [
     label: 'Data foundation',
     items: [
       { label: 'Data Sources', href: '/datasources', icon: IconPlugConnected, permission: requireAll('datasource.read') },
+      { label: 'Data Explorer', href: '/data-explorer', icon: IconTable, permission: requireAll('query.run') },
+      { label: 'Data Topology', href: '/topology', icon: IconTopologyComplex, permission: requireAll('topology.read') },
       { label: 'Business Entities', href: '/business-entities', icon: IconId, permission: requireAll('datascope.read') },
       { label: 'Forge Data Store', href: '/intelligence-store', icon: IconDatabaseSearch, permission: requireAll('assistant.use') }
     ]
@@ -129,6 +135,7 @@ const navigationGroups: NavigationGroup[] = [
   {
     label: 'Provision & deliver',
     items: [
+      { label: 'Request Data', href: '/test-data', icon: IconWand, permission: requireAll('provision.read') },
       { label: 'DataScope', href: '/datascope', icon: IconDatabase, permission: requireAll('datascope.read') },
       {
         label: 'Auto Provision',
@@ -136,6 +143,7 @@ const navigationGroups: NavigationGroup[] = [
         icon: IconRobot,
         permission: requireAny('assistant.use', 'mapping.read')
       },
+      { label: 'Scenario Fabric', href: '/scenario-fabric', icon: IconSparkles, permission: requireAll('scenario.read') },
       { label: 'Self-Service', href: '/self-service', icon: IconForms, permission: requireAll('provision.read') },
       { label: 'Virtualization', href: '/virtualization', icon: IconDatabaseExport, permission: requireAll('virtualization.read') },
       { label: 'Change Data Capture', href: '/cdc', icon: IconDatabaseImport, permission: requireAll('virtualization.read') }
@@ -154,6 +162,7 @@ const navigationGroups: NavigationGroup[] = [
     items: [
       { label: 'Automation', href: '/automation', icon: IconApi, permission: requireAll('integration.read') },
       { label: 'Validation', href: '/validation', icon: IconChecklist, permission: requireAll('validation.read') },
+      { label: 'Compliance', href: '/compliance', icon: IconShieldCheck, permission: requireAll('compliance.read') },
       { label: 'Audit Trail', href: '/audit', icon: IconListDetails, permission: requireAll('audit.read') }
     ]
   },
@@ -473,6 +482,8 @@ function permissionForPath(pathname: string): PermissionRequirement {
 function sectionForPath(pathname: string) {
   if (pathname === '/') return 'dashboard';
   if (pathname.startsWith('/datasources')) return 'datasources';
+  if (pathname.startsWith('/data-explorer')) return 'datasources';
+  if (pathname.startsWith('/topology')) return 'mapping';
   if (pathname.startsWith('/intelligence-store')) return 'mapping';
   if (pathname.startsWith('/pii-discovery')) return 'pii';
   if (pathname.startsWith('/masking')) return 'masking';

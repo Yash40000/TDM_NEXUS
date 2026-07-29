@@ -74,6 +74,7 @@ public class AccessControlFilter extends OncePerRequestFilter {
             // Stash the caller's token too, so in-process self-calls (AI assistant tools) authenticate as this user.
             AccessContext.set(p, access.tokenFromRequest(request).orElse(null));
             filterChain.doFilter(request, response);
+            auditMaterialSuccessIfNeeded(request, response, p, correlationId);
         } finally {
             AccessContext.clear();
         }
@@ -94,6 +95,11 @@ public class AccessControlFilter extends OncePerRequestFilter {
         if (path.startsWith("/api/security")) return "security.admin";
         if (path.startsWith("/api/auth/tokens")) return null; // Any authenticated user manages only their own tokens.
         if (path.startsWith("/api/integrations")) return read ? "integration.read" : "integration.manage";
+        if (path.startsWith("/api/scenario-fabric")) {
+            if (read) return "scenario.read";
+            if (path.startsWith("/api/scenario-fabric/missions")) return "scenario.run";
+            return "scenario.manage";
+        }
         if (path.startsWith("/api/self-service")) {
             if (path.contains("/decision/")) return "provision.approve";
             if (path.startsWith("/api/self-service/v2/products") || path.startsWith("/api/self-service/v2/candidates")) {
@@ -107,6 +113,20 @@ public class AccessControlFilter extends OncePerRequestFilter {
         if (path.startsWith("/api/audit")) return "audit.read";
         if (path.startsWith("/api/dashboard")) return "dashboard.read";
         if (path.startsWith("/api/datasources")) return read ? "datasource.read" : "datasource.manage";
+        if (path.startsWith("/api/topologies")) {
+            if ("DELETE".equals(m)) return "topology.delete";
+            if (path.endsWith("/approve") || path.endsWith("/reject")) return "topology.approve";
+            if (path.endsWith("/publish")) return "topology.publish";
+            if (read) return "topology.read";
+            if ("POST".equals(m) && (path.equals("/api/topologies") || path.equals("/api/topologies/sample"))) {
+                return "topology.create";
+            }
+            return "topology.manage";
+        }
+        if (path.equals("/api/query/execute")
+                || path.startsWith("/api/query/table/insert")
+                || path.startsWith("/api/query/table/update")
+                || path.startsWith("/api/query/table/delete")) return "datasource.manage";
         if (path.startsWith("/api/query")) return "query.run";
         if (path.startsWith("/api/discovery")) return read ? "discovery.read" : "discovery.manage";
         if (path.startsWith("/api/policies")) return read || path.endsWith("/functions") || path.endsWith("/preview") ? "policy.read" : "policy.manage";
@@ -129,8 +149,20 @@ public class AccessControlFilter extends OncePerRequestFilter {
         if (path.startsWith("/api/unstructured")) return unstructuredPermission(m, path);
         if (path.startsWith("/api/reservations")) return read ? "reservation.read" : "reservation.manage";
         if (path.startsWith("/api/validation")) return read ? "validation.read" : "validation.run";
+        if (path.startsWith("/api/compliance")) {
+            // Approving or revoking an exception is the four-eyes control — it must not be
+            // reachable with the same permission that lets someone request one.
+            if (path.contains("/exceptions/") && (path.endsWith("/approve") || path.endsWith("/reject")
+                    || path.endsWith("/revoke"))) {
+                return "compliance.approve";
+            }
+            // The evidence pack is a read-only compilation even though it is fetched with POST.
+            if (path.startsWith("/api/compliance/evidence-pack")) return "compliance.read";
+            return read ? "compliance.read" : "compliance.run";
+        }
         if (path.startsWith("/api/virtualization")) return read ? "virtualization.read" : "virtualization.manage";
         if (path.startsWith("/api/cdc")) return read ? "virtualization.read" : "virtualization.manage";
+        if (path.startsWith("/api/test-data")) return read ? "provision.read" : "provision.run";
         if (path.startsWith("/api/sync")) return read ? "virtualization.read" : "virtualization.manage";
         if (path.startsWith("/api/mainframe") || path.startsWith("/api/copybook")) return read ? "mainframe.read" : "mainframe.manage";
         if (path.startsWith("/api/agent/data-store") && !read) return "assistant.manage";
@@ -140,6 +172,9 @@ public class AccessControlFilter extends OncePerRequestFilter {
     }
 
     String requiredAdditionalPermission(String method, String path) {
+        if ("POST".equalsIgnoreCase(method) && path.equals("/api/topologies/sample")) {
+            return "datasource.manage";
+        }
         if ("POST".equalsIgnoreCase(method) && path.equals("/api/validation/apply-fix")) {
             return "policy.manage";
         }
@@ -148,6 +183,11 @@ public class AccessControlFilter extends OncePerRequestFilter {
 
     private String syntheticPermission(String method, String path) {
         boolean read = "GET".equals(method);
+        if (path.startsWith("/api/synthetic/assets")) {
+            if (read || path.endsWith("/compile")) return "synthetic.read";
+            if (path.endsWith("/launch")) return "synthetic.run";
+            return "synthetic.manage";
+        }
         if (path.contains("/value-lists")) return read ? "synthetic.read" : "synthetic.manage";
         if (read || path.endsWith("/preview") || path.endsWith("/generators") || path.endsWith("/plan-summary")) return "synthetic.read";
         if (path.endsWith("/profile")) return "synthetic.profile";
@@ -186,6 +226,35 @@ public class AccessControlFilter extends OncePerRequestFilter {
         response.setStatus(status);
         response.setContentType("application/json");
         response.getWriter().write("{\"error\":\"" + error.replace("\\", "\\\\").replace("\"", "\\\"") + "\"}");
+    }
+
+    private void auditMaterialSuccessIfNeeded(HttpServletRequest request, HttpServletResponse response,
+                                               AccessPrincipal principal, String correlationId) {
+        if (!isMaterialRequest(request)) return;
+        if (response.getStatus() >= 400) return;
+        if (Boolean.TRUE.equals(request.getAttribute(AuditService.AUDIT_RECORDED_ATTRIBUTE))) return;
+
+        String method = request.getMethod().toUpperCase(Locale.ROOT);
+        String path = request.getRequestURI();
+        String detail = method + " " + path + " completed without a domain-specific audit event";
+        String metadata = "{\"correlationId\":\"" + json(correlationId)
+                + "\",\"method\":\"" + json(method)
+                + "\",\"path\":\"" + json(path)
+                + "\",\"status\":" + response.getStatus()
+                + ",\"fallback\":true}";
+        audit.record(principal.username(), "HTTP_MATERIAL_ACTION", "SYSTEM", "api-request",
+                null, path, "SUCCESS", detail, metadata);
+    }
+
+    private boolean isMaterialRequest(HttpServletRequest request) {
+        String method = request.getMethod().toUpperCase(Locale.ROOT);
+        if ("POST".equals(method) || "PUT".equals(method) || "PATCH".equals(method) || "DELETE".equals(method)) {
+            return true;
+        }
+        if (!"GET".equals(method)) return false;
+        String path = request.getRequestURI().toLowerCase(Locale.ROOT);
+        return path.contains("export") || path.contains("download") || path.endsWith(".csv")
+                || path.endsWith(".xlsx") || path.endsWith(".pdf");
     }
 
     private static String json(String value) {

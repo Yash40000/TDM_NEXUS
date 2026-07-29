@@ -59,7 +59,10 @@ public class SelfServiceService {
         int changed = jdbc.update("UPDATE datascope_saved_jobs SET self_service_enabled=?,self_service_label=?,updated_at=? WHERE id=?",
                 enabled, label, ts(Instant.now()), templateId);
         if (changed == 0) throw ApiException.notFound("DataScope saved job " + templateId + " not found");
-        audit.log(actor.username(), enabled ? "SELF_SERVICE_TEMPLATE_PUBLISHED" : "SELF_SERVICE_TEMPLATE_UNPUBLISHED", "template=" + templateId);
+        audit.record(actor.username(), enabled ? "SELF_SERVICE_TEMPLATE_PUBLISHED" : "SELF_SERVICE_TEMPLATE_UNPUBLISHED",
+                "SELF_SERVICE", "self-service-template", templateId, label == null ? templateId : label,
+                "SUCCESS", (enabled ? "Published" : "Unpublished") + " self-service template",
+                json(Map.of("enabled", enabled, "templateId", templateId)));
         return Map.of("templateId", templateId, "enabled", enabled, "label", label == null ? "" : label);
     }
 
@@ -77,7 +80,10 @@ public class SelfServiceService {
         jdbc.update("INSERT INTO self_service_requests(id,template_id,requested_by_id,requested_by,purpose,environment,status,created_at,updated_at) " +
                         "VALUES (?,?,?,?,?,?,'PENDING_APPROVAL',?,?)", id, templateId, actor.userId(), actor.username(), purpose,
                 clean(request.environment()), ts(now), ts(now));
-        audit.log(actor.username(), "SELF_SERVICE_REQUESTED", "request=" + id + " template=" + templateId);
+        audit.record(actor.username(), "SELF_SERVICE_REQUESTED", "SELF_SERVICE", "self-service-request",
+                id, templateId, "SUCCESS", "Requested self-service template",
+                json(Map.of("templateId", templateId, "environment", clean(request.environment()) == null ? "" : clean(request.environment()),
+                        "purposeLength", purpose.length(), "status", "PENDING_APPROVAL")));
         integrations.emit("SELF_SERVICE_REQUESTED", Map.of("requestId", id, "templateId", templateId,
                 "requestedBy", actor.username(), "purpose", purpose));
         return get(id);
@@ -104,7 +110,11 @@ public class SelfServiceService {
         Instant now = Instant.now();
         jdbc.update("UPDATE self_service_requests SET status=?,decision_by_id=?,decision_by=?,decision_note=?,decided_at=?,updated_at=? " +
                         "WHERE id=? AND status='PENDING_APPROVAL'", status, actor.userId(), actor.username(), note, ts(now), ts(now), id);
-        audit.log(actor.username(), "SELF_SERVICE_" + status, "request=" + id + " note=" + note);
+        audit.record(actor.username(), "SELF_SERVICE_" + status, "SELF_SERVICE", "self-service-request",
+                id, String.valueOf(row.get("template_id")), "SUCCESS",
+                (approve ? "Approved" : "Rejected") + " self-service request",
+                json(Map.of("decision", status, "requester", String.valueOf(row.get("requested_by")),
+                        "reviewer", actor.username(), "noteLength", note.length())));
         integrations.emit("SELF_SERVICE_" + status, Map.of("requestId", id, "decisionBy", actor.username(), "note", note));
         return get(id);
     }
@@ -122,7 +132,10 @@ public class SelfServiceService {
         Instant now = Instant.now();
         jdbc.update("UPDATE self_service_requests SET status='FULFILLED',run_id=?,fulfilled_at=?,updated_at=? WHERE id=? AND status='APPROVED'",
                 runId, ts(now), ts(now), id);
-        audit.log(actor.username(), "SELF_SERVICE_FULFILLED", "request=" + id + " run=" + runId);
+        audit.record(actor.username(), "SELF_SERVICE_FULFILLED", "SELF_SERVICE", "self-service-request",
+                id, String.valueOf(row.get("template_id")), "SUCCESS", "Fulfilled self-service request",
+                json(Map.of("runId", runId == null ? "" : String.valueOf(runId),
+                        "runStatus", String.valueOf(run.get("status")))));
         integrations.emit("SELF_SERVICE_FULFILLED", Map.of("requestId", id, "runId", runId == null ? "" : runId,
                 "runStatus", String.valueOf(run.get("status"))));
         Map<String, Object> out = new LinkedHashMap<>(get(id));
@@ -163,4 +176,22 @@ public class SelfServiceService {
     private static String clean(String value) { return value == null || value.isBlank() ? null : value.trim(); }
     private static String required(String value, String label) { String clean = clean(value); if (clean == null) throw ApiException.bad(label + " is required"); return clean; }
     private static Timestamp ts(Instant value) { return Timestamp.from(value); }
+
+    private static String json(Map<String, Object> values) {
+        StringBuilder out = new StringBuilder("{");
+        boolean first = true;
+        for (Map.Entry<String, Object> entry : values.entrySet()) {
+            if (!first) out.append(',');
+            first = false;
+            out.append('"').append(escape(entry.getKey())).append('"').append(':');
+            Object value = entry.getValue();
+            if (value instanceof Number || value instanceof Boolean) out.append(value);
+            else out.append('"').append(escape(value == null ? "" : String.valueOf(value))).append('"');
+        }
+        return out.append('}').toString();
+    }
+
+    private static String escape(String value) {
+        return value.replace("\\", "\\\\").replace("\"", "\\\"");
+    }
 }

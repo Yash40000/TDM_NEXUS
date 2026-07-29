@@ -417,6 +417,7 @@ public class DataSourceService {
     /** Foreign keys declared on a table: each {column → refTable.refColumn}. Used to wire referential generation. */
     public List<Map<String, Object>> foreignKeys(Long id, String schema, String table) {
         DataSourceEntity ds = get(id);
+        rejectUnsafeMetadataIdentifier("table", table);
         List<Map<String, Object>> out = new ArrayList<>();
         try (Connection c = connections.openPooled(ds)) {
             String sch = normalizeSchema(c, schema);
@@ -443,6 +444,43 @@ public class DataSourceService {
             throw ApiException.bad("Failed to read foreign keys for " + table + ": " + e.getMessage());
         }
         return out;
+    }
+
+    /**
+     * Canonical resolver for type-or-browse flows. Browse endpoints show candidates; this endpoint proves
+     * a typed schema/table/column names one physical object before a preview, save, or worker launch starts.
+     */
+    public Map<String, Object> resolveMetadataReference(Long id, String schemaName, String tableName, String columnName) {
+        if (tableName == null || tableName.isBlank()) throw ApiException.bad("Table name is required");
+        rejectUnsafeMetadataIdentifier("schema", schemaName);
+        rejectUnsafeMetadataIdentifier("table", tableName);
+        rejectUnsafeMetadataIdentifier("column", columnName);
+
+        DataSourceEntity ds = get(id);
+        try (Connection c = connections.openPooled(ds)) {
+            String schema = resolveSchema(c, ds, schemaName);
+            Map<String, Object> table = resolveOne("table", tables(id, schema), "table", tableName,
+                    "No table or view named \"" + tableName + "\" exists in schema \"" + schema + "\".");
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("dataSourceId", ds.getId());
+            out.put("dataSourceName", ds.getName());
+            out.put("schema", table.getOrDefault("schema", schema));
+            out.put("table", table.get("table"));
+            out.put("tableType", table.get("type"));
+            if (columnName != null && !columnName.isBlank()) {
+                Map<String, Object> column = resolveOne("column", columns(id, String.valueOf(out.get("schema")), String.valueOf(table.get("table"))),
+                        "column", columnName,
+                        "No column named \"" + columnName + "\" exists on table \"" + table.get("table") + "\".");
+                out.put("column", column.get("column"));
+                out.put("columnType", column.get("type"));
+                out.put("jdbcType", column.get("jdbcType"));
+                out.put("size", column.get("size"));
+                out.put("scale", column.get("scale"));
+                out.put("nullable", column.get("nullable"));
+            }
+            return out;
+        } catch (ApiException e) { throw e; }
+        catch (Exception e) { throw ApiException.bad("Failed resolving metadata reference: " + e.getMessage()); }
     }
 
     /** Tables of the default schema with row-count estimates skipped (cheap metadata only). */
@@ -486,11 +524,12 @@ public class DataSourceService {
         List<Map<String, Object>> out = new ArrayList<>();
         try (Connection c = connections.openPooled(ds)) {
             String schema = normalizeSchema(c, schemaName);
-            if (isPostgres(ds)) return postgresTables(c, schema);
             SqlDialect dialect = SqlDialect.of(ds);
+            assertSchemaExists(c, dialect, schema);
+            if (isPostgres(ds)) return postgresTables(c, schema);
             String catalog = dialect == SqlDialect.MYSQL ? (schema == null ? c.getCatalog() : schema) : null;
             String schemaPattern = dialect == SqlDialect.MYSQL ? null : schema;
-            try (ResultSet rs = c.getMetaData().getTables(catalog, schemaPattern, "%", new String[]{"TABLE"})) {
+            try (ResultSet rs = c.getMetaData().getTables(catalog, schemaPattern, "%", new String[]{"TABLE", "VIEW"})) {
                 while (rs.next()) {
                     String name = rs.getString("TABLE_NAME");
                     if (SqlDialect.isSystemTable(name)) continue; // e.g. Oracle recycle-bin BIN$ tables
@@ -502,6 +541,7 @@ public class DataSourceService {
                     out.add(t);
                 }
             }
+            out.sort((a, b) -> String.valueOf(a.get("table")).compareToIgnoreCase(String.valueOf(b.get("table"))));
             return out;
         } catch (ApiException e) { throw e; }
         catch (Exception e) { throw ApiException.bad("Failed listing tables: " + e.getMessage()); }
@@ -513,11 +553,14 @@ public class DataSourceService {
 
     public List<Map<String, Object>> columns(Long id, String schemaName, String table) {
         DataSourceEntity ds = get(id);
+        rejectUnsafeMetadataIdentifier("table", table);
         List<Map<String, Object>> out = new ArrayList<>();
         try (Connection c = connections.openPooled(ds)) {
             String schema = normalizeSchema(c, schemaName);
-            if (isPostgres(ds)) return postgresColumns(c, schema, table);
             SqlDialect dialect = SqlDialect.of(ds);
+            assertSchemaExists(c, dialect, schema);
+            assertTableExists(c, ds, schema, table);
+            if (isPostgres(ds)) return postgresColumns(c, schema, table);
             String catalog = dialect == SqlDialect.MYSQL ? (schema == null ? c.getCatalog() : schema) : null;
             String schemaPattern = dialect == SqlDialect.MYSQL ? null : schema;
             try (ResultSet rs = c.getMetaData().getColumns(catalog, schemaPattern, table, "%")) {
@@ -565,6 +608,79 @@ public class DataSourceService {
             // user choice with the connection's unrelated default schema.
         }
         return requested;
+    }
+
+    private static String resolveSchema(Connection c, DataSourceEntity ds, String schemaName) throws SQLException {
+        String schema = normalizeSchema(c, schemaName);
+        assertSchemaExists(c, SqlDialect.of(ds), schema);
+        return schema;
+    }
+
+    private static void assertSchemaExists(Connection c, SqlDialect dialect, String schema) throws SQLException {
+        if (schema == null || schema.isBlank()) return;
+        if (dialect == SqlDialect.MYSQL) {
+            try (ResultSet rs = c.getMetaData().getCatalogs()) {
+                while (rs.next()) {
+                    String physical = rs.getString("TABLE_CAT");
+                    if (physical != null && physical.equals(schema)) return;
+                }
+            }
+            throw ApiException.notFound("No schema named \"" + schema + "\" exists on this data source.");
+        }
+        try (ResultSet rs = c.getMetaData().getSchemas()) {
+            while (rs.next()) {
+                String physical = rs.getString("TABLE_SCHEM");
+                if (physical != null && physical.equals(schema)) return;
+            }
+        }
+        throw ApiException.notFound("No schema named \"" + schema + "\" exists on this data source.");
+    }
+
+    private static void assertTableExists(Connection c, DataSourceEntity ds, String schema, String table) throws SQLException {
+        if (table == null || table.isBlank()) throw ApiException.bad("Table name is required");
+        SqlDialect dialect = SqlDialect.of(ds);
+        String catalog = dialect == SqlDialect.MYSQL ? (schema == null ? c.getCatalog() : schema) : null;
+        String schemaPattern = dialect == SqlDialect.MYSQL ? null : schema;
+        try (ResultSet rs = c.getMetaData().getTables(catalog, schemaPattern, "%", new String[]{"TABLE", "VIEW"})) {
+            while (rs.next()) {
+                String name = rs.getString("TABLE_NAME");
+                if (name != null && name.equals(table)) return;
+            }
+        }
+        throw ApiException.notFound("No table or view named \"" + table + "\" exists in schema \"" + schema + "\".");
+    }
+
+    private static Map<String, Object> resolveOne(String label, List<Map<String, Object>> candidates, String key,
+                                                   String requested, String notFoundMessage) {
+        if (requested == null || requested.isBlank()) throw ApiException.bad(label + " name is required");
+        List<Map<String, Object>> exact = candidates.stream()
+                .filter(row -> requested.equals(String.valueOf(row.get(key))))
+                .toList();
+        if (exact.size() == 1) return exact.get(0);
+        if (exact.size() > 1) throw ApiException.conflict("Ambiguous " + label + " name \"" + requested + "\".");
+
+        List<Map<String, Object>> folded = candidates.stream()
+                .filter(row -> requested.equalsIgnoreCase(String.valueOf(row.get(key))))
+                .toList();
+        if (folded.size() == 1) return folded.get(0);
+        if (folded.size() > 1)
+            throw ApiException.conflict("Ambiguous " + label + " name \"" + requested
+                    + "\". Use the exact physical spelling from Browse.");
+        throw ApiException.notFound(notFoundMessage);
+    }
+
+    private static void rejectUnsafeMetadataIdentifier(String label, String value) {
+        if (value == null || value.isBlank()) return;
+        if (value.length() > 256) throw ApiException.bad(label + " name is too long");
+        for (int i = 0; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (Character.isISOControl(ch)) throw ApiException.bad(label + " name contains a control character");
+        }
+        String lower = value.toLowerCase(Locale.ROOT);
+        if (value.contains(";") || value.contains(",") || lower.contains("--")
+                || lower.contains("/*") || lower.contains("*/")) {
+            throw ApiException.bad(label + " name contains unsupported delimiter or SQL comment characters");
+        }
     }
 
     private static boolean isPostgres(DataSourceEntity ds) {

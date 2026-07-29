@@ -88,7 +88,14 @@ public class ValidationAdvisor {
         if (param1 != null) rule.setParam1(param1.isBlank() ? null : param1);
         if (param2 != null) rule.setParam2(param2.isBlank() ? null : param2);
         rules.save(rule);
-        audit.log(currentActor(), "VALIDATION_FIX_APPLIED", policyId + " " + table + "." + column + " " + before + " -> " + fn);
+        String resourceId = rule.getId() == null
+                ? policyId + ":" + table + "." + column
+                : String.valueOf(rule.getId());
+        audit.record(currentActor(), "VALIDATION_FIX_APPLIED", "VALIDATION", "MASKING_RULE",
+                resourceId, table + "." + column, "SUCCESS", "Applied validation masking fix",
+                "{\"policyId\":" + policyId + ",\"beforeFunction\":\"" + jsonText(before)
+                        + "\",\"afterFunction\":\"" + jsonText(fn) + "\",\"param1Changed\":"
+                        + (param1 != null) + ",\"param2Changed\":" + (param2 != null) + "}");
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
@@ -113,5 +120,9 @@ public class ValidationAdvisor {
 
     private String currentActor() {
         return ownership.defaultOwnerUsername() == null ? "system" : ownership.defaultOwnerUsername();
+    }
+
+    private static String jsonText(String value) {
+        return value == null ? "" : value.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 }

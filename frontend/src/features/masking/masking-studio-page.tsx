@@ -1,7 +1,7 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import { ActionIcon, Badge, Button, Drawer, Group, Paper, Select, SimpleGrid, Stack, Text, TextInput } from '@mantine/core';
+import { ActionIcon, Badge, Button, Drawer, Group, Paper, Select, SimpleGrid, Stack, Text, Textarea, TextInput } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import { IconDatabaseSearch, IconPlayerPlay, IconSearch, IconShieldCheck, IconX } from '@tabler/icons-react';
 import { useMutation } from '@tanstack/react-query';
@@ -43,7 +43,21 @@ const sampleValues: Record<string, string> = {
   IP_ADDRESS: '192.168.10.24',
   MAC_ADDRESS: '00:1A:2B:3C:4D:5E',
   UUID: '550e8400-e29b-41d4-a716-446655440000',
-  SCRIPT: 'yash1234'
+  SCRIPT: 'yash1234',
+  SWIFT_MT: [
+    '{1:F01BANKBEBBAXXX0000000000}{2:I103DEUTDEFFXXXXN}{4:',
+    ':20:REF20240719',
+    ':23B:CRED',
+    ':32A:240719USD1500,00',
+    ':50K:/12345678',
+    'JOHN DOE',
+    '123 MAIN STREET',
+    ':59:/87654321',
+    'JANE SMITH',
+    ':70:INVOICE 998877',
+    ':71A:SHA',
+    '-}'
+  ].join('\n')
 };
 
 export function MaskingStudioPage() {
@@ -193,13 +207,26 @@ export function MaskingStudioPage() {
               <IconX size={18} />
             </ActionIcon>
           </Group>
-          <TextInput
-            label="Sample value"
-            value={draft.value}
-            placeholder="Value to mask"
-            onChange={(event) => setDraft({ ...draft, value: safeInputValue(event) })}
-            {...technicalInputProps}
-          />
+          {draft.value.includes('\n') || selectedFunction === 'SWIFT_MT' ? (
+            <Textarea
+              label="Sample value"
+              value={draft.value}
+              placeholder="Value to mask"
+              autosize
+              minRows={4}
+              maxRows={16}
+              onChange={(event) => setDraft({ ...draft, value: event.currentTarget.value })}
+              {...technicalInputProps}
+            />
+          ) : (
+            <TextInput
+              label="Sample value"
+              value={draft.value}
+              placeholder="Value to mask"
+              onChange={(event) => setDraft({ ...draft, value: safeInputValue(event) })}
+              {...technicalInputProps}
+            />
+          )}
           {isLookupOptionsFunction(selectedFunction) ? (
             <LookupOptionsBuilder
               functionName={selectedFunction}

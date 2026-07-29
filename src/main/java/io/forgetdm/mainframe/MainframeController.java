@@ -1,5 +1,7 @@
 package io.forgetdm.mainframe;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.forgetdm.audit.AuditService;
 import io.forgetdm.common.ApiException;
 import io.forgetdm.core.copybook.Copybook;
 import io.forgetdm.core.copybook.Field;
@@ -31,15 +33,17 @@ public class MainframeController {
     private final MainframeMaskingService masking;
     private final MainframeGenService fileGen;
     private final OwnershipGuard ownership;
+    private final AuditService audit;
+    private final ObjectMapper json = new ObjectMapper().findAndRegisterModules();
 
     public MainframeController(MainframeConnectionRepository connections, CopybookDefRepository copybooks,
                               CopybookMaskRepository masks, MainframeJobRepository jobs,
                               MainframeJobFileRepository jobFiles, TransportFactory transports,
                               MainframeMaskingService masking, MainframeGenService fileGen,
-                              OwnershipGuard ownership) {
+                              OwnershipGuard ownership, AuditService audit) {
         this.connections = connections; this.copybooks = copybooks; this.masks = masks;
         this.jobs = jobs; this.jobFiles = jobFiles; this.transports = transports; this.masking = masking;
-        this.fileGen = fileGen; this.ownership = ownership;
+        this.fileGen = fileGen; this.ownership = ownership; this.audit = audit;
     }
 
     /** Generate synthetic records to a copybook layout, encode to EBCDIC, deliver or download. */
@@ -74,7 +78,9 @@ public class MainframeController {
         if (c.getCodePage() == null || c.getCodePage().isBlank()) c.setCodePage("Cp037");
         c.setId(null);
         stamp(c);
-        return connections.save(c);
+        MainframeConnectionEntity saved = connections.save(c);
+        auditConnection("MAINFRAME_CONNECTION_CREATED", saved);
+        return saved;
     }
 
     @PutMapping("/connections/{id}")
@@ -103,13 +109,16 @@ public class MainframeController {
         saved.setBaseDir(blankToNull(update.getBaseDir()));
         saved.setCodePage(update.getCodePage() == null || update.getCodePage().isBlank() ? "Cp037" : update.getCodePage().trim());
         saved.setTrustAllCerts(update.isTrustAllCerts());
-        return connections.save(saved);
+        MainframeConnectionEntity result = connections.save(saved);
+        auditConnection("MAINFRAME_CONNECTION_UPDATED", result);
+        return result;
     }
 
     @DeleteMapping("/connections/{id}")
     public Map<String, Object> deleteConnection(@PathVariable Long id) {
-        conn(id);
+        MainframeConnectionEntity deleted = conn(id);
         connections.deleteById(id);
+        auditConnection("MAINFRAME_CONNECTION_DELETED", deleted);
         return Map.of("deleted", id);
     }
 
@@ -168,7 +177,9 @@ public class MainframeController {
         d.setName(req.name().trim());
         applyCopybook(d, req);
         stamp(d);
-        return copybooks.save(d);
+        CopybookDefEntity saved = copybooks.save(d);
+        auditCopybook("MAINFRAME_COPYBOOK_CREATED", saved, 0);
+        return saved;
     }
 
     @PutMapping("/copybooks/{id}")
@@ -177,7 +188,9 @@ public class MainframeController {
         if (req.name() != null && !req.name().isBlank()) d.setName(req.name().trim());
         applyCopybook(d, req);
         d.setUpdatedAt(Instant.now());
-        return copybooks.save(d);
+        CopybookDefEntity saved = copybooks.save(d);
+        auditCopybook("MAINFRAME_COPYBOOK_UPDATED", saved, masks.findByCopybookId(id).size());
+        return saved;
     }
 
     private void applyCopybook(CopybookDefEntity d, CopybookReq req) {
@@ -192,9 +205,11 @@ public class MainframeController {
 
     @DeleteMapping("/copybooks/{id}")
     public Map<String, Object> deleteCopybook(@PathVariable Long id) {
-        copybook(id);
+        CopybookDefEntity deleted = copybook(id);
+        int maskCount = masks.findByCopybookId(id).size();
         masks.deleteByCopybookId(id);
         copybooks.deleteById(id);
+        auditCopybook("MAINFRAME_COPYBOOK_DELETED", deleted, maskCount);
         return Map.of("deleted", id);
     }
 
@@ -229,6 +244,7 @@ public class MainframeController {
             m.setParam2(blankToNull(r.param2()));
             saved.add(masks.save(m));
         }
+        auditCopybookMasks(id, saved);
         return saved;
     }
 
@@ -359,6 +375,58 @@ public class MainframeController {
         entity.setOwnerUsername(ownership.defaultOwnerUsername());
         entity.setOwnerGroupId(ownership.defaultOwnerGroupId());
         entity.setVisibility(ownership.defaultVisibility());
+    }
+
+    private void auditConnection(String action, MainframeConnectionEntity c) {
+        audit.record(currentUsername(), action, "MAINFRAME", "mainframe-connection", String.valueOf(c.getId()),
+                c.getName(), "SUCCESS", "Mainframe connection registry changed",
+                writeJson(Map.of(
+                        "type", safe(c.getType()),
+                        "codePage", safe(c.getCodePage()),
+                        "trustAllCerts", c.isTrustAllCerts(),
+                        "hostConfigured", c.getHost() != null && !c.getHost().isBlank(),
+                        "basePathConfigured", c.getBasePath() != null && !c.getBasePath().isBlank(),
+                        "baseDirConfigured", c.getBaseDir() != null && !c.getBaseDir().isBlank(),
+                        "usernameConfigured", c.getUsername() != null && !c.getUsername().isBlank(),
+                        "visibility", safe(c.getVisibility()))));
+    }
+
+    private void auditCopybook(String action, CopybookDefEntity d, int maskCount) {
+        audit.record(currentUsername(), action, "MAINFRAME", "mainframe-copybook", String.valueOf(d.getId()),
+                d.getName(), "SUCCESS", "Mainframe copybook registry changed",
+                writeJson(Map.of(
+                        "codePage", safe(d.getCodePage()),
+                        "recordName", safe(d.getRecordName()),
+                        "recordLength", d.getRecordLength() == null ? 0 : d.getRecordLength(),
+                        "sourceLength", d.getSource() == null ? 0 : d.getSource().length(),
+                        "maskRuleCount", Math.max(0, maskCount),
+                        "visibility", safe(d.getVisibility()))));
+    }
+
+    private void auditCopybookMasks(Long copybookId, List<CopybookMaskEntity> saved) {
+        CopybookDefEntity d = copybook(copybookId);
+        Set<String> functions = new java.util.TreeSet<>();
+        for (CopybookMaskEntity mask : saved) {
+            if (mask.getFunction() != null && !mask.getFunction().isBlank()) functions.add(mask.getFunction());
+        }
+        audit.record(currentUsername(), "MAINFRAME_COPYBOOK_MASKS_REPLACED", "MAINFRAME",
+                "mainframe-copybook", String.valueOf(copybookId), d.getName(), "SUCCESS",
+                "Mainframe copybook mask registry replaced",
+                writeJson(Map.of("maskRuleCount", saved.size(), "functionCount", functions.size(),
+                        "functions", functions)));
+    }
+
+    private String writeJson(Object value) {
+        try { return json.writeValueAsString(value == null ? Map.of() : value); }
+        catch (Exception e) { return "{}"; }
+    }
+
+    private static String currentUsername() {
+        return AccessContext.current().map(p -> p.username()).orElse("system");
+    }
+
+    private static String safe(String value) {
+        return value == null ? "" : value.trim();
     }
 
     private static String blankToNull(String s) { return s == null || s.isBlank() ? null : s; }

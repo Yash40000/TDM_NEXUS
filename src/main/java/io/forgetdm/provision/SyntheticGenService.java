@@ -265,14 +265,56 @@ public class SyntheticGenService {
     // --------------------------------------------------------------- entry point
 
     public Map<String, Object> generate(GenPlan plan) {
-        assertAuthorizedTargets(plan);
-        enforceControlledTargetGovernance(plan, null);
-        List<String> locks = acquireTargetLocks(plan, "(direct run)", requesterName());
+        String actor = requesterName();
+        String planJson = safePlanJson(plan);
+        String planHash = sha256Hex(planJson);
+        auditDirectGeneration(plan, actor, planHash, "STARTED", "SUCCESS", null);
+        List<String> locks = new ArrayList<>();
         try {
-            return generate(plan, NO_PROGRESS);
+            assertAuthorizedTargets(plan);
+            enforceControlledTargetGovernance(plan, null);
+            locks = acquireTargetLocks(plan, "(direct run)", actor);
+            Map<String, Object> result = generate(plan, NO_PROGRESS);
+            auditDirectGeneration(plan, actor, planHash, "COMPLETED", "SUCCESS", null);
+            return result;
+        } catch (RuntimeException e) {
+            auditDirectGeneration(plan, actor, planHash, "FAILED", "FAILURE", e);
+            throw e;
         } finally {
             releaseTargetLocks(locks);
         }
+    }
+
+    private void auditDirectGeneration(GenPlan plan, String actor, String planHash, String state, String outcome, RuntimeException error) {
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("status", state);
+        metadata.put("planHash", planHash == null ? "" : planHash);
+        metadata.put("receiver", receiverFor(plan));
+        metadata.put("tableCount", plan == null || plan.tables() == null ? 0 : plan.tables().size());
+        metadata.put("plannedRows", plan == null ? 0 : requestedRows(plan));
+        metadata.put("targetSystems", targetSystems(plan).size());
+        if (plan != null) {
+            if (plan.targetDataSourceId() != null) metadata.put("targetDataSourceId", plan.targetDataSourceId());
+            if (notBlank(plan.targetSchema())) metadata.put("targetSchema", plan.targetSchema().trim());
+            if (notBlank(plan.loadAction())) metadata.put("loadAction", plan.loadAction().trim().toUpperCase(Locale.ROOT));
+            if (notBlank(plan.executionMode())) metadata.put("executionMode", SyntheticPartitioning.mode(plan.executionMode()));
+        }
+        if (error != null) metadata.put("errorType", error.getClass().getSimpleName());
+        audit.record(actor == null ? "system" : actor,
+                "SYNTHETIC_DIRECT_GENERATION_" + state, "GENERATE", "SYNTHETIC_DIRECT_RUN",
+                planHash == null || planHash.isBlank() ? "direct" : planHash,
+                plan == null || !notBlank(plan.dataset()) ? "synthetic-direct" : plan.dataset().trim(),
+                outcome, "Direct synthetic generation " + state.toLowerCase(Locale.ROOT), toJson(metadata));
+    }
+
+    private String safePlanJson(GenPlan plan) {
+        try { return toJson(plan); }
+        catch (RuntimeException e) { return String.valueOf(plan); }
+    }
+
+    private static String receiverFor(GenPlan plan) {
+        return plan == null || plan.receiver() == null || plan.receiver().isBlank()
+                ? "DB" : plan.receiver().trim().toUpperCase(Locale.ROOT);
     }
 
     /** Username of the caller, or "system" when there is no security context. */
@@ -717,17 +759,25 @@ public class SyntheticGenService {
     public Map<String, Object> cancelPartition(String jobId, String partitionId) {
         Map<String, Object> job = querySyntheticJob(jobId, false);
         ensurePartitionBelongs(partitionId, jobId);
+        Map<String, Object> partition = partitionAuditSnapshot(partitionId);
         markPartitionCancelled(partitionId, "Cancelled by user");
         Future<?> future = partitionFutures.get(jobId + ":" + partitionId);
         if (future != null) future.cancel(true);
-        audit.log(requesterName(), "SYNTHETIC_PARTITION_CANCELLED", "run=" + jobId + " partition=" + partitionId);
+        LinkedHashMap<String, Object> metadata = new LinkedHashMap<>(partition);
+        metadata.put("jobId", jobId);
+        metadata.put("previousStatus", partition.get("status"));
+        metadata.put("newStatus", "CANCELLED");
+        audit.record(requesterName(), "SYNTHETIC_PARTITION_CANCELLED", "GENERATE",
+                "SYNTHETIC_PARTITION", partitionId, partitionResourceName(partition),
+                "SUCCESS", "Synthetic partition cancelled", toJson(metadata));
         return generateJob(jobId);
     }
 
     public Map<String, Object> retryPartition(String jobId, String partitionId) {
         Map<String, Object> job = querySyntheticJob(jobId, false);
         ensurePartitionBelongs(partitionId, jobId);
-        String status = partitionStatus(partitionId);
+        Map<String, Object> partition = partitionAuditSnapshot(partitionId);
+        String status = String.valueOf(partition.get("status")).toUpperCase(Locale.ROOT);
         if (!Set.of("FAILED", "CANCELLED", "CANCELED").contains(status)) {
             throw ApiException.bad("Only failed or cancelled partitions can be retried");
         }
@@ -742,7 +792,13 @@ public class SyntheticGenService {
                         "message = 'Retrying failed partition', error = NULL, finished_at = NULL, updated_at = ? WHERE id = ?",
                 ts(now), jobId);
         syntheticExecutor.submit(() -> resumePartitionedJob(jobId, plan, lock));
-        audit.log(requesterName(), "SYNTHETIC_PARTITION_RETRIED", "run=" + jobId + " partition=" + partitionId);
+        LinkedHashMap<String, Object> metadata = new LinkedHashMap<>(partition);
+        metadata.put("jobId", jobId);
+        metadata.put("previousStatus", status);
+        metadata.put("newStatus", "QUEUED");
+        audit.record(requesterName(), "SYNTHETIC_PARTITION_RETRIED", "GENERATE",
+                "SYNTHETIC_PARTITION", partitionId, partitionResourceName(partition),
+                "SUCCESS", "Synthetic partition queued for retry", toJson(metadata));
         return querySyntheticJob(jobId, false);
     }
 
@@ -832,7 +888,16 @@ public class SyntheticGenService {
             jdbc.update("UPDATE synthetic_saved_jobs SET last_run_job_id = ?, updated_at = ? WHERE id = ?",
                     String.valueOf(runId), ts(Instant.now()), id);
         }
-        audit.log("system", "SYNTHETIC_JOB_RUN", "savedJob=" + id + " run=" + runId + " approval=" + approvalStatus);
+        LinkedHashMap<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("runId", runId);
+        metadata.put("approvalStatus", approvalStatus);
+        metadata.put("adminBypass", adminBypass);
+        metadata.put("receiver", receiver);
+        metadata.put("tableCount", saved.getOrDefault("tableCount", 0));
+        metadata.put("plannedRows", saved.getOrDefault("plannedRows", 0));
+        audit.record(requesterName(), "SYNTHETIC_JOB_RUN", "GENERATE",
+                "SYNTHETIC_SAVED_JOB", id, String.valueOf(saved.get("name")),
+                "SUCCESS", "Launched reusable synthetic job", toJson(metadata));
         return started;
     }
 
@@ -2689,7 +2754,8 @@ public class SyntheticGenService {
         String g = c.generator() == null ? "" : c.generator().trim().toUpperCase(Locale.ROOT);
         return switch (g) {
             case "SEQUENCE", "PADDED_SEQUENCE", "UUID", "GUID", "ROW_NUMBER", "AUTOINCREMENT",
-                    "CREDIT_CARD_VISA", "CREDIT_CARD_MC", "CREDIT_CARD_AMEX" -> true;
+                 "CREDIT_CARD_VISA", "CREDIT_CARD_MC", "CREDIT_CARD_AMEX", "CREDIT_CARD_DISCOVER",
+                 "CREDIT_CARD_JCB", "CREDIT_CARD_DINERS", "CREDIT_CARD_UNIONPAY" -> true;
             default -> false;
         };
     }
@@ -3954,11 +4020,30 @@ public class SyntheticGenService {
         if (count == null || count == 0) throw ApiException.notFound("Synthetic partition " + partitionId + " not found");
     }
 
-    private String partitionStatus(String partitionId) {
-        List<String> rows = jdbc.query("SELECT status FROM synthetic_job_partitions WHERE id = ?",
-                (rs, rowNum) -> rs.getString(1), partitionId);
+    private Map<String, Object> partitionAuditSnapshot(String partitionId) {
+        List<Map<String, Object>> rows = jdbc.query(
+                "SELECT table_name, partition_number, dependency_wave, row_start, row_end, planned_rows, " +
+                        "rows_completed, status, attempt_count FROM synthetic_job_partitions WHERE id = ?",
+                (rs, rowNum) -> {
+                    LinkedHashMap<String, Object> out = new LinkedHashMap<>();
+                    out.put("table", rs.getString("table_name"));
+                    out.put("partitionNumber", rs.getInt("partition_number"));
+                    out.put("dependencyWave", rs.getInt("dependency_wave"));
+                    out.put("rowStart", rs.getLong("row_start"));
+                    out.put("rowEnd", rs.getLong("row_end"));
+                    out.put("plannedRows", rs.getLong("planned_rows"));
+                    out.put("rowsCompleted", rs.getLong("rows_completed"));
+                    out.put("status", rs.getString("status"));
+                    out.put("attemptCount", rs.getInt("attempt_count"));
+                    return out;
+                }, partitionId);
         if (rows.isEmpty()) throw ApiException.notFound("Synthetic partition " + partitionId + " not found");
-        return rows.get(0).toUpperCase(Locale.ROOT);
+        return rows.get(0);
+    }
+
+    private static String partitionResourceName(Map<String, Object> partition) {
+        String table = String.valueOf(partition.getOrDefault("table", "partition"));
+        return table + " #" + partition.getOrDefault("partitionNumber", 0);
     }
 
     private List<PartitionRecord> partitionRecords(String jobId, int wave) {

@@ -3,7 +3,16 @@ import { useQuery } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api';
 import { keys } from '@/lib/keys';
 import type { DataColumn, DataSource } from '@/lib/types';
-import type { CatalogEntry, GeneratorSpec, SyntheticJob, SyntheticSavedJob, SyntheticValueList } from './types';
+import type {
+  CatalogEntry,
+  GeneratorSpec,
+  SyntheticAssetDetail,
+  SyntheticAssetSummary,
+  SyntheticAssetTypeDefinition,
+  SyntheticJob,
+  SyntheticSavedJob,
+  SyntheticValueList
+} from './types';
 import { catalogName, isJobDone } from './utils';
 
 export function useSyntheticGenerators() {
@@ -17,6 +26,33 @@ export function useSyntheticValueLists() {
   return useQuery({
     queryKey: keys.synthetic.valueLists,
     queryFn: () => apiFetch<SyntheticValueList[]>('/api/synthetic/value-lists')
+  });
+}
+
+export function useSyntheticAssetTypes() {
+  return useQuery({
+    queryKey: keys.synthetic.assetTypes,
+    queryFn: () => apiFetch<SyntheticAssetTypeDefinition[]>('/api/synthetic/assets/types')
+  });
+}
+
+export function useSyntheticAssets(type?: string | null, status?: string | null, query = '') {
+  const params = new URLSearchParams();
+  if (type) params.set('type', type);
+  if (status) params.set('status', status);
+  if (query.trim()) params.set('query', query.trim());
+  const suffix = params.toString() ? `?${params}` : '';
+  return useQuery({
+    queryKey: keys.synthetic.assets(type, status, query),
+    queryFn: () => apiFetch<SyntheticAssetSummary[]>(`/api/synthetic/assets${suffix}`)
+  });
+}
+
+export function useSyntheticAsset(id: string | null | undefined) {
+  return useQuery({
+    queryKey: keys.synthetic.asset(id),
+    enabled: Boolean(id),
+    queryFn: () => apiFetch<SyntheticAssetDetail>(`/api/synthetic/assets/${encodeURIComponent(id || '')}`)
   });
 }
 

@@ -2,6 +2,7 @@ package io.forgetdm.provision;
 
 import io.forgetdm.provision.SyntheticGenService.GenColumn;
 import io.forgetdm.provision.SyntheticGenService.GenTable;
+import io.forgetdm.core.synth.Generators;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
@@ -34,8 +35,8 @@ final class SyntheticRangeChecks {
             if (type == null) continue;
             String gen = c.generator() == null ? "" : c.generator().trim().toUpperCase(Locale.ROOT);
             if (isCardGenerator(gen)) {
-                int digits = "CREDIT_CARD_AMEX".equals(gen) ? 15 : 16;
-                long cardCapacity = io.forgetdm.core.synth.Generators.cardCapacity(gen);
+                int digits = Generators.cardLength(gen);
+                long cardCapacity = Generators.cardCapacity(gen);
                 if (rows > cardCapacity) {
                     issues.add(new RangeIssue(t.name(), c.name(), true,
                             t.name() + "." + c.name() + ": " + gen + " guarantees at most " + cardCapacity
@@ -88,8 +89,9 @@ final class SyntheticRangeChecks {
                                                : "; overflowing values will be clamped.")));
                     }
                 }
-                case "CREDIT_CARD_VISA", "CREDIT_CARD_MC", "CREDIT_CARD_AMEX" -> {
-                    int digits = "CREDIT_CARD_AMEX".equals(gen) ? 15 : 16;
+                case "CREDIT_CARD_VISA", "CREDIT_CARD_MC", "CREDIT_CARD_AMEX", "CREDIT_CARD_DISCOVER",
+                        "CREDIT_CARD_JCB", "CREDIT_CARD_DINERS", "CREDIT_CARD_UNIONPAY" -> {
+                    int digits = Generators.cardLength(gen);
                     BigDecimal smallestValue = BigDecimal.TEN.pow(digits - 1);
                     if (capacity.compareTo(smallestValue) < 0) {
                         int precision = sizes.getOrDefault(col, 0);
@@ -126,9 +128,7 @@ final class SyntheticRangeChecks {
     }
 
     private static boolean isCardGenerator(String generator) {
-        return "CREDIT_CARD_VISA".equals(generator)
-                || "CREDIT_CARD_MC".equals(generator)
-                || "CREDIT_CARD_AMEX".equals(generator);
+        return Generators.isCardGenerator(generator);
     }
 
     private static boolean isCharacter(int jdbcType) {

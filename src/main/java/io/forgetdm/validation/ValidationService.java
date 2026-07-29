@@ -163,8 +163,13 @@ public class ValidationService {
         try { rep.setFindingsJson(json.writeValueAsString(findings)); }
         catch (Exception e) { throw new IllegalStateException(e); }
         ValidationReportEntity saved = reports.save(rep);
-        audit.log(ownership.defaultOwnerUsername() == null ? "system" : ownership.defaultOwnerUsername(),
-                "VALIDATION_" + saved.getResult(), "target=" + tgt.getName() + " findings=" + findings.size());
+        audit.record(ownership.defaultOwnerUsername() == null ? "system" : ownership.defaultOwnerUsername(),
+                "VALIDATION_" + saved.getResult(), "VALIDATION", "VALIDATION_REPORT",
+                String.valueOf(saved.getId()), tgt.getName(), saved.getResult(),
+                "Validation completed with " + findings.size() + " finding(s)",
+                "{\"targetId\":" + targetId + ",\"sourceId\":" + sourceId
+                        + ",\"policyId\":" + effectivePolicyId + ",\"jobId\":" + jobId
+                        + ",\"findingCount\":" + findings.size() + "}");
         return saved;
     }
 

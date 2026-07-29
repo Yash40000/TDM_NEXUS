@@ -31,6 +31,8 @@ import java.util.regex.Pattern;
  */
 @Service
 public class AuditService {
+    public static final String AUDIT_RECORDED_ATTRIBUTE = "forgetdm.audit.recorded";
+
     private final AuditEventRepository repo;
     private final AuditWriter writer;
     private final ObjectMapper objectMapper;
@@ -100,6 +102,10 @@ public class AuditService {
         e.setHashVersion(2);
         try {
             writer.append(e);
+            HttpServletRequest req = currentRequest();
+            if (req != null) {
+                req.setAttribute(AUDIT_RECORDED_ATTRIBUTE, Boolean.TRUE);
+            }
         } catch (RuntimeException ex) {
             System.err.println("[audit] failed to persist " + e.getAction() + ": " + ex.getMessage());
         }

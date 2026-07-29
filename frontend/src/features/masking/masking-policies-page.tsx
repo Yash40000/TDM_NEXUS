@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import { ActionIcon, Badge, Button, Checkbox, Drawer, Group, Modal, Paper, Select, SimpleGrid, Stack, Tabs, Text, TextInput, Tooltip } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import { IconEdit, IconLink, IconPlus, IconRefresh, IconShieldCheck, IconTrash, IconX } from '@tabler/icons-react';
@@ -13,7 +13,7 @@ import { NameInput } from '@/components/name-input';
 import { QueryErrorBanner } from '@/components/query-error-banner';
 import { keys } from '@/lib/keys';
 import type { MaskingPolicy, MaskingRule } from '@/lib/types';
-import { EmptyPanel, InlineDanger, MaskingHeader, ParamControl } from './components';
+import { EmptyPanel, InlineDanger, isLookupOptionsFunction, LookupOptionsBuilder, MaskingHeader, ParamControl } from './components';
 import { useDataSources, useDiscoveryFindings, useMaskingFunctions, useMaskingLookupReferences, useMaskingScripts, useMaskingValueLists, usePolicies, usePolicyRules } from './hooks';
 import type { DiscoveryFinding, PolicyDraft, RuleDraft } from './types';
 import {
@@ -405,14 +405,29 @@ export function MaskingPoliciesPage() {
                 <Tabs.Panel value="rules" p="md">
                   {canManage ? (
                   <>
-                  <SimpleGrid cols={{ base: 1, md: 6 }} spacing="sm" className="masking-rule-add-grid">
+                  <SimpleGrid cols={{ base: 1, md: isLookupOptionsFunction(effectiveRuleFunction) ? 4 : 6 }} spacing="sm" className="masking-rule-add-grid">
                     <TextInput label="Schema" value={effectiveRuleSchema} placeholder="optional" onChange={(event) => setRuleDraft({ ...ruleDraft, schemaName: safeInputValue(event) })} {...technicalInputProps} />
                     <TextInput label="Table" value={ruleDraft.tableName} onChange={(event) => setRuleDraft({ ...ruleDraft, tableName: safeInputValue(event) })} {...technicalInputProps} />
                     <TextInput label="Column" value={ruleDraft.columnName} onChange={(event) => setRuleDraft({ ...ruleDraft, columnName: safeInputValue(event) })} {...technicalInputProps} />
                     <Select label="Function" data={functions} searchable value={effectiveRuleFunction || null} onChange={(value) => setRuleDraft({ ...ruleDraft, functionName: value || '', param1: '', param2: '' })} />
-                    <ParamControl functionName={effectiveRuleFunction} index={1} value={ruleDraft.param1} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} onChange={(value) => setRuleDraft({ ...ruleDraft, param1: value })} />
-                    <ParamControl functionName={effectiveRuleFunction} index={2} value={ruleDraft.param2} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} onChange={(value) => setRuleDraft({ ...ruleDraft, param2: value })} />
                   </SimpleGrid>
+                  {isLookupOptionsFunction(effectiveRuleFunction) ? (
+                    <div className="masking-lookup-policy-builder">
+                      <LookupOptionsBuilder
+                        functionName={effectiveRuleFunction}
+                        param1={ruleDraft.param1}
+                        param2={ruleDraft.param2}
+                        onParam1Change={(value) => setRuleDraft({ ...ruleDraft, param1: value })}
+                        onParam2Change={(value) => setRuleDraft({ ...ruleDraft, param2: value })}
+                        lookupReferences={lookupReferences}
+                      />
+                    </div>
+                  ) : (
+                    <SimpleGrid cols={{ base: 1, md: 2 }} spacing="sm" mt="sm">
+                      <ParamControl functionName={effectiveRuleFunction} index={1} value={ruleDraft.param1} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} onChange={(value) => setRuleDraft({ ...ruleDraft, param1: value })} />
+                      <ParamControl functionName={effectiveRuleFunction} index={2} value={ruleDraft.param2} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} onChange={(value) => setRuleDraft({ ...ruleDraft, param2: value })} />
+                    </SimpleGrid>
+                  )}
                   <Group justify="flex-end" mt="sm">
                     <Button leftSection={<IconPlus size={16} />} loading={addRule.isPending} disabled={!canManage || !selectedRuleReady} onClick={() => {
                       if (canManage) addRule.mutate();
@@ -436,42 +451,62 @@ export function MaskingPoliciesPage() {
                       </thead>
                       <tbody>
                         {rules.map((rule) => (
-                          <tr key={rule.id}>
-                            <td>
-                              <Text fw={760}>{rule.columnName}</Text>
-                              <Text size="xs" c="dimmed" className="masking-mono-line">
-                                {rule.schemaName ? `${rule.schemaName}.` : ''}{rule.tableName}
-                              </Text>
-                            </td>
-                            <td>
-                              <Select size="xs" data={functions} searchable value={rule.function} disabled={!canManage} onChange={(value) => {
-                                if (canManage && value) void patchRule(rule, { function: value });
-                              }} />
-                            </td>
-                            <td>
-                              {canManage ? (
-                                <ParamControl functionName={rule.function} index={1} value={rule.param1 || ''} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} onChange={(value) => void patchRule(rule, { param1: value || null })} />
-                              ) : (
-                                <TextInput size="xs" label="Param 1" value={rule.param1 || ''} readOnly {...technicalInputProps} />
-                              )}
-                            </td>
-                            <td>
-                              {canManage ? (
-                                <ParamControl functionName={rule.function} index={2} value={rule.param2 || ''} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} onChange={(value) => void patchRule(rule, { param2: value || null })} />
-                              ) : (
-                                <TextInput size="xs" label="Param 2" value={rule.param2 || ''} readOnly {...technicalInputProps} />
-                              )}
-                            </td>
-                            <td>
-                              {canManage ? (
-                                <Tooltip label="Delete rule">
-                                  <ActionIcon variant="subtle" color="red" aria-label={`Delete rule ${ruleSignature(rule)}`} onClick={() => removeRule(rule)}>
-                                    <IconTrash size={16} />
-                                  </ActionIcon>
-                                </Tooltip>
-                              ) : null}
-                            </td>
-                          </tr>
+                          <Fragment key={rule.id}>
+                            <tr>
+                              <td>
+                                <Text fw={760}>{rule.columnName}</Text>
+                                <Text size="xs" c="dimmed" className="masking-mono-line">
+                                  {rule.schemaName ? `${rule.schemaName}.` : ''}{rule.tableName}
+                                </Text>
+                              </td>
+                              <td>
+                                <Select size="xs" data={functions} searchable value={rule.function} disabled={!canManage} onChange={(value) => {
+                                  if (canManage && value) void patchRule(rule, { function: value, param1: null, param2: null });
+                                }} />
+                              </td>
+                              <td>
+                                {isLookupOptionsFunction(rule.function) ? (
+                                  <Text size="xs" c="dimmed">Configured below</Text>
+                                ) : canManage ? (
+                                  <ParamControl functionName={rule.function} index={1} value={rule.param1 || ''} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} onChange={(value) => void patchRule(rule, { param1: value || null })} />
+                                ) : (
+                                  <TextInput size="xs" label="Param 1" value={rule.param1 || ''} readOnly {...technicalInputProps} />
+                                )}
+                              </td>
+                              <td>
+                                {isLookupOptionsFunction(rule.function) ? (
+                                  <Text size="xs" c="dimmed">Optim-style source/hash/options</Text>
+                                ) : canManage ? (
+                                  <ParamControl functionName={rule.function} index={2} value={rule.param2 || ''} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} onChange={(value) => void patchRule(rule, { param2: value || null })} />
+                                ) : (
+                                  <TextInput size="xs" label="Param 2" value={rule.param2 || ''} readOnly {...technicalInputProps} />
+                                )}
+                              </td>
+                              <td>
+                                {canManage ? (
+                                  <Tooltip label="Delete rule">
+                                    <ActionIcon variant="subtle" color="red" aria-label={`Delete rule ${ruleSignature(rule)}`} onClick={() => removeRule(rule)}>
+                                      <IconTrash size={16} />
+                                    </ActionIcon>
+                                  </Tooltip>
+                                ) : null}
+                              </td>
+                            </tr>
+                            {isLookupOptionsFunction(rule.function) ? (
+                              <tr>
+                                <td colSpan={5}>
+                                  <LookupOptionsBuilder
+                                    functionName={rule.function}
+                                    param1={rule.param1 || ''}
+                                    param2={rule.param2 || ''}
+                                    onParam1Change={(value) => void patchRule(rule, { param1: value || null })}
+                                    onParam2Change={(value) => void patchRule(rule, { param2: value || null })}
+                                    lookupReferences={lookupReferences}
+                                  />
+                                </td>
+                              </tr>
+                            ) : null}
+                          </Fragment>
                         ))}
                         {!rules.length ? (
                           <tr>

@@ -46,8 +46,11 @@ public class AgentService {
             throw ApiException.forbidden("Only TDM architects can force a Forge Data Store synchronization");
         AgentContracts.Compilation compilation = planning.compile(goal.trim(), provider, model, refreshStore);
         long id = runs.create(goal.trim(), compilation, actor());
-        audit.log(actor(), "AGENT_PLAN_COMPILED", "run=" + id + " fingerprint=" + compilation.fingerprint());
-        return view(runs.get(id));
+        StoredRun created = runs.get(id);
+        LinkedHashMap<String, Object> metadata = runMetadata(created);
+        metadata.put("refreshStore", refreshStore);
+        auditRun(created, "AGENT_PLAN_COMPILED", "SUCCESS", "Compiled grounded agent plan", metadata);
+        return view(created);
     }
 
     public Map<String, Object> approvePlan(long id) {
@@ -59,7 +62,11 @@ public class AgentService {
         StoredRun approved = runs.get(id);
         store.recordApprovedPlan(id, approved.goal(), approved.summary(), approved.intent(), approved.plan(),
                 approved.fingerprint(), actor());
-        audit.log(actor(), "AGENT_PLAN_APPROVED", "run=" + id + " fingerprint=" + approved.fingerprint());
+        LinkedHashMap<String, Object> metadata = runMetadata(approved);
+        metadata.put("maker", approved.createdBy());
+        metadata.put("checker", actor());
+        metadata.put("decision", "APPROVED");
+        auditRun(approved, "AGENT_PLAN_APPROVED", "SUCCESS", "Approved grounded agent plan", metadata);
         return view(approved);
     }
 
@@ -81,11 +88,17 @@ public class AgentService {
                 runs.setStepStatus(step.id(), "FAILED", result, true, true);
                 runs.setRunStatus(id, "FAILED");
                 runs.event(id, "STEP_FAILED", actor(), step.title(), result);
+                recordStepEvent(run, step, "AGENT_ACTION_FAILED", "FAILURE",
+                        "Agent step has no compiled governed action",
+                        Map.of("errorType", "MissingCompiledAction", "newStatus", "FAILED"));
             } else {
                 runs.setStepStatus(step.id(), "AWAITING_APPROVAL", null, false, false);
                 runs.setRunStatus(id, "AWAITING_ACTION_APPROVAL");
                 runs.event(id, "ACTION_APPROVAL_REQUIRED", actor(), step.title(),
                         json.createObjectNode().put("action", step.actionName()).put("step", step.ordinal()));
+                recordStepEvent(run, step, "AGENT_ACTION_APPROVAL_REQUIRED", "SUCCESS",
+                        "Agent action paused for explicit approval",
+                        Map.of("previousStatus", step.status(), "newStatus", "AWAITING_APPROVAL"));
             }
             return view(runs.get(id));
         }
@@ -96,6 +109,9 @@ public class AgentService {
         result.set("evidence", step.evidence());
         runs.setStepStatus(step.id(), "DONE", result, true, true);
         runs.event(id, "SAFE_STEP_COMPLETED", actor(), step.title(), result);
+        recordStepEvent(run, step, "AGENT_SAFE_STEP_COMPLETED", "SUCCESS",
+                "Completed non-mutating grounded agent step",
+                Map.of("previousStatus", step.status(), "newStatus", "DONE"));
         advance(id);
         return view(runs.get(id));
     }
@@ -126,14 +142,18 @@ public class AgentService {
             runs.setStepStatus(step.id(), "DONE", result, true, true);
             runs.event(id, "ACTION_EXECUTED", actor(), step.title(),
                     json.createObjectNode().put("action", step.actionName()).set("result", result));
-            audit.log(actor(), "AGENT_ACTION_EXECUTED", "run=" + id + " action=" + step.actionName());
+            recordStepEvent(run, step, "AGENT_ACTION_EXECUTED", "SUCCESS",
+                    "Executed approved governed agent action",
+                    Map.of("previousStatus", step.status(), "newStatus", "DONE"));
             advance(id);
         } catch (Exception e) {
             ObjectNode result = json.createObjectNode().put("error", e.getMessage());
             runs.setStepStatus(step.id(), "FAILED", result, true, true);
             runs.setRunStatus(id, "FAILED");
             runs.event(id, "ACTION_FAILED", actor(), step.title(), result);
-            audit.log(actor(), "AGENT_ACTION_FAILED", "run=" + id + " action=" + step.actionName() + " error=" + e.getMessage());
+            recordStepEvent(run, step, "AGENT_ACTION_FAILED", "FAILURE",
+                    "Approved governed agent action failed",
+                    Map.of("errorType", e.getClass().getSimpleName(), "newStatus", "FAILED"));
         }
         return view(runs.get(id));
     }
@@ -145,6 +165,9 @@ public class AgentService {
         ObjectNode result = json.createObjectNode().put("message", "Skipped by " + actor());
         runs.setStepStatus(step.id(), "SKIPPED", result, false, true);
         runs.event(id, "ACTION_REJECTED", actor(), step.title(), result);
+        recordStepEvent(run, step, "AGENT_ACTION_REJECTED", "SUCCESS",
+                "Rejected pending agent action",
+                Map.of("previousStatus", step.status(), "newStatus", "SKIPPED"));
         advance(id);
         return view(runs.get(id));
     }
@@ -153,8 +176,12 @@ public class AgentService {
         StoredRun run = runs.get(id);
         if (terminal(run.status())) return view(run);
         runs.cancel(id, actor());
-        audit.log(actor(), "AGENT_RUN_CANCELED", "run=" + id);
-        return view(runs.get(id));
+        StoredRun cancelled = runs.get(id);
+        LinkedHashMap<String, Object> metadata = runMetadata(cancelled);
+        metadata.put("previousStatus", run.status());
+        metadata.put("newStatus", "CANCELED");
+        auditRun(cancelled, "AGENT_RUN_CANCELED", "SUCCESS", "Canceled agent run", metadata);
+        return view(cancelled);
     }
 
     public Map<String, Object> revise(long id, JsonNode answers, String provider, String model) {
@@ -164,12 +191,24 @@ public class AgentService {
         runs.setRunStatus(id, "SUPERSEDED");
         Map<String, Object> revised = plan(previous.goal() + "\n\nCLARIFICATIONS:\n" + clarification, provider, model, false);
         runs.event(id, "PLAN_SUPERSEDED", actor(), "A revised plan was compiled", json.valueToTree(Map.of("newRunId", revised.get("id"))));
+        LinkedHashMap<String, Object> metadata = runMetadata(previous);
+        metadata.put("previousStatus", previous.status());
+        metadata.put("newStatus", "SUPERSEDED");
+        metadata.put("newRunId", revised.get("id"));
+        metadata.put("answerCount", answerCount(answers));
+        auditRun(previous, "AGENT_PLAN_SUPERSEDED", "SUCCESS", "Superseded agent plan with a revision", metadata);
         return revised;
     }
 
     public Map<String, Object> feedback(long id, Integer rating, Boolean accepted, JsonNode correction, String comment) {
+        StoredRun run = runs.get(id);
         runs.feedback(id, rating, accepted, correction, comment, actor());
-        audit.log(actor(), "AGENT_PLAN_FEEDBACK", "run=" + id + " rating=" + rating + " accepted=" + accepted);
+        LinkedHashMap<String, Object> metadata = runMetadata(run);
+        if (rating != null) metadata.put("rating", rating);
+        if (accepted != null) metadata.put("accepted", accepted);
+        metadata.put("correctionProvided", correction != null && !correction.isNull());
+        metadata.put("commentLength", comment == null ? 0 : comment.length());
+        auditRun(run, "AGENT_PLAN_FEEDBACK", "SUCCESS", "Recorded agent-plan feedback", metadata);
         return Map.of("ok", true, "runId", id);
     }
 
@@ -189,7 +228,12 @@ public class AgentService {
     private void finish(long id) {
         runs.setRunStatus(id, "DONE");
         runs.event(id, "RUN_COMPLETED", actor(), "All approved plan steps completed", json.createObjectNode());
-        audit.log(actor(), "AGENT_RUN_COMPLETED", "run=" + id);
+        StoredRun completed = runs.get(id);
+        LinkedHashMap<String, Object> metadata = runMetadata(completed);
+        metadata.put("newStatus", "DONE");
+        metadata.put("completedStepCount", completed.steps().stream()
+                .filter(step -> List.of("DONE", "SKIPPED").contains(step.status())).count());
+        auditRun(completed, "AGENT_RUN_COMPLETED", "SUCCESS", "Completed all approved agent-plan steps", metadata);
     }
 
     private Map<String, Object> view(StoredRun run) {
@@ -271,4 +315,50 @@ public class AgentService {
     }
 
     private String actor() { return AccessContext.current().map(principal -> principal.username()).orElse("system"); }
+
+    private void recordStepEvent(StoredRun run, StoredStep step, String action, String outcome,
+                                 String detail, Map<String, Object> additionalMetadata) {
+        LinkedHashMap<String, Object> metadata = runMetadata(run);
+        metadata.put("stepId", step.id());
+        metadata.put("stepOrdinal", step.ordinal());
+        metadata.put("operation", step.operation());
+        metadata.put("changesData", step.changesData());
+        metadata.put("requiresApproval", step.requiresApproval());
+        if (step.actionName() != null && !step.actionName().isBlank()) metadata.put("actionName", step.actionName());
+        if (additionalMetadata != null) metadata.putAll(additionalMetadata);
+        auditRun(run, action, outcome, detail, metadata);
+    }
+
+    private void auditRun(StoredRun run, String action, String outcome, String detail,
+                          Map<String, Object> metadata) {
+        audit.record(actor(), action, "AI", "AGENT_RUN", String.valueOf(run.id()),
+                "Agent run " + run.id(), outcome, detail, toJson(metadata));
+    }
+
+    private static LinkedHashMap<String, Object> runMetadata(StoredRun run) {
+        LinkedHashMap<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("status", run.status());
+        metadata.put("fingerprint", run.fingerprint());
+        metadata.put("provider", run.providerId());
+        metadata.put("model", run.modelName());
+        metadata.put("modelAssisted", run.modelAssisted());
+        metadata.put("riskLevel", run.riskLevel());
+        metadata.put("confidence", run.confidence());
+        metadata.put("stepCount", run.steps() == null ? 0 : run.steps().size());
+        return metadata;
+    }
+
+    private static int answerCount(JsonNode answers) {
+        if (answers == null || answers.isNull()) return 0;
+        if (answers.isContainerNode()) return answers.size();
+        return 1;
+    }
+
+    private String toJson(Map<String, Object> value) {
+        try {
+            return json.writeValueAsString(value);
+        } catch (Exception e) {
+            return "{}";
+        }
+    }
 }

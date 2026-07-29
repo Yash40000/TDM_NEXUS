@@ -266,7 +266,10 @@ public class DataSetService {
         }
         List<TableProfileEntity> saved = profiles.saveAll(incoming);
         definition.setUpdatedAt(Instant.now());
-        audit.log("system", "DATASET_PROFILES_SAVED", "datasetId=" + datasetId + " count=" + saved.size());
+        audit.record(currentActor(), "DATASET_PROFILES_SAVED", "DATASCOPE", "dataset",
+                String.valueOf(datasetId), definition.getName(), "SUCCESS",
+                "Saved DataScope table profiles",
+                json("profileCount", saved.size()));
         return saved;
     }
 
@@ -280,14 +283,26 @@ public class DataSetService {
         profiles.findByDatasetIdAndTableName(datasetId, p.getTableName())
                 .map(TableProfileEntity::getId).ifPresent(profiles::deleteById);
         profiles.flush();
-        return profiles.save(p);
+        TableProfileEntity saved = profiles.save(p);
+        audit.record(currentActor(), "DATASET_PROFILE_SAVED", "DATASCOPE", "dataset-profile",
+                String.valueOf(datasetId), definition.getName(), "SUCCESS",
+                "Saved DataScope table profile",
+                json("datasetId", datasetId, "table", saved.getTableName(), "included", saved.isIncluded(),
+                        "referentialStrategy", saved.getReferentialStrategy(), "policyConfigured", saved.getPolicyId() != null));
+        return saved;
     }
 
     @Transactional
     public void deleteProfile(Long datasetId, String tableName) {
-        get(datasetId);
+        DataSetDefinitionEntity definition = get(datasetId);
         profiles.findByDatasetIdAndTableName(datasetId, tableName)
-                .ifPresent(p -> profiles.deleteById(p.getId()));
+                .ifPresent(p -> {
+                    profiles.deleteById(p.getId());
+                    audit.record(currentActor(), "DATASET_PROFILE_DELETED", "DATASCOPE", "dataset-profile",
+                            String.valueOf(datasetId), definition.getName(), "SUCCESS",
+                            "Deleted DataScope table profile",
+                            json("datasetId", datasetId, "table", p.getTableName()));
+                });
     }
 
     // ─── Column Override CRUD ───────────────────────────────────────────────
@@ -308,27 +323,42 @@ public class DataSetService {
             o.setId(null);
         }
         List<ColumnOverrideEntity> saved = overrides.saveAll(incoming);
-        audit.log("system", "DATASET_OVERRIDES_SAVED", "datasetId=" + datasetId + " count=" + saved.size());
+        audit.record(currentActor(), "DATASET_OVERRIDES_SAVED", "DATASCOPE", "dataset",
+                String.valueOf(datasetId), get(datasetId).getName(), "SUCCESS",
+                "Saved DataScope column overrides",
+                json("overrideCount", saved.size()));
         return saved;
     }
 
     @Transactional
     public ColumnOverrideEntity saveOverride(Long datasetId, ColumnOverrideEntity o) {
-        get(datasetId);
+        DataSetDefinitionEntity definition = get(datasetId);
         validateOverride(o);
         o.setDatasetId(datasetId);
         overrides.findByDatasetIdAndTableNameAndColumnName(datasetId, o.getTableName(), o.getColumnName())
                 .map(ColumnOverrideEntity::getId).ifPresent(overrides::deleteById);
         overrides.flush();
-        return overrides.save(o);
+        ColumnOverrideEntity saved = overrides.save(o);
+        audit.record(currentActor(), "DATASET_OVERRIDE_SAVED", "DATASCOPE", "dataset-override",
+                String.valueOf(datasetId), definition.getName(), "SUCCESS",
+                "Saved DataScope column override",
+                json("datasetId", datasetId, "table", saved.getTableName(), "column", saved.getColumnName(),
+                        "overrideType", saved.getOverrideType(), "sourceColumnConfigured", saved.getSourceColumnName() != null,
+                        "conditionConfigured", saved.getCondExpr() != null || saved.getCondJson() != null || saved.getCondColumn() != null));
+        return saved;
     }
 
     @Transactional
     public void deleteOverride(Long id) {
         ColumnOverrideEntity existing = overrides.findById(id)
                 .orElseThrow(() -> ApiException.notFound("Column override " + id + " not found"));
-        get(existing.getDatasetId());
+        DataSetDefinitionEntity definition = get(existing.getDatasetId());
         overrides.deleteById(id);
+        audit.record(currentActor(), "DATASET_OVERRIDE_DELETED", "DATASCOPE", "dataset-override",
+                String.valueOf(existing.getDatasetId()), definition.getName(), "SUCCESS",
+                "Deleted DataScope column override",
+                json("datasetId", existing.getDatasetId(), "overrideId", id, "table", existing.getTableName(),
+                        "column", existing.getColumnName()));
     }
 
     // ─── User-defined PKs ───────────────────────────────────────────────────
@@ -340,7 +370,7 @@ public class DataSetService {
 
     @Transactional
     public List<UserDefinedPkEntity> saveCustomPks(Long datasetId, List<UserDefinedPkEntity> incoming) {
-        get(datasetId);
+        DataSetDefinitionEntity definition = get(datasetId);
         userPks.deleteByDatasetId(datasetId);
         userPks.flush();
         for (UserDefinedPkEntity p : incoming) {
@@ -351,12 +381,17 @@ public class DataSetService {
             p.setDatasetId(datasetId);
             p.setId(null);
         }
-        return userPks.saveAll(incoming);
+        List<UserDefinedPkEntity> saved = userPks.saveAll(incoming);
+        audit.record(currentActor(), "DATASET_CUSTOM_PKS_SAVED", "DATASCOPE", "dataset",
+                String.valueOf(datasetId), definition.getName(), "SUCCESS",
+                "Saved DataScope tool primary keys",
+                json("pkCount", saved.size()));
+        return saved;
     }
 
     @Transactional
     public UserDefinedPkEntity saveCustomPk(Long datasetId, UserDefinedPkEntity p) {
-        get(datasetId);
+        DataSetDefinitionEntity definition = get(datasetId);
         if (p.getTableName() == null || p.getTableName().isBlank())
             throw ApiException.bad("table_name is required");
         if (p.getColumnNames() == null || p.getColumnNames().isBlank())
@@ -364,15 +399,26 @@ public class DataSetService {
         p.setDatasetId(datasetId);
         userPks.findByDatasetIdAndTableName(datasetId, p.getTableName())
                .map(UserDefinedPkEntity::getId).ifPresent(userPks::deleteById);
-        return userPks.save(p);
+        UserDefinedPkEntity saved = userPks.save(p);
+        audit.record(currentActor(), "DATASET_CUSTOM_PK_SAVED", "DATASCOPE", "dataset-custom-pk",
+                String.valueOf(datasetId), definition.getName(), "SUCCESS",
+                "Saved DataScope tool primary key",
+                json("datasetId", datasetId, "table", saved.getTableName(),
+                        "keyColumnCount", splitCols(saved.getColumnNames()).size()));
+        return saved;
     }
 
     @Transactional
     public void deleteCustomPk(Long pkId) {
         UserDefinedPkEntity existing = userPks.findById(pkId)
                 .orElseThrow(() -> ApiException.notFound("Custom primary key " + pkId + " not found"));
-        get(existing.getDatasetId());
+        DataSetDefinitionEntity definition = get(existing.getDatasetId());
         userPks.deleteById(pkId);
+        audit.record(currentActor(), "DATASET_CUSTOM_PK_DELETED", "DATASCOPE", "dataset-custom-pk",
+                String.valueOf(existing.getDatasetId()), definition.getName(), "SUCCESS",
+                "Deleted DataScope tool primary key",
+                json("datasetId", existing.getDatasetId(), "pkId", pkId, "table", existing.getTableName(),
+                        "keyColumnCount", splitCols(existing.getColumnNames()).size()));
     }
 
     // ─── User-defined Relationships ─────────────────────────────────────────
@@ -384,12 +430,14 @@ public class DataSetService {
 
     @Transactional
     public UserDefinedRelationshipEntity createUserRel(Long datasetId, UserDefinedRelationshipEntity r) {
-        get(datasetId);
+        DataSetDefinitionEntity definition = get(datasetId);
         validateUserRel(r);
         r.setDatasetId(datasetId);
         UserDefinedRelationshipEntity saved = userRels.save(r);
-        audit.log("system", "USER_REL_CREATED",
-                "datasetId=" + datasetId + " " + r.getParentTable() + "→" + r.getChildTable());
+        audit.record(currentActor(), "USER_REL_CREATED", "DATASCOPE", "dataset-user-relationship",
+                String.valueOf(datasetId), definition.getName(), "SUCCESS",
+                "Created DataScope tool relationship",
+                userRelMetadata(datasetId, saved));
         return saved;
     }
 
@@ -397,7 +445,7 @@ public class DataSetService {
     public UserDefinedRelationshipEntity updateUserRel(Long relId, UserDefinedRelationshipEntity r) {
         UserDefinedRelationshipEntity existing = userRels.findById(relId)
                 .orElseThrow(() -> ApiException.notFound("Relationship " + relId + " not found"));
-        get(existing.getDatasetId());
+        DataSetDefinitionEntity definition = get(existing.getDatasetId());
         validateUserRel(r);
         existing.setRelName(r.getRelName());
         existing.setParentTable(r.getParentTable());
@@ -405,19 +453,33 @@ public class DataSetService {
         existing.setChildTable(r.getChildTable());
         existing.setChildColumns(r.getChildColumns());
         existing.setNote(r.getNote());
-        return userRels.save(existing);
+        UserDefinedRelationshipEntity saved = userRels.save(existing);
+        audit.record(currentActor(), "USER_REL_UPDATED", "DATASCOPE", "dataset-user-relationship",
+                String.valueOf(existing.getDatasetId()), definition.getName(), "SUCCESS",
+                "Updated DataScope tool relationship",
+                userRelMetadata(existing.getDatasetId(), saved));
+        return saved;
     }
 
     @Transactional
     public void deleteUserRel(Long relId) {
         UserDefinedRelationshipEntity relationship = userRels.findById(relId)
                 .orElseThrow(() -> ApiException.notFound("Relationship " + relId + " not found"));
-        get(relationship.getDatasetId());
+        DataSetDefinitionEntity definition = get(relationship.getDatasetId());
         // cascade: remove any traversal rules that reference this user rel
-        traversalRules.findByDatasetId(relationship.getDatasetId()).stream()
+        List<RelationshipTraversalRuleEntity> cascadedRules = traversalRules.findByDatasetId(relationship.getDatasetId()).stream()
                 .filter(tr -> "USER".equals(tr.getRelSource()) && relId.equals(tr.getRelRefId()))
-                .forEach(tr -> traversalRules.deleteById(tr.getId()));
+                .toList();
+        cascadedRules.forEach(tr -> traversalRules.deleteById(tr.getId()));
         userRels.deleteById(relId);
+        audit.record(currentActor(), "USER_REL_DELETED", "DATASCOPE", "dataset-user-relationship",
+                String.valueOf(relationship.getDatasetId()), definition.getName(), "SUCCESS",
+                "Deleted DataScope tool relationship",
+                json("datasetId", relationship.getDatasetId(), "relationshipId", relId,
+                        "parentTable", relationship.getParentTable(), "childTable", relationship.getChildTable(),
+                        "columnPairCount", Math.min(splitCols(relationship.getParentColumns()).size(),
+                                splitCols(relationship.getChildColumns()).size()),
+                        "cascadedTraversalRules", cascadedRules.size()));
     }
 
     // ─── Relationship Traversal Rules ───────────────────────────────────────
@@ -430,7 +492,7 @@ public class DataSetService {
     @Transactional
     public List<RelationshipTraversalRuleEntity> saveTraversalRules(Long datasetId,
                                                                      List<RelationshipTraversalRuleEntity> incoming) {
-        get(datasetId);
+        DataSetDefinitionEntity definition = get(datasetId);
         traversalRules.deleteByDatasetId(datasetId);
         traversalRules.flush();
         Set<String> DIRECTIONS = Set.of("INHERIT", "BOTH", "Q1_ONLY", "Q2_ONLY", "NONE");
@@ -450,7 +512,12 @@ public class DataSetService {
             r.setDatasetId(datasetId);
             r.setId(null);
         }
-        return traversalRules.saveAll(incoming);
+        List<RelationshipTraversalRuleEntity> saved = traversalRules.saveAll(incoming);
+        audit.record(currentActor(), "DATASET_TRAVERSAL_RULES_SAVED", "DATASCOPE", "dataset",
+                String.valueOf(datasetId), definition.getName(), "SUCCESS",
+                "Saved DataScope traversal rules",
+                json("ruleCount", saved.size()));
+        return saved;
     }
 
     // ─── Relationship discovery (for Ref Integrity + Traversal Map tabs) ────
@@ -814,6 +881,40 @@ public class DataSetService {
     }
 
     private static boolean notBlank(String s) { return s != null && !s.isBlank(); }
+
+    private static String userRelMetadata(Long datasetId, UserDefinedRelationshipEntity rel) {
+        return json("datasetId", datasetId,
+                "relationshipId", rel.getId(),
+                "relationshipName", rel.getRelName(),
+                "parentTable", rel.getParentTable(),
+                "childTable", rel.getChildTable(),
+                "columnPairCount", Math.min(splitCols(rel.getParentColumns()).size(), splitCols(rel.getChildColumns()).size()));
+    }
+
+    private static String json(Object... entries) {
+        StringBuilder out = new StringBuilder("{");
+        for (int i = 0; i + 1 < entries.length; i += 2) {
+            if (i > 0) out.append(',');
+            out.append('"').append(escape(String.valueOf(entries[i]))).append("\":");
+            Object value = entries[i + 1];
+            if (value == null) {
+                out.append("null");
+            } else if (value instanceof Number || value instanceof Boolean) {
+                out.append(value);
+            } else {
+                out.append('"').append(escape(String.valueOf(value))).append('"');
+            }
+        }
+        return out.append('}').toString();
+    }
+
+    private static String escape(String value) {
+        return value == null ? "" : value
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+                .replace("\r", "\\r")
+                .replace("\n", "\\n");
+    }
 
     // ─── Helpers used by ProvisioningService ────────────────────────────────
 

@@ -136,7 +136,10 @@ public class UnstructuredMaskingService {
 
     public void deleteProfile(Long id) {
         UnstructuredProfileEntity profile = getProfile(id);
-        profiles.delete(profile); audit.log(actor(), "UNSTRUCTURED_PROFILE_DELETED", profile.getName());
+        profiles.delete(profile);
+        audit.record(actor(), "UNSTRUCTURED_PROFILE_DELETED", "MASKING", "UNSTRUCTURED_PROFILE",
+                String.valueOf(id), profile.getName(), "SUCCESS", "Deleted unstructured masking profile",
+                "{\"version\":" + profile.getVersionNo() + ",\"status\":\"" + jsonText(profile.getStatus()) + "\"}");
     }
 
     public Map<String, Object> preview(Long profileId, String text, String seed) {
@@ -223,7 +226,14 @@ public class UnstructuredMaskingService {
         UnstructuredJobEntity job = getJob(id);
         if ("RUNNING".equals(job.getStatus()) || "QUEUED".equals(job.getStatus())) throw ApiException.bad("Cancel the job before deleting it");
         vault.delete(job.getSourceStorageKey()); vault.delete(job.getOutputStorageKey()); jobs.delete(job);
-        audit.log(actor(), "UNSTRUCTURED_JOB_DELETED", "job=" + id);
+        audit.record(actor(), "UNSTRUCTURED_JOB_DELETED", "MASKING", "UNSTRUCTURED_JOB",
+                String.valueOf(id), job.getOriginalFilename(), "SUCCESS", "Deleted unstructured masking job",
+                "{\"previousStatus\":\"" + jsonText(job.getStatus()) + "\",\"profileId\":"
+                        + job.getProfileId() + ",\"hadOutput\":" + (job.getOutputStorageKey() != null) + "}");
+    }
+
+    private static String jsonText(String value) {
+        return value == null ? "" : value.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 
     private void process(Long id, String seed) {

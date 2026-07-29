@@ -1,5 +1,6 @@
 package io.forgetdm.provision;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.forgetdm.audit.AuditService;
 import io.forgetdm.common.ApiException;
 import io.forgetdm.core.mask.MaskingEngine;
@@ -15,6 +16,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -29,6 +31,7 @@ import java.util.regex.Pattern;
  */
 @Service
 public class ValueListService {
+    private static final ObjectMapper JSON = new ObjectMapper();
 
     private static final Pattern NAME = Pattern.compile("[a-z0-9][a-z0-9._-]{0,118}");
     private static final Pattern IDENT = Pattern.compile("[A-Za-z0-9_]+");
@@ -62,6 +65,10 @@ public class ValueListService {
     }
 
     public ValueListEntity save(ValueListEntity in) {
+        return save(in, null);
+    }
+
+    private ValueListEntity save(ValueListEntity in, ImportAudit importAudit) {
         if (in == null || in.getName() == null || in.getName().isBlank())
             throw ApiException.bad("Value list name is required (e.g. bank-a.product_type)");
         String name = in.getName().trim().toLowerCase(Locale.ROOT);
@@ -70,6 +77,7 @@ public class ValueListService {
         validateValues(in.getListValues());
         ValueListEntity e = repo.findByNameIgnoreCase(name).orElseGet(ValueListEntity::new);
         if (e.getId() != null) requireEditable(e);
+        boolean created = e.getId() == null;
         if (e.getId() == null) {
             e.setName(name);
             e.setOwnerUsername(currentUser());
@@ -81,7 +89,16 @@ public class ValueListService {
         e.setUpdatedAt(Instant.now());
         ValueListEntity saved = repo.save(e);
         maskingCache.remove(saved.getName().toLowerCase(Locale.ROOT));
-        audit.log(currentUser(), "VALUE_LIST_SAVED", saved.getName() + " (" + countValues(saved.getListValues()) + " values)");
+        LinkedHashMap<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("operation", created ? "CREATE" : "UPDATE");
+        metadata.put("visibility", saved.getVisibility());
+        metadata.put("valueCount", countValues(saved.getListValues()));
+        if (saved.getSystemTag() != null) metadata.put("systemTag", saved.getSystemTag());
+        if (importAudit != null) metadata.putAll(importAudit.metadata());
+        audit.record(currentUser(), importAudit == null ? "VALUE_LIST_SAVED" : "VALUE_LIST_IMPORTED",
+                "SYNTHETIC", "VALUE_LIST", String.valueOf(saved.getId()), saved.getName(),
+                "SUCCESS", importAudit == null ? "Saved reusable value list" : "Imported reusable value list",
+                toJson(metadata));
         return saved;
     }
 
@@ -90,7 +107,13 @@ public class ValueListService {
             requireEditable(e);
             repo.deleteById(id);
             maskingCache.remove(e.getName().toLowerCase(Locale.ROOT));
-            audit.log(currentUser(), "VALUE_LIST_DELETED", e.getName());
+            LinkedHashMap<String, Object> metadata = new LinkedHashMap<>();
+            metadata.put("visibility", e.getVisibility());
+            metadata.put("valueCount", countValues(e.getListValues()));
+            if (e.getSystemTag() != null) metadata.put("systemTag", e.getSystemTag());
+            audit.record(currentUser(), "VALUE_LIST_DELETED", "SYNTHETIC",
+                    "VALUE_LIST", String.valueOf(e.getId()), e.getName(), "SUCCESS",
+                    "Deleted reusable value list", toJson(metadata));
         });
     }
 
@@ -172,6 +195,8 @@ public class ValueListService {
             String source = mode.equals("HASH") ? row.lookupKey() == null ? null : String.valueOf(row.lookupKey()) : row.sourceValue();
             if (source == null || source.isBlank())
                 throw ApiException.bad("Lookup '" + lookupName + "' has a row without its required " + (mode.equals("HASH") ? "lookup_key" : "source_value"));
+            if (row.replacementValue() == null)
+                throw ApiException.bad("Lookup '" + lookupName + "' has a row without replacement_value");
             guardLookupDelimiter(source, lookupName);
             guardLookupDelimiter(row.replacementValue(), lookupName);
             entries.add(source + "=>" + row.replacementValue());
@@ -278,8 +303,20 @@ public class ValueListService {
         in.setSystemTag(req.systemTag());
         in.setListValues(String.join("|", parts));
         in.setVisibility(req.visibility());
-        return save(in);
+        LinkedHashMap<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("sourceDataSourceId", ds.getId());
+        metadata.put("sourceDataSource", ds.getName());
+        if (req.schema() != null && !req.schema().isBlank()) metadata.put("sourceSchema", req.schema());
+        metadata.put("sourceTable", req.table());
+        metadata.put("sourceColumn", req.column());
+        metadata.put("weighted", weighted);
+        metadata.put("distinctValueCount", parts.size());
+        metadata.put("sourceRowCount", total);
+        metadata.put("skippedValueCount", skipped);
+        return save(in, new ImportAudit(metadata));
     }
+
+    private record ImportAudit(Map<String, Object> metadata) {}
 
     private void requireEditable(ValueListEntity e) {
         String me = currentUser();
@@ -301,6 +338,13 @@ public class ValueListService {
 
     private static int countValues(String values) { return values == null ? 0 : values.split("\\|").length; }
     private static String blankToNull(String s) { return s == null || s.isBlank() ? null : s; }
+    private static String toJson(Map<String, Object> value) {
+        try {
+            return JSON.writeValueAsString(value);
+        } catch (Exception e) {
+            return "{}";
+        }
+    }
     private static String currentUser() {
         return AccessContext.current().map(p -> p.username()).orElse("system");
     }

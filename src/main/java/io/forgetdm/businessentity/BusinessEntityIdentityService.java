@@ -103,7 +103,12 @@ public class BusinessEntityIdentityService {
         BusinessEntityService.BusinessEntityDetail detail = entities.getDetail(entityId);
         Map<String, Object> subject = subject(subjectId);
         if (!Objects.equals(num(subject.get("entityId")), entityId)) throw ApiException.bad("Identity does not belong to this Business Entity.");
-        upsertLink(detail, subjectId, request);
+        LinkAudit link = upsertLink(detail, subjectId, request);
+        audit.record(currentUsername(), "BUSINESS_ENTITY_IDENTITY_LINK_UPSERT", "BUSINESS_ENTITY",
+                "business-entity-identity-link", String.valueOf(link.id()),
+                "entity " + entityId + " subject " + subjectId,
+                "SUCCESS", "Business Entity identity link upserted",
+                writeJson(link.metadata(entityId, subjectId)));
         return get(subjectId);
     }
 
@@ -153,7 +158,7 @@ public class BusinessEntityIdentityService {
                 "subject=" + subjectId + " canonical=" + subject.get("canonicalKey"));
     }
 
-    private void upsertLink(BusinessEntityService.BusinessEntityDetail detail, Long subjectId, LinkRequest request) {
+    private LinkAudit upsertLink(BusinessEntityService.BusinessEntityDetail detail, Long subjectId, LinkRequest request) {
         LinkCandidate candidate = linkCandidate(detail, request);
         List<Map<String, Object>> existing = rows("""
                 SELECT id, subject_id AS "subjectId" FROM be_identity_links
@@ -162,8 +167,10 @@ public class BusinessEntityIdentityService {
         if (!existing.isEmpty() && !Objects.equals(num(existing.get(0).get("subjectId")), subjectId)) {
             throw ApiException.conflict("This system identity is already linked to another canonical key.");
         }
-        if (existing.isEmpty()) {
-            insert("""
+        Long linkId;
+        boolean created = existing.isEmpty();
+        if (created) {
+            linkId = insert("""
                     INSERT INTO be_identity_links(entity_id, subject_id, member_id, system_name, data_source_id,
                         schema_name, table_name, logical_role, key_columns, key_values_json, external_id,
                         identity_key_hash, confidence, match_rule, status, source, created_by, updated_at)
@@ -177,6 +184,7 @@ public class BusinessEntityIdentityService {
                     blank(request == null ? null : request.source()),
                     currentUsername(), ts(Instant.now()));
         } else {
+            linkId = num(existing.get(0).get("id"));
             jdbc.update("""
                     UPDATE be_identity_links
                        SET subject_id = ?, member_id = ?, system_name = ?, data_source_id = ?, schema_name = ?,
@@ -192,6 +200,11 @@ public class BusinessEntityIdentityService {
                     blank(request == null ? null : request.source()), ts(Instant.now()), existing.get(0).get("id"));
         }
         jdbc.update("UPDATE be_identity_subjects SET updated_at = ? WHERE id = ?", ts(Instant.now()), subjectId);
+        return new LinkAudit(linkId, candidate, created,
+                clamp(request == null ? null : request.confidence()),
+                upperDefault(request == null ? null : request.status(), "ACTIVE"),
+                blank(request == null ? null : request.matchRule()),
+                blank(request == null ? null : request.source()));
     }
 
     private LinkCandidate linkCandidate(BusinessEntityService.BusinessEntityDetail detail, LinkRequest request) {
@@ -431,4 +444,28 @@ public class BusinessEntityIdentityService {
                                  String tableName, String logicalRole, String keyColumns,
                                  Map<String, Object> keyValues, String externalId, String hash,
                                  Map<String, Object> evidence) {}
+
+    private record LinkAudit(Long id, LinkCandidate candidate, boolean created, double confidence,
+                             String status, String matchRule, String source) {
+        Map<String, Object> metadata(Long entityId, Long subjectId) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("entityId", entityId);
+            out.put("subjectId", subjectId);
+            out.put("memberId", candidate.memberId());
+            out.put("dataSourceId", candidate.dataSourceId());
+            out.put("systemName", candidate.systemName());
+            out.put("schemaName", candidate.schemaName());
+            out.put("tableName", candidate.tableName());
+            out.put("logicalRole", candidate.logicalRole());
+            out.put("keyColumnCount", split(candidate.keyColumns()).size());
+            out.put("keyValueColumnCount", candidate.keyValues() == null ? 0 : candidate.keyValues().size());
+            out.put("identityKeyHash", candidate.hash());
+            out.put("confidence", confidence);
+            out.put("matchRule", matchRule);
+            out.put("status", status);
+            out.put("source", source);
+            out.put("created", created);
+            return out;
+        }
+    }
 }

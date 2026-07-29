@@ -15,6 +15,8 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
+import static org.mockito.ArgumentMatchers.argThat;
+import static org.mockito.ArgumentMatchers.eq;
 
 class SelfServiceServiceTest {
     @Test
@@ -26,7 +28,8 @@ class SelfServiceServiceTest {
         DataScopeJobService jobs = mock(DataScopeJobService.class);
         when(jobs.runSelfService("template-1")).thenReturn(Map.of("runId", 77L, "status", "QUEUED"));
         IntegrationWebhookService integrations = mock(IntegrationWebhookService.class);
-        SelfServiceService service = new SelfServiceService(jdbc, jobs, integrations, mock(AuditService.class));
+        AuditService audit = mock(AuditService.class);
+        SelfServiceService service = new SelfServiceService(jdbc, jobs, integrations, audit);
         AccessPrincipal requester = new AccessPrincipal(10L, "tester", "Tester", Set.of("TESTER"), Set.of("provision.run", "provision.read"));
         AccessPrincipal approver = new AccessPrincipal(20L, "approver", "Approver", Set.of("ADMIN"), Set.of("admin.all", "provision.approve"));
 
@@ -39,5 +42,21 @@ class SelfServiceServiceTest {
         assertEquals("FULFILLED", fulfilled.get("status"));
         assertEquals(77L, ((Number) fulfilled.get("runId")).longValue());
         verify(jobs).runSelfService("template-1");
+        verify(audit).record(eq("tester"), eq("SELF_SERVICE_REQUESTED"), eq("SELF_SERVICE"),
+                eq("self-service-request"), eq(id), eq("template-1"), eq("SUCCESS"),
+                eq("Requested self-service template"), argThat(metadata ->
+                        metadata.contains("\"purposeLength\":21")
+                                && !metadata.contains("Regression test cycle")));
+        verify(audit).record(eq("approver"), eq("SELF_SERVICE_APPROVED"), eq("SELF_SERVICE"),
+                eq("self-service-request"), eq(id), eq("template-1"), eq("SUCCESS"),
+                eq("Approved self-service request"), argThat(metadata ->
+                        metadata.contains("\"decision\":\"APPROVED\"")
+                                && metadata.contains("\"requester\":\"tester\"")
+                                && !metadata.contains("Approved for sprint 42")));
+        verify(audit).record(eq("tester"), eq("SELF_SERVICE_FULFILLED"), eq("SELF_SERVICE"),
+                eq("self-service-request"), eq(id), eq("template-1"), eq("SUCCESS"),
+                eq("Fulfilled self-service request"), argThat(metadata ->
+                        metadata.contains("\"runId\":\"77\"")
+                                && metadata.contains("\"runStatus\":\"QUEUED\"")));
     }
 }
