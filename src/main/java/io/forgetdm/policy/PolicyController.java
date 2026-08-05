@@ -5,6 +5,7 @@ import io.forgetdm.common.ApiException;
 import io.forgetdm.core.mask.MaskContext;
 import io.forgetdm.core.mask.MaskFunction;
 import io.forgetdm.core.mask.MaskingEngine;
+import io.forgetdm.core.mask.StructuredMaskingCodec;
 import io.forgetdm.provision.ValueListService;
 import io.forgetdm.security.AccessPrincipal;
 import io.forgetdm.security.GovernedReferenceGuard;
@@ -136,6 +137,7 @@ public class PolicyController {
         validateRuleConfig(fn, r.getParam1(), r.getParam2());
         validateLookupReference(fn, r.getParam1());
         validateLookupConfiguration(fn, r.getParam1(), r.getParam2());
+        validateStructuredConfig(r.getStructuredConfig());
         r.setPolicyId(id);
         MaskingRuleEntity saved = rules.save(r);
         audit.record(currentActor(), "POLICY_RULE_CREATED", "MASKING", "policy-rule",
@@ -156,10 +158,13 @@ public class PolicyController {
         }
         if (body.containsKey("param1")) r.setParam1(emptyToNull(body.get("param1")));
         if (body.containsKey("param2")) r.setParam2(emptyToNull(body.get("param2")));
+        if (body.containsKey("semanticSalt")) r.setSemanticSalt(emptyToNull(body.get("semanticSalt")));
+        if (body.containsKey("structuredConfig")) r.setStructuredConfig(emptyToNull(body.get("structuredConfig")));
         MaskFunction effectiveFunction = parseFunction(r.getFunction());
         validateRuleConfig(effectiveFunction, r.getParam1(), r.getParam2());
         validateLookupReference(effectiveFunction, r.getParam1());
         validateLookupConfiguration(effectiveFunction, r.getParam1(), r.getParam2());
+        validateStructuredConfig(r.getStructuredConfig());
         MaskingRuleEntity saved = rules.save(r);
         audit.record(currentActor(), "POLICY_RULE_UPDATED", "MASKING", "policy-rule",
                 String.valueOf(saved.getId()), r.getTableName() + "." + r.getColumnName(), "SUCCESS",
@@ -168,6 +173,38 @@ public class PolicyController {
     }
 
     private static String emptyToNull(String s) { return s == null || s.isBlank() ? null : s; }
+
+    private void validateStructuredConfig(String configJson) {
+        if (configJson == null || configJson.isBlank()) return;
+        try {
+            StructuredMaskingCodec.Config config = StructuredMaskingCodec.decode(configJson);
+            String format = String.valueOf(config.format()).trim().toUpperCase(Locale.ROOT);
+            if (!Set.of("XML", "TEMENOS").contains(format)) {
+                throw new IllegalArgumentException("format must be XML or TEMENOS");
+            }
+            if (config.rules().size() > 256) {
+                throw new IllegalArgumentException("no more than 256 leaf rules are allowed");
+            }
+            Set<String> selectors = new java.util.HashSet<>();
+            for (StructuredMaskingCodec.RuleSpec leaf : config.rules()) {
+                if (leaf.selector() == null || leaf.selector().isBlank()) {
+                    throw new IllegalArgumentException("every leaf rule requires a selector");
+                }
+                String normalizedSelector = StructuredMaskingCodec.normalize(leaf.selector());
+                if (!selectors.add(normalizedSelector)) {
+                    throw new IllegalArgumentException("duplicate selector " + normalizedSelector);
+                }
+                MaskFunction function = parseFunction(leaf.function());
+                validateRuleConfig(function, emptyToNull(leaf.param1()), emptyToNull(leaf.param2()));
+                validateLookupReference(function, emptyToNull(leaf.param1()));
+                validateLookupConfiguration(function, emptyToNull(leaf.param1()), emptyToNull(leaf.param2()));
+            }
+        } catch (ApiException e) {
+            throw e;
+        } catch (IllegalArgumentException e) {
+            throw ApiException.bad("Invalid structured masking configuration: " + e.getMessage());
+        }
+    }
 
     @DeleteMapping("/rules/{ruleId}") public void deleteRule(@PathVariable Long ruleId) {
         MaskingRuleEntity rule = rules.findById(ruleId)
@@ -195,8 +232,19 @@ public class PolicyController {
      *  Optional body.seed re-keys determinism the same way job spec.maskingSeed does. */
     @PostMapping("/preview")
     public Map<String, String> preview(@RequestBody Map<String, String> body) {
-        MaskFunction fn = parseFunction(body.get("function"));
+        String structuredConfig = emptyToNull(body.get("structuredConfig"));
         String value = body.get("value");
+        if (structuredConfig != null) {
+            try {
+                String masked = engine.withSeed(body.get("seed"))
+                        .maskStructured(structuredConfig, value, new MaskContext(1));
+                return Map.of("original", value == null ? "" : value,
+                        "masked", masked == null ? "(null)" : masked);
+            } catch (IllegalArgumentException | IllegalStateException e) {
+                throw ApiException.bad("Invalid structured masking configuration: " + e.getMessage());
+            }
+        }
+        MaskFunction fn = parseFunction(body.get("function"));
         String param1 = emptyToNull(body.get("param1"));
         String param2 = emptyToNull(body.get("param2"));
         validateRuleConfig(fn, param1, param2);

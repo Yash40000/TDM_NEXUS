@@ -4,16 +4,24 @@ import io.forgetdm.datasource.DataSourceEntity;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.io.OutputStreamWriter;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.AclEntry;
+import java.nio.file.attribute.AclEntryPermission;
+import java.nio.file.attribute.AclEntryType;
+import java.nio.file.attribute.AclFileAttributeView;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.UserPrincipal;
+import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
 
-final class NativeLoadSupport {
+public final class NativeLoadSupport {
     private NativeLoadSupport() {}
 
     record JdbcParts(String host, int port, String database, Map<String, String> params, String raw) {}
@@ -41,6 +49,12 @@ final class NativeLoadSupport {
     static NativeLoadResult run(String strategy, DataSourceEntity target, List<String> command,
                                 List<String> redacted, Map<String, String> env, List<Path> supportFiles,
                                 Map<String, Object> details) {
+        return run(strategy, target, command, redacted, env, supportFiles, details, null);
+    }
+
+    static NativeLoadResult run(String strategy, DataSourceEntity target, List<String> command,
+                                List<String> redacted, Map<String, String> env, List<Path> supportFiles,
+                                Map<String, Object> details, char[] stdinSecret) {
         Instant started = Instant.now();
         Process process = null;
         try {
@@ -52,6 +66,15 @@ final class NativeLoadSupport {
             ByteArrayOutputStream err = new ByteArrayOutputStream();
             Thread stdout = pump(process.getInputStream(), out);
             Thread stderr = pump(process.getErrorStream(), err);
+            if (stdinSecret != null) {
+                try (OutputStreamWriter stdin = new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8)) {
+                    stdin.write(stdinSecret);
+                    stdin.write(System.lineSeparator());
+                    stdin.flush();
+                } finally {
+                    Arrays.fill(stdinSecret, '\0');
+                }
+            }
             boolean finished = process.waitFor(timeoutSeconds(), TimeUnit.SECONDS);
             if (!finished) {
                 process.destroyForcibly();
@@ -61,18 +84,19 @@ final class NativeLoadSupport {
             stderr.join(5000);
             int exit = process.exitValue();
             Instant finishedAt = Instant.now();
-            String stdoutText = out.toString(StandardCharsets.UTF_8);
-            String stderrText = err.toString(StandardCharsets.UTF_8);
+            String stdoutText = sanitizeOutput(out.toString(StandardCharsets.UTF_8), target);
+            String stderrText = sanitizeOutput(err.toString(StandardCharsets.UTF_8), target);
             return new NativeLoadResult(strategy, NativeLoadRegistry.engineOf(target), true, exit == 0, exit,
                     exit == 0 ? "COMPLETED" : "FAILED",
                     exit == 0 ? "Native load completed" : "Native loader exited with code " + exit,
-                    command, redacted, supportFiles, stdoutText, stderrText, started, finishedAt,
+                    redacted, redacted, supportFiles, stdoutText, stderrText, started, finishedAt,
                     details == null ? Map.of() : details);
         } catch (Exception e) {
             if (process != null) process.destroyForcibly();
+            if (stdinSecret != null) Arrays.fill(stdinSecret, '\0');
             Instant finishedAt = Instant.now();
             return new NativeLoadResult(strategy, NativeLoadRegistry.engineOf(target), true, false, -1,
-                    "FAILED", e.getMessage(), command, redacted, supportFiles, "", "", started, finishedAt,
+                    "FAILED", sanitizeOutput(e.getMessage(), target), redacted, redacted, supportFiles, "", "", started, finishedAt,
                     details == null ? Map.of() : details);
         }
     }
@@ -93,6 +117,7 @@ final class NativeLoadSupport {
             Files.createDirectories(dir);
             Path path = dir.resolve(fileName);
             Files.writeString(path, text, StandardCharsets.UTF_8);
+            hardenPermissions(path);
             return path;
         } catch (Exception e) {
             throw new NativeLoadException("Could not write native loader file " + fileName + ": " + e.getMessage(), e);
@@ -125,6 +150,44 @@ final class NativeLoadSupport {
         List<String> out = new ArrayList<>();
         for (String part : command) out.add(part == null ? null : part.replace(password, "****"));
         return out;
+    }
+
+    static String sanitizeOutput(String text, DataSourceEntity target) {
+        if (text == null) return "";
+        String password = target == null ? null : target.getPassword();
+        return password == null || password.isBlank() ? text : text.replace(password, "****");
+    }
+
+    public static void hardenPermissions(Path path) {
+        if (path == null) return;
+        try {
+            Files.setPosixFilePermissions(path, EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE));
+            return;
+        } catch (Exception ignore) { }
+        try {
+            AclFileAttributeView view = Files.getFileAttributeView(path, AclFileAttributeView.class);
+            if (view == null) return;
+            UserPrincipal owner = Files.getOwner(path);
+            AclEntry ownerOnly = AclEntry.newBuilder()
+                    .setType(AclEntryType.ALLOW)
+                    .setPrincipal(owner)
+                    .setPermissions(EnumSet.allOf(AclEntryPermission.class))
+                    .build();
+            view.setAcl(List.of(ownerOnly));
+        } catch (Exception ignore) { }
+    }
+
+    static String sha256(Path path) {
+        if (path == null || !Files.exists(path)) return "";
+        try (InputStream in = Files.newInputStream(path)) {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            byte[] buffer = new byte[64 * 1024];
+            int read;
+            while ((read = in.read(buffer)) >= 0) if (read > 0) digest.update(buffer, 0, read);
+            return HexFormat.of().formatHex(digest.digest());
+        } catch (Exception e) {
+            throw new NativeLoadException("Could not hash native loader evidence: " + e.getMessage(), e);
+        }
     }
 
     static JdbcParts parse(DataSourceEntity ds) {

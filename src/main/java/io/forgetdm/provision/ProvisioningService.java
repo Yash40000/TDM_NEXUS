@@ -21,24 +21,37 @@ import io.forgetdm.datasource.DataSourceService;
 import io.forgetdm.datasource.SqlDialect;
 import io.forgetdm.policy.MaskingRuleEntity;
 import io.forgetdm.policy.MaskingRuleRepository;
+import io.forgetdm.provision.loader.NativeLoadRegistry;
+import io.forgetdm.provision.loader.NativeLoadException;
+import io.forgetdm.provision.loader.NativeLoadRequest;
+import io.forgetdm.provision.loader.NativeLoadResult;
+import io.forgetdm.provision.loader.NativeLoadStrategy;
+import io.forgetdm.provision.loader.NativeLoadSupport;
 import io.forgetdm.subset.SubsetService;
 import jakarta.annotation.PostConstruct;
 import org.springframework.stereotype.Service;
 
 import java.sql.*;
+import java.io.BufferedWriter;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.*;
 import java.util.Locale;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 
 /**
@@ -63,6 +76,7 @@ public class ProvisioningService {
     private static final int ORACLE_TIMESTAMP_WITH_LOCAL_TIME_ZONE = -102;
 
     private final ProvisionJobRepository jobs;
+    private final ProvisionChunkRepository chunks;
     private final MaskingRuleRepository rules;
     private final DataSourceService dataSources;
     private final ConnectionFactory connections;
@@ -77,8 +91,10 @@ public class ProvisioningService {
     private final io.forgetdm.security.AccessControlService access;
     private final io.forgetdm.security.OwnershipGuard ownership;
     private final io.forgetdm.security.GovernedReferenceGuard references;
+    private final NativeLoadRegistry nativeLoaders;
     private final ObjectMapper json = new ObjectMapper();
     private final ConcurrentMap<Long, Future<?>> runningJobs = new ConcurrentHashMap<>();
+    private final Set<Long> resumeRequested = ConcurrentHashMap.newKeySet();
     /** One in-flight provisioning job per target (dataSource + schema) — prevents concurrent loads from
      *  interleaving truncate/insert/in-place against the same schema and corrupting the target. */
     private final ConcurrentMap<String, Long> activeProvisionTargets = new ConcurrentHashMap<>();
@@ -90,6 +106,95 @@ public class ProvisioningService {
      *  in parallel (the raw {@code progress(job, absolute)} can't be shared safely across worker threads). */
     private interface ProgressSink { void add(long rowDelta); }
     private final ThreadLocal<ProgressSink> progressSinkTL = new ThreadLocal<>();
+
+    /** Runtime counters are bounded and periodically snapshotted into the job record for UI and audit evidence. */
+    private static final class ExecutionTelemetry {
+        final long startedNanos = System.nanoTime();
+        final AtomicLong rowsRead = new AtomicLong();
+        final AtomicLong rowsWritten = new AtomicLong();
+        final AtomicLong bytesStaged = new AtomicLong();
+        final AtomicLong chunksCommitted = new AtomicLong();
+        final AtomicLong chunkRetries = new AtomicLong();
+        final AtomicLong backpressureWaitMs = new AtomicLong();
+        final AtomicLong maxQueueDepth = new AtomicLong();
+        volatile String sourceEngine = "";
+        volatile String cursorMode = "";
+        volatile String loaderStrategy = "JDBC_MULTI_ROW";
+        volatile String loaderRouteReason = "";
+        volatile String nativeLoadProfile = "";
+        volatile String nativeLoadAuthMode = "";
+        volatile String nativeLoadStatus = "";
+        volatile String nativeEvidencePath = "";
+        volatile String nativeEvidenceSha256 = "";
+        volatile boolean nativeRecoverable = true;
+        volatile long nativeRowsLoaded;
+        volatile long nativeRowsRejected;
+        volatile int nativeExitCode;
+        volatile String currentTable = "";
+        volatile int currentChunk;
+        volatile int fetchRows;
+        volatile int checkpointRows;
+        volatile int queueCapacity;
+        volatile int queueDepth;
+        volatile boolean resumable;
+        volatile Instant lastCheckpoint;
+
+        Map<String, Object> snapshot() {
+            Runtime runtime = Runtime.getRuntime();
+            long elapsedMs = Math.max(1, (System.nanoTime() - startedNanos) / 1_000_000);
+            LinkedHashMap<String, Object> out = new LinkedHashMap<>();
+            out.put("sourceEngine", sourceEngine);
+            out.put("cursorMode", cursorMode);
+            out.put("fetchRows", fetchRows);
+            out.put("checkpointRows", checkpointRows);
+            out.put("loaderStrategy", loaderStrategy);
+            out.put("loaderRouteReason", loaderRouteReason);
+            out.put("nativeLoadProfile", nativeLoadProfile);
+            out.put("nativeLoadAuthMode", nativeLoadAuthMode);
+            out.put("nativeLoadStatus", nativeLoadStatus);
+            out.put("nativeRecoverable", nativeRecoverable);
+            out.put("nativeRowsLoaded", nativeRowsLoaded);
+            out.put("nativeRowsRejected", nativeRowsRejected);
+            out.put("nativeExitCode", nativeExitCode);
+            out.put("nativeEvidencePath", nativeEvidencePath);
+            out.put("nativeEvidenceSha256", nativeEvidenceSha256);
+            out.put("currentTable", currentTable);
+            out.put("currentChunk", currentChunk);
+            out.put("rowsRead", rowsRead.get());
+            out.put("rowsWritten", rowsWritten.get());
+            out.put("rowsPerSecond", Math.round(rowsWritten.get() * 1000.0 / elapsedMs));
+            out.put("bytesStaged", bytesStaged.get());
+            out.put("chunksCommitted", chunksCommitted.get());
+            out.put("chunkRetries", chunkRetries.get());
+            out.put("queueCapacity", queueCapacity);
+            out.put("queueDepth", queueDepth);
+            out.put("maxQueueDepth", maxQueueDepth.get());
+            out.put("backpressureWaitMs", backpressureWaitMs.get());
+            out.put("resumable", resumable);
+            out.put("lastCheckpoint", lastCheckpoint);
+            out.put("heapUsedBytes", runtime.totalMemory() - runtime.freeMemory());
+            out.put("heapMaxBytes", runtime.maxMemory());
+            return out;
+        }
+    }
+
+    private final ConcurrentMap<Long, ExecutionTelemetry> executionTelemetry = new ConcurrentHashMap<>();
+    private final ConcurrentMap<Long, Long> telemetryLastWrite = new ConcurrentHashMap<>();
+
+    private ExecutionTelemetry telemetry(ProvisionJobEntity job) {
+        return executionTelemetry.computeIfAbsent(job.getId(), ignored -> new ExecutionTelemetry());
+    }
+
+    private void persistTelemetry(ProvisionJobEntity job, boolean force) {
+        long now = System.currentTimeMillis();
+        Long last = telemetryLastWrite.get(job.getId());
+        if (!force && last != null && now - last < 1_000) return;
+        telemetryLastWrite.put(job.getId(), now);
+        try {
+            String value = json.writeValueAsString(telemetry(job).snapshot());
+            synchronized (job) { job.setExecutionMetricsJson(value); jobs.save(job); }
+        } catch (Exception ignored) { /* metrics never fail the data path */ }
+    }
 
     /** Report a batch of newly-processed rows through the active sink, or fall back to a direct (synchronized) update. */
     private void reportDelta(ProvisionJobEntity job, long delta) {
@@ -115,20 +220,23 @@ public class ProvisioningService {
         return Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()));
     }
 
-    public ProvisioningService(ProvisionJobRepository jobs, MaskingRuleRepository rules,
+    public ProvisioningService(ProvisionJobRepository jobs, ProvisionChunkRepository chunks,
+                               MaskingRuleRepository rules,
                                DataSourceService dataSources, ConnectionFactory connections,
                                MaskingEngine engine, SubsetService subsets, DataSetService datasets,
                                AuditService audit, ForgeProps props, ExecutorService provisioningExecutor,
                                io.forgetdm.ri.RiRegistryService riRegistry, DbMaskPushdown dbPushdown,
                                io.forgetdm.security.AccessControlService access,
                                io.forgetdm.security.OwnershipGuard ownership,
-                               io.forgetdm.security.GovernedReferenceGuard references) {
-        this.jobs = jobs; this.rules = rules; this.dataSources = dataSources;
+                               io.forgetdm.security.GovernedReferenceGuard references,
+                               NativeLoadRegistry nativeLoaders) {
+        this.jobs = jobs; this.chunks = chunks; this.rules = rules; this.dataSources = dataSources;
         this.connections = connections; this.engine = engine; this.subsets = subsets;
         this.datasets = datasets; this.audit = audit; this.props = props; this.executor = provisioningExecutor;
         this.riRegistry = riRegistry; this.dbPushdown = dbPushdown; this.access = access;
         this.ownership = ownership;
         this.references = references;
+        this.nativeLoaders = nativeLoaders;
     }
 
     @PostConstruct
@@ -361,6 +469,42 @@ public class ProvisioningService {
         return started;
     }
 
+    /** Resume the same attempt from its last committed stable-key checkpoint. */
+    public ProvisionJobEntity resume(Long jobId) {
+        ProvisionJobEntity job = get(jobId);
+        if (!Set.of("FAILED", "CANCELED").contains(job.getStatus()))
+            throw ApiException.bad("Only failed or canceled provisioning jobs can be resumed");
+        if (!Set.of("MASK_COPY", "SUBSET_MASK").contains(job.getJobType()))
+            throw ApiException.bad("Checkpoint resume currently applies to masked copy and subset jobs");
+        if (chunks.countByJobIdAndState(jobId, "COMMITTED") == 0)
+            throw ApiException.bad("This run has no committed checkpoint. Use Retry to start a fresh attempt.");
+        Map<String, Object> metrics = parseMetrics(job.getExecutionMetricsJson());
+        if (!Boolean.TRUE.equals(metrics.get("resumable")))
+            throw ApiException.bad("This run has no single stable source key. Add a primary/custom key and run again to enable exact resume.");
+        job.setStatus("PENDING");
+        job.setMessage("Queued to resume from the last committed chunk");
+        job.setFinishedAt(null);
+        job.setConflictJson(null);
+        jobs.save(job);
+        resumeRequested.add(jobId);
+        Future<?> future = executor.submit(() -> run(jobId));
+        runningJobs.put(jobId, future);
+        audit.record(currentActor(), "PROVISION_JOB_RESUMED", "PROVISIONING", "provision-job",
+                String.valueOf(jobId), job.getName(), "SUCCESS", "Resuming from committed chunk", null);
+        return job;
+    }
+
+    public List<ProvisionChunkEntity> listChunks(Long jobId) {
+        get(jobId);
+        return chunks.findByJobIdOrderByTableNameAscChunkNoAsc(jobId);
+    }
+
+    private Map<String, Object> parseMetrics(String value) {
+        if (value == null || value.isBlank()) return Map.of();
+        try { return json.readValue(value, new com.fasterxml.jackson.core.type.TypeReference<>() {}); }
+        catch (Exception ignored) { return Map.of(); }
+    }
+
     public List<ProvisionJobEntity> list() {
         List<ProvisionJobEntity> all = new ArrayList<>(jobs.findAll().stream()
                 .filter(job -> ownership.canSee(
@@ -392,6 +536,7 @@ public class ProvisioningService {
         String s = job.getStatus();
         if ("RUNNING".equals(s) || "PENDING".equals(s) || "CANCEL_REQUESTED".equals(s))
             throw ApiException.bad("Cannot delete a job that is currently " + s + ". Cancel it first.");
+        chunks.deleteByJobId(id);
         jobs.deleteById(id);
         audit.record(currentActor(), "PROVISION_JOB_DELETED", "PROVISIONING", "provision-job",
                 String.valueOf(id), job.getName(), "SUCCESS", "Deleted provisioning job",
@@ -490,7 +635,10 @@ public class ProvisioningService {
                 return;
             }
         }
+        executionTelemetry.remove(jobId);
+        telemetryLastWrite.remove(jobId);
         job.setStatus("RUNNING"); job.setStartedAt(Instant.now()); jobs.save(job);
+        persistTelemetry(job, true);
         audit.record(job.getCreatedBy(), "PROVISION_JOB_STARTED", "PROVISIONING", "provision-job",
                 String.valueOf(job.getId()), job.getName(), "SUCCESS", "Provisioning execution started", null);
         try {
@@ -527,9 +675,13 @@ public class ProvisioningService {
             jobPhaseMap.remove(jobId);
             tableStateLastWrite.remove(jobId);
             keySaltTL.remove();
+            resumeRequested.remove(jobId);
         }
         job.setFinishedAt(Instant.now());
+        persistTelemetry(job, true);
         jobs.save(job);
+        executionTelemetry.remove(jobId);
+        telemetryLastWrite.remove(jobId);
         auditTerminal(job);
     }
 
@@ -690,12 +842,27 @@ public class ProvisioningService {
                 job.getDatasetId() != null ? datasets.customPkMap(job.getDatasetId()) : Map.of();
 
         setJobPhase(job, "EXTRACT");
-        long total = 0;
+        boolean resume = resumeRequested.contains(job.getId());
+        long total = resume ? chunks.findByJobIdOrderByTableNameAscChunkNoAsc(job.getId()).stream()
+                .filter(chunk -> "COMMITTED".equals(chunk.getState()))
+                .mapToLong(ProvisionChunkEntity::getRowsWritten).sum() : 0;
+        job.setRowsProcessed(total);
         try (Connection in = connections.openForBulk(src); Connection out = connections.openForBulk(tgt)) {
             sourceSchema = DataSourceService.normalizeSchema(in, sourceSchema);
             targetSchema = DataSourceService.normalizeSchema(out, targetSchema);
+            ConnectionFactory.BulkReadConfig readConfig = connections.configureBulkRead(in, load.fetchRows());
             out.setAutoCommit(false);
             tuneBulkConnection(out);
+            ExecutionTelemetry metrics = telemetry(job);
+            metrics.sourceEngine = readConfig.engine();
+            metrics.cursorMode = readConfig.cursorMode();
+            metrics.fetchRows = readConfig.fetchRows();
+            metrics.checkpointRows = load.checkpointRows();
+            metrics.queueCapacity = load.inFlightBatches();
+            metrics.resumable = true;
+            metrics.chunksCommitted.set(chunks.countByJobIdAndState(job.getId(), "COMMITTED"));
+            metrics.rowsWritten.set(total);
+            persistTelemetry(job, true);
             checkCancelled(job);
             List<String> toCopy = referentialLoadOrder(in, sourceSchema, tables.isEmpty() ? allTables(in, sourceSchema) : tables);
             Map<String, String> sharedSalts = buildKeyConsistencySalts(collectKeyEdges(in, sourceSchema, toCopy, null));   // FK-consistent key masking
@@ -722,12 +889,26 @@ public class ProvisioningService {
             } else {
                 rejectSelfMappedTables(src, tgt, sourceSchema, targetSchema, toCopy, targetTableMap);
                 rejectDuplicateTargets(toCopy, targetSchema, targetTableMap);
-                prepareTargets(out, targetSchema, targetTablesFor(toCopy, targetTableMap), load);
+                if (!resume) {
+                    chunks.deleteByJobId(job.getId());
+                    prepareTargets(out, targetSchema, targetTablesFor(toCopy, targetTableMap), load);
+                    out.commit();
+                }
                 initTableStates(job, toCopy);
                 setJobPhase(job, "PROVISION");
             }
             for (String table : toCopy) {
                 checkCancelled(job);
+                Optional<ProvisionChunkEntity> prior = chunks
+                        .findFirstByJobIdAndTableNameIgnoreCaseAndStateOrderByChunkNoDesc(job.getId(), table, "COMMITTED");
+                if (resume && prior.map(ProvisionChunkEntity::isTableComplete).orElse(false)) {
+                    setTableState(job, table, "DONE");
+                    long tableRows = chunks.findByJobIdAndTableNameIgnoreCaseOrderByChunkNoAsc(job.getId(), table)
+                            .stream().filter(chunk -> "COMMITTED".equals(chunk.getState()))
+                            .mapToLong(ProvisionChunkEntity::getRowsWritten).sum();
+                    updateTableRowProgress(job, table, tableRows);
+                    continue;
+                }
                 if (load.truncateOnly()) {
                     // Truncation was already done by prepareTargets; mark each table done so the UI reflects it.
                     setTableState(job, table, "DONE");
@@ -738,7 +919,7 @@ public class ProvisioningService {
                 String targetTable = targetTableFor(table, targetTableMap);
                 total += copyTable(eng, in, sourceSchema, out, targetSchema, table, targetTable, null, null,
                         rulesFor(ruleMap, sourceSchema, table), job, null, null, load, tableOverrides, customPkMap);
-                out.commit();   // commit per table to bound the transaction on big multi-table loads
+                out.commit();
                 setTableState(job, table, "DONE");
             }
             checkCancelled(job);
@@ -977,14 +1158,29 @@ public class ProvisioningService {
                     includeRelated, includeParents, includeChildren, tableCriteria(spec));
         }
 
-        long total = 0;
+        boolean resume = resumeRequested.contains(job.getId());
+        long total = resume ? chunks.findByJobIdOrderByTableNameAscChunkNoAsc(job.getId()).stream()
+                .filter(chunk -> "COMMITTED".equals(chunk.getState()))
+                .mapToLong(ProvisionChunkEntity::getRowsWritten).sum() : 0;
+        job.setRowsProcessed(total);
         checkCancelled(job);
         progressMessage(job, "Loading " + plan.loadOrder.size() + " planned table(s)");
         try (Connection in = connections.openForBulk(src); Connection out = connections.openForBulk(tgt)) {
             sourceSchema = DataSourceService.normalizeSchema(in, sourceSchema);
             targetSchema = DataSourceService.normalizeSchema(out, targetSchema);
+            ConnectionFactory.BulkReadConfig readConfig = connections.configureBulkRead(in, load.fetchRows());
             out.setAutoCommit(false);
             tuneBulkConnection(out);
+            ExecutionTelemetry metrics = telemetry(job);
+            metrics.sourceEngine = readConfig.engine();
+            metrics.cursorMode = readConfig.cursorMode();
+            metrics.fetchRows = readConfig.fetchRows();
+            metrics.checkpointRows = load.checkpointRows();
+            metrics.queueCapacity = load.inFlightBatches();
+            metrics.resumable = true;
+            metrics.chunksCommitted.set(chunks.countByJobIdAndState(job.getId(), "COMMITTED"));
+            metrics.rowsWritten.set(total);
+            persistTelemetry(job, true);
             // FK-consistent key masking: related PK/FK key columns (DB FKs + soft FKs) share one salt so masking
             // both sides with the same function preserves joins; warn when the two sides are masked inconsistently.
             Set<String> riTables = new LinkedHashSet<>(plan.loadOrder);
@@ -1042,16 +1238,37 @@ public class ProvisioningService {
                 List<String> copyTables = plan.loadOrder.stream().filter(t -> plan.slices.get(t) != null).toList();
                 rejectDuplicateTargets(copyTables,
                         targetSchema, tableMapForLoad);
-                prepareTargets(out, targetSchema, copyTables.stream()
-                        .map(table -> targetTableFor(table, tableMapForLoad))
-                        .toList(), load);
+                if (!resume) {
+                    chunks.deleteByJobId(job.getId());
+                    prepareTargets(out, targetSchema, copyTables.stream()
+                            .map(table -> targetTableFor(table, tableMapForLoad))
+                            .toList(), load);
+                    out.commit();
+                }
                 copyTables = referentialCopyOrder(out, targetSchema, copyTables, tableMapForLoad);
                 initTableStates(job, copyTables,
                         plan.rowCounts != null ? plan.rowCounts : Map.of());
+                Set<String> completedOnResume = new HashSet<>();
+                if (resume) {
+                    for (String table : copyTables) {
+                        Optional<ProvisionChunkEntity> prior = chunks
+                                .findFirstByJobIdAndTableNameIgnoreCaseAndStateOrderByChunkNoDesc(
+                                        job.getId(), table, "COMMITTED");
+                        if (prior.map(ProvisionChunkEntity::isTableComplete).orElse(false)) {
+                            completedOnResume.add(table.toLowerCase(Locale.ROOT));
+                            long tableRows = chunks
+                                    .findByJobIdAndTableNameIgnoreCaseOrderByChunkNoAsc(job.getId(), table)
+                                    .stream().filter(chunk -> "COMMITTED".equals(chunk.getState()))
+                                    .mapToLong(ProvisionChunkEntity::getRowsWritten).sum();
+                            updateTableRowProgress(job, table, tableRows);
+                            setTableState(job, table, "DONE");
+                        }
+                    }
+                }
                 setJobPhase(job, "PROVISION");
                 List<String> disabledIndexes = maybeDisableIndexesForLoad(out, targetSchema, copyTables, targetTableMap);
                 try {
-                int copyParallel = copyParallelism();
+                int copyParallel = resume ? 1 : copyParallelism();
                 boolean relatedTargets = hasInternalForeignKeys(out, targetSchema,
                         copyTables.stream().map(t -> targetTableFor(t, tableMapForLoad)).toList());
                 if (copyParallel > 1 && !relatedTargets && !load.truncateOnly() && copyTables.size() > 1) {
@@ -1068,6 +1285,7 @@ public class ProvisioningService {
                 } else {
                 for (String table : copyTables) {
                     checkCancelled(job);
+                    if (completedOnResume.contains(table.toLowerCase(Locale.ROOT))) continue;
                     SubsetService.TableSlice slice = plan.slices.get(table);
                     if (slice == null) continue;
                     if (load.truncateOnly()) {
@@ -1501,19 +1719,72 @@ public class ProvisioningService {
         SqlDialect sourceDialect = SqlDialect.fromConnection(in);
         SqlDialect targetDialect = SqlDialect.fromConnection(out);
         List<String> keys = keyColumns(out, targetSchema, targetTable, writerCols, load, customPkMap);
-        int batch = safeJdbcBatchRows(targetDialect, Math.max(1, writerCols.size()), load.batchSize());
+        int batch = Math.min(load.checkpointRows(),
+                safeJdbcBatchRows(targetDialect, Math.max(1, writerCols.size()), load.batchSize()));
+        ConnectionFactory.BulkReadConfig readConfig = connections.configureBulkRead(in, load.fetchRows());
+        ExecutionTelemetry metrics = telemetry(job);
+        metrics.sourceEngine = readConfig.engine();
+        metrics.cursorMode = readConfig.cursorMode();
+        metrics.fetchRows = readConfig.fetchRows();
+        metrics.checkpointRows = batch;
+        metrics.queueCapacity = load.inFlightBatches();
+        metrics.currentTable = sourceTable;
+
+        String resumeColumn = stableResumeColumn(in, sourceSchema, sourceTable, sourceCols, pkColumn, customPkMap);
+        List<ProvisionChunkEntity> priorChunks = chunks
+                .findByJobIdAndTableNameIgnoreCaseOrderByChunkNoAsc(job.getId(), sourceTable);
+        long committedBefore = priorChunks.stream()
+                .filter(chunk -> "COMMITTED".equals(chunk.getState()))
+                .mapToLong(ProvisionChunkEntity::getRowsWritten)
+                .sum();
+        String resumeAfter = priorChunks.stream()
+                .filter(chunk -> "COMMITTED".equals(chunk.getState()) && chunk.getResumeKey() != null)
+                .max(Comparator.comparingInt(ProvisionChunkEntity::getChunkNo))
+                .map(ProvisionChunkEntity::getResumeKey)
+                .orElse(null);
+        boolean resuming = resumeRequested.contains(job.getId()) && committedBefore > 0;
+        if (resuming && resumeColumn == null) {
+            throw ApiException.bad("Cannot safely resume " + sourceTable
+                    + " because it has no single stable source key. Add a one-column primary key/tool key, "
+                    + "or start a fresh run.");
+        }
+        metrics.resumable = metrics.resumable && resumeColumn != null;
+        if (resumeColumn != null && selectCols.stream().noneMatch(col -> col.equalsIgnoreCase(resumeColumn))) {
+            List<String> augmented = new ArrayList<>(selectCols);
+            augmented.add(resumeColumn);
+            selectCols = distinctTables(augmented);
+        }
+
+        long effectiveLimit = rowLimit == null || rowLimit <= 0
+                ? Long.MAX_VALUE
+                : Math.max(0, (long) rowLimit - committedBefore);
         long rows = 0;
 
         int keyChunkSize = Math.min(sourceDialect.maxInListExpressions(),
                 safeJdbcBatchRows(sourceDialect, 1, KEY_CHUNK_SIZE));
-        List<List<String>> keyChunks = pkValues == null ? nullableChunk() : chunks(new ArrayList<>(pkValues), keyChunkSize);
+        List<String> orderedKeys = pkValues == null ? null : new ArrayList<>(pkValues);
+        if (orderedKeys != null) orderedKeys.sort(ProvisioningService::compareStableKeys);
+        List<List<String>> keyChunks = orderedKeys == null ? nullableChunk() : chunks(orderedKeys, keyChunkSize);
         int[] writerSqlTypes = columnPlans.stream().mapToInt(ColumnPlan::sqlType).toArray();
-        // Rolling buffer of the current uncommitted batch (masked row + its original source values), cleared on
-        // each flush. On a constraint failure it lets us show the failed record original-vs-masked (and, for a
-        // within-batch collision, the conflicting record too). Bounded by batchSize, so memory stays small.
-        List<RowDiag> batchDiag = new ArrayList<>();
-        try (TableLoadWriter writer = new TableLoadWriter(out, targetSchema, targetTable, writerCols, writerSqlTypes, load, keys, targetDialect)) {
+        ArrayBlockingQueue<MaskedBatch> queue = new ArrayBlockingQueue<>(load.inFlightBatches());
+        AtomicReference<Throwable> workerFailure = new AtomicReference<>();
+        AtomicLong writtenThisRun = new AtomicLong();
+        ProgressSink inheritedSink = progressSinkTL.get();
+        DataSourceEntity target = dataSources.get(job.getTargetId());
+        Thread consumer = new Thread(() -> consumeMaskedBatches(queue, workerFailure, writtenThisRun, job,
+                sourceTable, out, targetSchema, targetTable, writerCols, writerSqlTypes, load, keys,
+                targetDialect, target, committedBefore, inheritedSink),
+                "forgetdm-load-" + job.getId() + "-" + sourceTable);
+        consumer.setDaemon(true);
+        consumer.start();
+        List<RowDiag> pending = new ArrayList<>(batch);
+        String pendingResumeKey = resumeAfter;
+        try {
+            if (effectiveLimit == 0) {
+                offerMaskedBatch(queue, MaskedBatch.endOfTable(), workerFailure, metrics);
+            }
             for (List<String> chunk : keyChunks) {
+                if (effectiveLimit == 0) break;
                 checkCancelled(job);
                 String dataList = String.join(",", selectCols.stream()
                         .map(c -> condAlias == null ? q(c) : condAlias + "." + q(c)).toList());
@@ -1523,17 +1794,30 @@ public class ProvisioningService {
                 selSb.append(" FROM ").append(q(sourceSchema, sourceTable));
                 if (condAlias != null) selSb.append(" ").append(condAlias);
                 for (String jf : condJoins) selSb.append(" ").append(jf);
-                selSb.append(selectWhere(pkColumn, chunk, rowFilter, condAlias));
+                String where = selectWhere(pkColumn, chunk, rowFilter, condAlias);
+                selSb.append(where);
+                String qualifiedResume = resumeColumn == null ? null
+                        : (condAlias == null ? q(resumeColumn) : condAlias + "." + q(resumeColumn));
+                if (resuming && resumeAfter != null) {
+                    selSb.append(where.isBlank() ? " WHERE " : " AND ")
+                            .append(qualifiedResume).append(" > ?");
+                }
+                if (qualifiedResume != null) selSb.append(" ORDER BY ").append(qualifiedResume);
                 String select = selSb.toString();
-                try (PreparedStatement sel = in.prepareStatement(select)) {
-                    sel.setFetchSize(Math.max(batch, 1_000));
-                    if (chunk != null) for (int i = 0; i < chunk.size(); i++) bindValue(sel, i + 1, chunk.get(i));
-                    if (chunk == null && rowLimit != null && rowLimit > 0) sel.setMaxRows(rowLimit);
+                try (PreparedStatement sel = in.prepareStatement(select,
+                        ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
+                    sel.setFetchSize(readConfig.fetchRows());
+                    int bind = 1;
+                    if (chunk != null) for (String value : chunk) bindValue(sel, bind++, value);
+                    if (resuming && resumeAfter != null) bindValue(sel, bind, resumeAfter);
+                    if (chunk == null && effectiveLimit < Integer.MAX_VALUE) sel.setMaxRows((int) effectiveLimit);
                     try (ResultSet rs = sel.executeQuery()) {
                         while (rs.next()) {
-                            if (rowLimit != null && rowLimit > 0 && rows >= rowLimit) break;  // hard cap (keyed/keyless alike)
+                            if (rows >= effectiveLimit) break;
+                            if (workerFailure.get() != null) throwWorkerFailure(workerFailure.get());
                             rows++;
-                            MaskContext ctx = maskContext(rows, tableRules);
+                            metrics.rowsRead.incrementAndGet();
+                            MaskContext ctx = maskContext(committedBefore + rows, tableRules);
                             Object[] values = new Object[columnPlans.size()];
                             Map<String, Object> rawBySource = new HashMap<>();
                             Map<String, String> textBySource = new HashMap<>();
@@ -1582,39 +1866,451 @@ public class ProvisioningService {
                                 String sc = columnPlans.get(oi).sourceColumn();
                                 orig[oi] = sc == null ? null : textBySource.get(sc.toLowerCase(Locale.ROOT));
                             }
-                            batchDiag.add(new RowDiag(values, orig));
-                            writer.write(values);
-                            if (rows % batch == 0) {
-                                writer.flush();
-                                batchDiag.clear();          // this batch committed to the driver; drop its diag rows
-                                reportDelta(job, batch);   // sink-aware: correct under parallel copy
-                                updateTableRowProgress(job, sourceTable, rows);
+                            pending.add(new RowDiag(values, orig));
+                            if (resumeColumn != null) {
+                                pendingResumeKey = textBySource.get(resumeColumn.toLowerCase(Locale.ROOT));
+                            }
+                            if (pending.size() >= batch) {
+                                offerMaskedBatch(queue, MaskedBatch.data(pending, pendingResumeKey), workerFailure, metrics);
+                                pending = new ArrayList<>(batch);
                                 checkCancelled(job);
                             }
+                            persistTelemetry(job, false);
                         }
                     }
                 }
-                if (rowLimit != null && rowLimit > 0 && rows >= rowLimit) break;  // stop scanning further key chunks
+                if (rows >= effectiveLimit) break;
             }
-            writer.flush();
-            batchDiag.clear();
-            updateTableRowProgress(job, sourceTable, rows);
-        } catch (SQLException e) {
-            // A constraint/unique violation (or similar) blew up a batch. Capture what collided, in business terms,
-            // before the exception propagates and the transaction is rolled back.
-            if (job.getConflictJson() == null) {
-                String diag = buildConflictDiagnostic(e, out, targetSchema, targetTable, writerCols, batchDiag, load.action());
-                if (diag != null) job.setConflictJson(diag);
-            }
-            throw e;
+            if (!pending.isEmpty()) offerMaskedBatch(queue, MaskedBatch.data(pending, pendingResumeKey), workerFailure, metrics);
+            offerMaskedBatch(queue, MaskedBatch.endOfTable(), workerFailure, metrics);
+            consumer.join();
+            if (workerFailure.get() != null) throwWorkerFailure(workerFailure.get());
+            updateTableRowProgress(job, sourceTable, committedBefore + writtenThisRun.get());
+            persistTelemetry(job, true);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            consumer.interrupt();
+            throw new SQLException("Provisioning interrupted while loading " + sourceTable, interrupted);
+        } catch (SQLException | RuntimeException failure) {
+            consumer.interrupt();
+            throw failure;
         }
-        return rows;
+        return writtenThisRun.get();
+    }
+
+    private String stableResumeColumn(Connection source, String schema, String table, List<String> sourceColumns,
+                                      String plannedKey, Map<String, String> customPkMap) throws SQLException {
+        Map<String, String> canonical = canonicalColumns(sourceColumns);
+        if (plannedKey != null && !plannedKey.isBlank()) {
+            String resolved = canonical.get(plannedKey.toLowerCase(Locale.ROOT));
+            if (resolved != null) return resolved;
+        }
+        String custom = customPkMap.get(table.toLowerCase(Locale.ROOT));
+        if (custom != null && !custom.isBlank()) {
+            List<String> configured = Arrays.stream(custom.split(","))
+                    .map(String::trim).filter(value -> !value.isBlank()).toList();
+            if (configured.size() == 1) {
+                String resolved = canonical.get(configured.get(0).toLowerCase(Locale.ROOT));
+                if (resolved != null) return resolved;
+            }
+        }
+        List<String> primary = primaryKeyColumns(source, schema, table);
+        if (primary.size() != 1) return null;
+        return canonical.get(primary.get(0).toLowerCase(Locale.ROOT));
+    }
+
+    private static int compareStableKeys(String left, String right) {
+        if (left == null) return right == null ? 0 : -1;
+        if (right == null) return 1;
+        try {
+            return new java.math.BigDecimal(left.trim()).compareTo(new java.math.BigDecimal(right.trim()));
+        } catch (NumberFormatException ignored) {
+            return left.compareTo(right);
+        }
+    }
+
+    private void offerMaskedBatch(ArrayBlockingQueue<MaskedBatch> queue, MaskedBatch batch,
+                                  AtomicReference<Throwable> failure, ExecutionTelemetry metrics)
+            throws SQLException, InterruptedException {
+        while (!queue.offer(batch, 250, TimeUnit.MILLISECONDS)) {
+            metrics.backpressureWaitMs.addAndGet(250);
+            metrics.queueDepth = queue.size();
+            metrics.maxQueueDepth.accumulateAndGet(queue.size(), Math::max);
+            if (failure.get() != null) throwWorkerFailure(failure.get());
+        }
+        metrics.queueDepth = queue.size();
+        metrics.maxQueueDepth.accumulateAndGet(queue.size(), Math::max);
+    }
+
+    private static void throwWorkerFailure(Throwable failure) throws SQLException {
+        if (failure instanceof SQLException sql) throw sql;
+        if (failure instanceof RuntimeException runtime) throw runtime;
+        throw new SQLException("Chunk loader failed", failure);
     }
 
     // -------------------- constraint-failure diagnostics (original vs masked) --------------------
 
     /** One buffered row for conflict diagnostics: the masked values written and the matching original source values. */
     private record RowDiag(Object[] masked, String[] original) {}
+    private record MaskedBatch(List<RowDiag> rows, String resumeKey, boolean stop) {
+        static MaskedBatch data(List<RowDiag> rows, String resumeKey) {
+            return new MaskedBatch(List.copyOf(rows), resumeKey, false);
+        }
+        static MaskedBatch endOfTable() { return new MaskedBatch(List.of(), null, true); }
+    }
+    private record ChunkWriteResult(String loaderStrategy, long bytesStaged, Map<String, Object> evidence) {
+        ChunkWriteResult(String loaderStrategy, long bytesStaged) {
+            this(loaderStrategy, bytesStaged, Map.of());
+        }
+    }
+    private static final class NativeStageUnavailableException extends SQLException {
+        NativeStageUnavailableException(String message, Throwable cause) { super(message, cause); }
+    }
+    private static final class NonRetryableNativeLoadException extends SQLException {
+        NonRetryableNativeLoadException(String message) { super(message); }
+    }
+
+    private void consumeMaskedBatches(ArrayBlockingQueue<MaskedBatch> queue, AtomicReference<Throwable> failure,
+                                      AtomicLong writtenThisRun, ProvisionJobEntity job, String sourceTable,
+                                      Connection out, String targetSchema, String targetTable,
+                                      List<String> writerCols, int[] writerSqlTypes, LoadOptions load,
+                                      List<String> keys, SqlDialect targetDialect, DataSourceEntity target,
+                                      long committedBefore, ProgressSink inheritedSink) {
+        ExecutionTelemetry metrics = telemetry(job);
+        List<ProvisionChunkEntity> existing = chunks
+                .findByJobIdAndTableNameIgnoreCaseOrderByChunkNoAsc(job.getId(), sourceTable);
+        int nextChunk = existing.stream().mapToInt(ProvisionChunkEntity::getChunkNo).max().orElse(0) + 1;
+        ProvisionChunkEntity lastCommitted = existing.stream()
+                .filter(chunk -> "COMMITTED".equals(chunk.getState()))
+                .max(Comparator.comparingInt(ProvisionChunkEntity::getChunkNo)).orElse(null);
+        try {
+            while (true) {
+                MaskedBatch batch = queue.take();
+                metrics.queueDepth = queue.size();
+                if (batch.stop()) {
+                    if (lastCommitted == null || !lastCommitted.isTableComplete()) {
+                        if (lastCommitted == null) {
+                            lastCommitted = new ProvisionChunkEntity();
+                            lastCommitted.setJobId(job.getId());
+                            lastCommitted.setTableName(sourceTable);
+                            lastCommitted.setChunkNo(nextChunk++);
+                            lastCommitted.setState("COMMITTED");
+                            lastCommitted.setLoaderStrategy(metrics.loaderStrategy);
+                            lastCommitted.setCursorMode(metrics.cursorMode);
+                            lastCommitted.setStartedAt(Instant.now());
+                            lastCommitted.setFinishedAt(Instant.now());
+                        }
+                        lastCommitted.setTableComplete(true);
+                        chunks.save(lastCommitted);
+                    }
+                    metrics.lastCheckpoint = Instant.now();
+                    persistTelemetry(job, true);
+                    return;
+                }
+                metrics.currentTable = sourceTable;
+                metrics.currentChunk = nextChunk;
+                ProvisionChunkEntity checkpoint = new ProvisionChunkEntity();
+                checkpoint.setJobId(job.getId());
+                checkpoint.setTableName(sourceTable);
+                checkpoint.setChunkNo(nextChunk++);
+                checkpoint.setState("RUNNING");
+                checkpoint.setResumeKey(batch.resumeKey());
+                checkpoint.setRowsRead(batch.rows().size());
+                checkpoint.setCursorMode(metrics.cursorMode);
+                chunks.save(checkpoint);
+
+                Throwable lastFailure = null;
+                ChunkWriteResult result = null;
+                for (int attempt = 1; attempt <= load.chunkRetryLimit(); attempt++) {
+                    checkpoint.setAttempts(attempt);
+                    try {
+                        result = writeCommittedChunk(batch.rows(), job, out, targetSchema, targetTable,
+                                writerCols, writerSqlTypes, load, keys, targetDialect, target);
+                        lastFailure = null;
+                        break;
+                    } catch (Throwable writeFailure) {
+                        lastFailure = writeFailure;
+                        try { out.rollback(); } catch (SQLException ignored) { }
+                        if (writeFailure instanceof NonRetryableNativeLoadException
+                                || writeFailure instanceof NativeStageUnavailableException
+                                || writeFailure instanceof NativeLoadException) break;
+                        if (attempt < load.chunkRetryLimit()) {
+                            metrics.chunkRetries.incrementAndGet();
+                            TimeUnit.MILLISECONDS.sleep(Math.min(2_000, 250L * attempt));
+                        }
+                    }
+                }
+                if (lastFailure != null || result == null) {
+                    checkpoint.setState("FAILED");
+                    checkpoint.setErrorMessage(lastFailure == null ? "Chunk load failed" : lastFailure.getMessage());
+                    checkpoint.setFinishedAt(Instant.now());
+                    chunks.save(checkpoint);
+                    if (lastFailure instanceof SQLException sql && job.getConflictJson() == null) {
+                        String diag = buildConflictDiagnostic(sql, out, targetSchema, targetTable, writerCols,
+                                batch.rows(), load.action());
+                        if (diag != null) job.setConflictJson(diag);
+                    }
+                    throw lastFailure == null ? new SQLException("Chunk load failed") : lastFailure;
+                }
+
+                checkpoint.setState("COMMITTED");
+                checkpoint.setRowsWritten(batch.rows().size());
+                checkpoint.setBytesStaged(result.bytesStaged());
+                checkpoint.setLoaderStrategy(result.loaderStrategy());
+                checkpoint.setFinishedAt(Instant.now());
+                lastCommitted = chunks.save(checkpoint);
+                long totalForRun = writtenThisRun.addAndGet(batch.rows().size());
+                metrics.loaderStrategy = result.loaderStrategy();
+                applyNativeEvidence(metrics, result.evidence());
+                metrics.rowsWritten.addAndGet(batch.rows().size());
+                metrics.bytesStaged.addAndGet(result.bytesStaged());
+                metrics.chunksCommitted.incrementAndGet();
+                metrics.lastCheckpoint = Instant.now();
+                if (inheritedSink != null) inheritedSink.add(batch.rows().size());
+                else reportDelta(job, batch.rows().size());
+                updateTableRowProgress(job, sourceTable, committedBefore + totalForRun);
+                persistTelemetry(job, false);
+            }
+        } catch (Throwable workerFailure) {
+            failure.compareAndSet(null, workerFailure);
+        }
+    }
+
+    private ChunkWriteResult writeCommittedChunk(List<RowDiag> rows, ProvisionJobEntity job, Connection out,
+                                                  String targetSchema, String targetTable, List<String> writerCols,
+                                                  int[] writerSqlTypes, LoadOptions load, List<String> keys,
+                                                  SqlDialect targetDialect, DataSourceEntity target) throws Exception {
+        boolean lobColumns = containsLobType(writerSqlTypes);
+        boolean binaryColumns = containsBinaryType(writerSqlTypes);
+        boolean temporalZoneColumns = containsTimezoneOrTimeType(writerSqlTypes);
+        boolean unsafeDelimitedValues = containsUnsafeNativeValue(rows);
+        boolean simpleValues = !lobColumns && !binaryColumns && !temporalZoneColumns && !unsafeDelimitedValues;
+        boolean appendAction = "INSERT".equals(load.action()) || "REPLACE".equals(load.action());
+        NativeLoadStrategy nativeStrategy = nativeLoaders.strategyFor(target);
+        boolean nativeEligible = simpleValues && appendAction && nativeStrategy.nativeAvailable();
+        if (load.forceNative() && !nativeEligible) {
+            throw ApiException.bad("Native loading was required, but " + nativeStrategy.strategy()
+                    + " is unavailable or this table requires JDBC LOB/binary/time-zone/multiline streaming or merge semantics.");
+        }
+        if (!load.forceJdbc() && nativeEligible) {
+            try {
+                return writeNativeChunk(rows, job, out, targetSchema, targetTable, writerCols, writerSqlTypes,
+                        load, target, nativeStrategy);
+            } catch (NativeStageUnavailableException stageUnavailable) {
+                if (load.forceNative()) throw stageUnavailable;
+                telemetry(job).loaderRouteReason = "Oracle native staging unavailable; bounded JDBC fallback";
+            }
+        }
+        try (TableLoadWriter writer = new TableLoadWriter(out, targetSchema, targetTable, writerCols,
+                writerSqlTypes, load, keys, targetDialect)) {
+            for (RowDiag row : rows) writer.write(row.masked());
+            writer.flush();
+        }
+        out.commit();
+        String strategy = lobColumns || binaryColumns ? "JDBC_LOB_STREAMING" : "JDBC_MULTI_ROW";
+        String reason = load.forceJdbc() ? "JDBC explicitly selected"
+                : lobColumns ? "LOB-safe streaming route"
+                : binaryColumns ? "Binary-safe streaming route"
+                : temporalZoneColumns ? "Time-zone-safe JDBC route"
+                : unsafeDelimitedValues ? "Multiline/control-character-safe JDBC route"
+                : !appendAction ? "Update/merge semantics require JDBC"
+                : "Native loader unavailable";
+        return new ChunkWriteResult(strategy, 0, Map.of("loaderRouteReason", reason));
+    }
+
+    private ChunkWriteResult writeNativeChunk(List<RowDiag> rows, ProvisionJobEntity job, Connection out, String targetSchema,
+                                               String targetTable, List<String> writerCols, int[] writerSqlTypes, LoadOptions load,
+                                               DataSourceEntity target, NativeLoadStrategy strategy) throws Exception {
+        Path dir = Files.createTempDirectory("forgetdm-native-" + job.getId() + "-");
+        Path data = dir.resolve("chunk.tsv");
+        boolean oracle = "ORACLE".equalsIgnoreCase(NativeLoadRegistry.engineOf(target));
+        boolean directTarget = oracle && "DIRECT_MINIMAL_REDO".equals(load.oracleLoadProfile());
+        String loaderTable = targetTable;
+        String stagingTable = null;
+        boolean stagePublished = false;
+        try {
+            if (oracle && !directTarget) {
+                stagingTable = oracleStageName(job.getId(), telemetry(job).currentChunk);
+                try {
+                    recreateOracleLoadStage(out, targetSchema, targetTable, stagingTable, writerCols);
+                    loaderTable = stagingTable;
+                } catch (SQLException stageFailure) {
+                    throw new NativeStageUnavailableException("Could not create the Oracle native-load staging table", stageFailure);
+                }
+            }
+            try (BufferedWriter writer = Files.newBufferedWriter(data, StandardCharsets.UTF_8)) {
+                for (RowDiag row : rows) {
+                    Object[] values = row.masked();
+                    for (int i = 0; i < values.length; i++) {
+                        if (i > 0) writer.write('\t');
+                        writer.write(nativeField(values[i], i < writerSqlTypes.length ? writerSqlTypes[i] : Types.VARCHAR));
+                    }
+                    writer.newLine();
+                }
+            }
+            long bytes = Files.size(data);
+            NativeLoadSupport.hardenPermissions(data);
+            LinkedHashMap<String, String> options = new LinkedHashMap<>();
+            options.put("batchSize", String.valueOf(rows.size()));
+            options.put("rowsExpected", String.valueOf(rows.size()));
+            options.put("jobId", String.valueOf(job.getId()));
+            options.put("chunkNo", String.valueOf(telemetry(job).currentChunk));
+            options.put("jdbcTypes", Arrays.stream(writerSqlTypes).mapToObj(String::valueOf).collect(Collectors.joining(",")));
+            options.put("oracleLoadProfile", load.oracleLoadProfile());
+            options.put("maxRejects", "0");
+            options.put("logicalTable", targetTable);
+            options.put("stagedPublish", String.valueOf(stagingTable != null));
+            NativeLoadResult result = nativeLoaders.execute(new NativeLoadRequest(target, targetSchema, loaderTable,
+                    writerCols, data, "\t", false, load.action(), Map.copyOf(options)));
+            applyNativeEvidence(telemetry(job), result.details());
+            persistTelemetry(job, true);
+            if (!result.success()) {
+                String detail = Objects.toString(result.details().get("firstError"), "");
+                String message = result.message() + (detail.isBlank() ? formatNativeError(result.stderr()) : ": " + detail);
+                if (directTarget && longValue(result.details().get("rowsLoaded")) > 0) {
+                    throw new NonRetryableNativeLoadException(message
+                            + ". The approved minimal-redo load changed the target; rebuild it before retrying.");
+                }
+                throw new SQLException(message);
+            }
+            if (stagingTable != null) {
+                publishOracleStage(out, targetSchema, targetTable, stagingTable, writerCols, rows.size());
+                stagePublished = true;
+            }
+            return new ChunkWriteResult(strategy.strategy(), bytes, result.details());
+        } finally {
+            if (stagingTable != null) {
+                if (!stagePublished) try { out.rollback(); } catch (SQLException ignored) { }
+                dropOracleLoadStage(out, targetSchema, stagingTable);
+            }
+            deleteTree(dir);
+        }
+    }
+
+    private static String nativeField(Object value, int sqlType) {
+        if (value == null) return "";
+        String text;
+        if (sqlType == Types.DATE && value instanceof java.util.Date date) {
+            text = new java.sql.Date(date.getTime()).toLocalDate().toString();
+        } else if (sqlType == Types.TIMESTAMP && value instanceof java.util.Date date) {
+            text = new java.sql.Timestamp(date.getTime()).toLocalDateTime()
+                    .format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSSSSSSSS"));
+        } else if (sqlType == Types.TIMESTAMP && value instanceof java.time.LocalDateTime timestamp) {
+            text = timestamp.format(java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSSSSSSSS"));
+        } else {
+            text = String.valueOf(value);
+        }
+        return "\"" + text.replace("\"", "\"\"") + "\"";
+    }
+
+    private static void applyNativeEvidence(ExecutionTelemetry metrics, Map<String, Object> evidence) {
+        if (metrics == null || evidence == null || evidence.isEmpty()) return;
+        metrics.loaderRouteReason = Objects.toString(evidence.getOrDefault("loaderRouteReason", ""), "");
+        metrics.nativeLoadProfile = Objects.toString(evidence.getOrDefault("profile", ""), "");
+        metrics.nativeLoadAuthMode = Objects.toString(evidence.getOrDefault("authMode", ""), "");
+        metrics.nativeLoadStatus = Objects.toString(evidence.getOrDefault("status", "COMPLETED"), "COMPLETED");
+        metrics.nativeRecoverable = Boolean.parseBoolean(Objects.toString(evidence.getOrDefault("recoverable", true)));
+        metrics.nativeRowsLoaded = longValue(evidence.get("rowsLoaded"));
+        metrics.nativeRowsRejected = longValue(evidence.get("rowsRejected"));
+        metrics.nativeExitCode = (int) longValue(evidence.get("exitCode"));
+        metrics.nativeEvidencePath = Objects.toString(evidence.getOrDefault("evidencePath", ""), "");
+        metrics.nativeEvidenceSha256 = Objects.toString(evidence.getOrDefault("evidenceSha256", ""), "");
+    }
+
+    private static long longValue(Object value) {
+        if (value instanceof Number number) return number.longValue();
+        try { return Long.parseLong(Objects.toString(value, "0")); }
+        catch (Exception ignored) { return 0; }
+    }
+
+    private static String oracleStageName(long jobId, int chunkNo) {
+        String name = "FTDM_LD_" + Long.toString(jobId, 36).toUpperCase(Locale.ROOT)
+                + "_" + Integer.toString(Math.max(0, chunkNo), 36).toUpperCase(Locale.ROOT);
+        return name.length() <= 30 ? name : name.substring(0, 30);
+    }
+
+    private static void recreateOracleLoadStage(Connection out, String schema, String targetTable,
+                                                String stagingTable, List<String> columns) throws SQLException {
+        dropOracleLoadStage(out, schema, stagingTable);
+        String selected = columns.stream().map(ProvisioningService::q).collect(Collectors.joining(","));
+        String sql = "CREATE TABLE " + q(schema, stagingTable) + " NOLOGGING AS SELECT " + selected
+                + " FROM " + q(schema, targetTable) + " WHERE 1=0";
+        try (Statement statement = out.createStatement()) { statement.execute(sql); }
+    }
+
+    private static void publishOracleStage(Connection out, String schema, String targetTable,
+                                           String stagingTable, List<String> columns, long expectedRows) throws SQLException {
+        long stagedRows;
+        try (Statement statement = out.createStatement();
+             ResultSet result = statement.executeQuery("SELECT COUNT(*) FROM " + q(schema, stagingTable))) {
+            if (!result.next()) throw new SQLException("Could not reconcile Oracle staging row count");
+            stagedRows = result.getLong(1);
+        }
+        if (stagedRows != expectedRows) {
+            throw new SQLException("Oracle native staging reconciliation failed: expected " + expectedRows
+                    + " rows but SQL*Loader staged " + stagedRows);
+        }
+        String columnList = columns.stream().map(ProvisioningService::q).collect(Collectors.joining(","));
+        String sql = "INSERT /*+ APPEND */ INTO " + q(schema, targetTable) + " (" + columnList + ") SELECT "
+                + columnList + " FROM " + q(schema, stagingTable);
+        int inserted;
+        try (Statement statement = out.createStatement()) { inserted = statement.executeUpdate(sql); }
+        if (inserted >= 0 && inserted != expectedRows) {
+            out.rollback();
+            throw new SQLException("Oracle native publish reconciliation failed: expected " + expectedRows
+                    + " rows but inserted " + inserted);
+        }
+        out.commit();
+    }
+
+    private static void dropOracleLoadStage(Connection out, String schema, String stagingTable) {
+        if (out == null || stagingTable == null || stagingTable.isBlank()) return;
+        try (Statement statement = out.createStatement()) {
+            statement.execute("DROP TABLE " + q(schema, stagingTable) + " PURGE");
+        } catch (SQLException ignored) { }
+    }
+
+    private static String formatNativeError(String stderr) {
+        return stderr == null || stderr.isBlank() ? "" : ": " + stderr.lines().findFirst().orElse(stderr);
+    }
+
+    private static void deleteTree(Path root) {
+        if (root == null) return;
+        try (Stream<Path> paths = Files.walk(root)) {
+            paths.sorted(Comparator.reverseOrder()).forEach(path -> {
+                try { Files.deleteIfExists(path); } catch (Exception ignored) { }
+            });
+        } catch (Exception ignored) { }
+    }
+
+    private static boolean containsBinaryType(int[] sqlTypes) {
+        if (sqlTypes == null) return false;
+        for (int type : sqlTypes) if (type == Types.BINARY || type == Types.VARBINARY || type == Types.LONGVARBINARY)
+            return true;
+        return false;
+    }
+
+    private static boolean containsTimezoneOrTimeType(int[] sqlTypes) {
+        if (sqlTypes == null) return false;
+        for (int type : sqlTypes) if (type == Types.TIME || type == Types.TIME_WITH_TIMEZONE
+                || type == Types.TIMESTAMP_WITH_TIMEZONE) return true;
+        return false;
+    }
+
+    private static boolean containsUnsafeNativeValue(List<RowDiag> rows) {
+        if (rows == null) return false;
+        for (RowDiag row : rows) {
+            if (row == null || row.masked() == null) continue;
+            for (Object value : row.masked()) {
+                if (!(value instanceof CharSequence text)) continue;
+                for (int i = 0; i < text.length(); i++) {
+                    char c = text.charAt(i);
+                    if (c == '\r' || c == '\n' || c == '\0') return true;
+                }
+            }
+        }
+        return false;
+    }
     /** Parsed unique/constraint violation: constraint name + the offending key columns and values. */
     private record ConflictKey(String constraint, List<String> columns, List<String> values) {}
 
@@ -2211,7 +2907,7 @@ public class ProvisioningService {
         String sk = p.sourceColumn() == null ? null : p.sourceColumn().toLowerCase(Locale.ROOT);
         MaskingRuleEntity rule = sk == null ? null : ruleByCol.get(sk);
         if (rule == null) rule = ruleByCol.get(p.targetColumn().toLowerCase(Locale.ROOT));
-        if (rule == null || rule.getFunction() == null) return null;
+        if (rule == null || rule.getFunction() == null || condNotBlank(rule.getStructuredConfig())) return null;
         MaskFunction fn;
         try { fn = MaskFunction.valueOf(rule.getFunction()); } catch (IllegalArgumentException e) { return null; }
         if (!dbPushdown.isPushdownable(fn, rule.getParam1(), rule.getParam2())) return null;
@@ -2859,9 +3555,11 @@ public class ProvisioningService {
         MaskingRuleEntity rule = ruleByCol.get(sourceCol.toLowerCase(Locale.ROOT));
         if (rule == null) rule = ruleByCol.get(targetCol.toLowerCase(Locale.ROOT));
         if (rule == null) return original;
-        String masked = eng.mask(MaskFunction.valueOf(rule.getFunction()),
-                saltFor(rule, table, rule.getColumnName() != null ? rule.getColumnName() : sourceCol, keySaltTL.get()),
-                originalText, rule.getParam1(), rule.getParam2(), ctx);
+        String masked = condNotBlank(rule.getStructuredConfig())
+                ? eng.maskStructured(rule.getStructuredConfig(), originalText, ctx)
+                : eng.mask(MaskFunction.valueOf(rule.getFunction()),
+                    saltFor(rule, table, rule.getColumnName() != null ? rule.getColumnName() : sourceCol, keySaltTL.get()),
+                    originalText, rule.getParam1(), rule.getParam2(), ctx);
         ctx.masked.put(targetCol.toLowerCase(Locale.ROOT), masked);
         return masked;
     }
@@ -3023,11 +3721,15 @@ public class ProvisioningService {
         return rowFilter == null || rowFilter.isBlank() ? "" : " WHERE " + rowFilter;
     }
 
-    private record LoadOptions(String action, String targetPrep, List<String> keyColumns, int batchSize) {
+    private record LoadOptions(String action, String targetPrep, List<String> keyColumns, int batchSize,
+                               int fetchRows, int checkpointRows, int inFlightBatches,
+                               String nativeLoadMode, String oracleLoadProfile, int chunkRetryLimit) {
         boolean truncateOnly() { return "TRUNCATE_ONLY".equals(action); }
         boolean needsKeys() { return "UPDATE".equals(action) || "INSERT_UPDATE".equals(action); }
         boolean isInPlace() { return "IN_PLACE".equals(action); }
         boolean clearsTarget() { return !"NONE".equals(targetPrep) && !isInPlace(); }
+        boolean forceJdbc() { return "JDBC".equals(nativeLoadMode); }
+        boolean forceNative() { return "NATIVE".equals(nativeLoadMode); }
     }
 
     private LoadOptions loadOptions(JsonNode spec, String defaultAction) {
@@ -3043,7 +3745,23 @@ public class ProvisioningService {
         if ("TRUNCATE_ONLY".equals(action) && "NONE".equals(prep)) prep = "TRUNCATE";
         int batch = spec.path("batchSize").asInt(props.getProvisioning().getBatchSize());
         batch = batch <= 0 ? props.getProvisioning().getBatchSize() : Math.min(batch, 50_000);
-        return new LoadOptions(action, prep, keyColumns(spec), batch);
+        int fetchRows = boundedInt(spec, "fetchRows", 2_000, 100, 50_000);
+        int checkpointRows = boundedInt(spec, "checkpointRows", 100_000, batch, 1_000_000);
+        int inFlightBatches = boundedInt(spec, "inFlightBatches", 3, 1, 16);
+        int retryLimit = boundedInt(spec, "chunkRetryLimit", 3, 1, 10);
+        String nativeMode = spec.path("nativeLoadMode").asText("AUTO").trim().toUpperCase(Locale.ROOT);
+        if (!Set.of("AUTO", "JDBC", "NATIVE").contains(nativeMode)) nativeMode = "AUTO";
+        String oracleProfile = spec.path("oracleLoadProfile").asText("AUTO").trim().toUpperCase(Locale.ROOT);
+        if (!Set.of("AUTO", "DIRECT_RECOVERABLE", "DIRECT_MINIMAL_REDO", "CONVENTIONAL_SAFE").contains(oracleProfile)) {
+            oracleProfile = "AUTO";
+        }
+        return new LoadOptions(action, prep, keyColumns(spec), batch, fetchRows, checkpointRows,
+                inFlightBatches, nativeMode, oracleProfile, retryLimit);
+    }
+
+    private static int boundedInt(JsonNode spec, String field, int fallback, int min, int max) {
+        int value = spec == null ? fallback : spec.path(field).asInt(fallback);
+        return Math.max(min, Math.min(value <= 0 ? fallback : value, max));
     }
 
     private static int safeJdbcBatchRows(SqlDialect dialect, int bindColumnsPerRow, int requestedRows) {
@@ -4132,6 +4850,7 @@ public class ProvisioningService {
     }
 
     static String saltFor(MaskingRuleEntity rule, String table, String col, Map<String, String> keySalt) {
+        if (condNotBlank(rule.getSemanticSalt())) return rule.getSemanticSalt().trim();
         return switch (rule.getFunction()) {
             // Semantic functions already use a fixed logical salt → identical output for the same value
             // anywhere, so a PK and its FKs stay consistent automatically.

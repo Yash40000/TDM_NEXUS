@@ -18,7 +18,7 @@ import {
   TextInput
 } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
-import { IconAlertTriangle } from '@tabler/icons-react';
+import { IconAlertTriangle, IconChevronDown, IconChevronRight } from '@tabler/icons-react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 
 import { apiPost, apiPut } from '@/lib/api';
@@ -42,8 +42,10 @@ import {
   matchingRule,
   normalizedName,
   numberOrNull,
+  parseStructuredMaskingRule,
   policyRuleHint,
   sourceName,
+  structuredLeafLabel,
   technicalInputProps,
   updateColumnRow,
   type ColumnMapPreviewResult,
@@ -76,6 +78,7 @@ export function ColumnMapDrawer({
   const [bulkAction, setBulkAction] = useState<ColumnMapRow['action']>('USE_POLICY');
   const [bulkLiteral, setBulkLiteral] = useState('');
   const [previewResult, setPreviewResult] = useState<ColumnMapPreviewResult | null>(null);
+  const [expandedStructuredRules, setExpandedStructuredRules] = useState<Set<number>>(new Set());
   const initializedMapKey = useRef<string | null>(null);
   const [initialDraftSignature, setInitialDraftSignature] = useState('');
   const sourceDataSourceId = profile?.sourceDataSourceId || blueprint.dataSourceId || null;
@@ -110,6 +113,7 @@ export function ColumnMapDrawer({
     setBulkAction('USE_POLICY');
     setBulkLiteral('');
     setPreviewResult(null);
+    setExpandedStructuredRules(new Set());
   }, [opened, profile, profile?.policyId, blueprint.policyId]);
 
   useEffect(() => {
@@ -369,6 +373,8 @@ export function ColumnMapDrawer({
                   <tbody>
                     {rows.map((row, idx) => {
                       const rule = matchingRule(policyRules, profile, row);
+                      const structuredRule = parseStructuredMaskingRule(rule?.structuredConfig);
+                      const structuredOpen = Boolean(rule && expandedStructuredRules.has(rule.id));
                       const sourceMeta = columnMeta(sourceColumns, row.sourceColumn);
                       return (
                         <Fragment key={row.targetColumn}>
@@ -452,6 +458,21 @@ export function ColumnMapDrawer({
                               <Text size="sm" c={rule ? undefined : 'dimmed'}>
                                 {policyRuleHint(row, rule, selectedPolicyNumber)}
                               </Text>
+                              {rule && structuredRule ? (
+                                <Button
+                                  mt={4}
+                                  size="compact-xs"
+                                  variant="subtle"
+                                  leftSection={structuredOpen ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
+                                  onClick={() => setExpandedStructuredRules((current) => {
+                                    const next = new Set(current);
+                                    if (next.has(rule.id)) next.delete(rule.id); else next.add(rule.id);
+                                    return next;
+                                  })}
+                                >
+                                  {structuredOpen ? 'Hide rules' : 'View applied rules'}
+                                </Button>
+                              ) : null}
                             </td>
                           </tr>
                           {row.condEnabled ? (
@@ -477,6 +498,33 @@ export function ColumnMapDrawer({
                                     onChange={(event) => updateColumnRow(idx, { condJoin: event.currentTarget.value }, setRows)}
                                   />
                                 </div>
+                              </td>
+                            </tr>
+                          ) : null}
+                          {rule && structuredRule && structuredOpen ? (
+                            <tr className="ds-condition-row">
+                              <td colSpan={8}>
+                                <Paper p="sm" withBorder>
+                                  <Group justify="space-between" mb="xs">
+                                    <div>
+                                      <Text fw={780}>Logical fields inside {row.sourceColumn || row.targetColumn}</Text>
+                                      <Text size="xs" c="dimmed">These selector-level rules run together during preview and provisioning.</Text>
+                                    </div>
+                                    <Badge variant="light" color="teal">{structuredRule.format} · {structuredRule.rules.length} rules</Badge>
+                                  </Group>
+                                  <SimpleGrid cols={{ base: 1, md: 3 }} spacing="xs">
+                                    {structuredRule.rules.map((leaf) => (
+                                      <Paper key={leaf.selector} p="xs" withBorder>
+                                        <Text size="sm" fw={740}>{structuredLeafLabel(leaf.selector)}</Text>
+                                        <Text size="xs" c="dimmed" truncate="end" title={leaf.selector}>{leaf.selector}</Text>
+                                        <Badge mt={5} size="sm" variant="light">{leaf.function}</Badge>
+                                        <Text mt={3} size="xs" c="dimmed">
+                                          {[leaf.param1, leaf.param2].filter(Boolean).join(' / ') || 'Default parameters'}
+                                        </Text>
+                                      </Paper>
+                                    ))}
+                                  </SimpleGrid>
+                                </Paper>
                               </td>
                             </tr>
                           ) : null}

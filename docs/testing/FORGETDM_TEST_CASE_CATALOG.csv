@@ -186,6 +186,8 @@ PERF-003,Performance,Ten-million-row streaming and partition workload,P0,Perform
 PERF-004,Performance,One-hundred-million-row concurrency and metadata workload,P0,Performance,Benchmark report
 PERF-005,Performance,One-terabyte pre-scale qualification,P0,Performance,Signed evidence
 PERF-006,Performance,Five-terabyte end-to-end qualification with recovery,P0,Production topology,Signed evidence
+PERF-007,Performance,Five-hundred-terabyte logical planning checkpoint and restart qualification,P0,Logical scale,JSON and Markdown evidence
+SYN-026,Synthetic data,Five-hundred-terabyte logical generation partition seed RI restart and backpressure qualification,P0,Logical scale,JSON and Markdown evidence
 UX-001,UX,All routes render empty loading error and populated states,P1,All browsers,Visual automation
 UX-002,UX,Keyboard focus screen reader reduced motion and 200-percent zoom,P0,All browsers,Accessibility report
 UX-003,UX,No clipping overlap or unexpected horizontal scroll at supported viewports,P1,All browsers,Screenshots

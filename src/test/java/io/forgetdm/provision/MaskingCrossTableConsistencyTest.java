@@ -191,6 +191,7 @@ class MaskingCrossTableConsistencyTest {
         AuditService audit = mock(AuditService.class);
         return new ProvisioningService(
                 mock(ProvisionJobRepository.class),
+                mock(ProvisionChunkRepository.class),
                 mock(MaskingRuleRepository.class),
                 mock(DataSourceService.class),
                 mock(ConnectionFactory.class),
@@ -204,7 +205,8 @@ class MaskingCrossTableConsistencyTest {
                 mock(DbMaskPushdown.class),
                 mock(AccessControlService.class),
                 new OwnershipGuard(audit),
-                mock(GovernedReferenceGuard.class));
+                mock(GovernedReferenceGuard.class),
+                mock(io.forgetdm.provision.loader.NativeLoadRegistry.class));
     }
 
     private static ProvisioningService.KeyEdge edge(String parentTable, String parentColumn,

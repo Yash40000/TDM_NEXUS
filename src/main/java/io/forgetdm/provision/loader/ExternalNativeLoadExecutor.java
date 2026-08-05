@@ -77,47 +77,12 @@ public class ExternalNativeLoadExecutor implements NativeLoadExecutor {
             throw new NativeLoadException("Native load request needs target table, data file, and columns.");
         }
         return switch (strategy) {
-            case "ORACLE_SQLLOADER_DIRECT_PATH" -> oracleSqlLoader(request);
             case "SQLSERVER_BULK_COPY" -> sqlServerBcp(request);
             case "DB2_LOAD" -> db2Load(request);
             case "MYSQL_LOAD_DATA" -> mysqlLoadData(request);
             case "SNOWFLAKE_STAGE_COPY" -> snowflakeCopy(request);
             default -> NativeLoadSupport.skipped(strategy, target, "No command builder for " + strategy, description);
         };
-    }
-
-    private NativeLoadResult oracleSqlLoader(NativeLoadRequest request) {
-        DataSourceEntity target = request.target();
-        NativeLoadSupport.JdbcParts parts = NativeLoadSupport.parse(target);
-        Path dir = NativeLoadSupport.supportDir(request);
-        String connect = NativeLoadSupport.firstNonBlank(System.getenv("FORGETDM_ORACLE_SQLLOADER_CONNECT"),
-                parts.host().isBlank() ? "" : "//" + parts.host() + ":" + parts.port() + "/" + parts.database());
-        String userid = target.getUsername() + "/" + target.getPassword() + "@" + connect;
-        String table = NativeLoadSupport.qualified(request.schema(), request.table());
-        String ctl = """
-                OPTIONS (DIRECT=TRUE, ERRORS=100000)
-                LOAD DATA
-                CHARACTERSET AL32UTF8
-                INFILE '%s'
-                APPEND INTO TABLE %s
-                FIELDS TERMINATED BY X'09' OPTIONALLY ENCLOSED BY '"'
-                TRAILING NULLCOLS
-                (%s)
-                """.formatted(NativeLoadSupport.csvPath(request.dataFile()), table,
-                String.join(", ", request.columns().stream().map(NativeLoadSupport::qIdent).toList()));
-        String par = """
-                userid=%s
-                control=%s
-                log=%s
-                bad=%s
-                direct=true
-                """.formatted(userid, dir.resolve("sqlldr.ctl").toAbsolutePath(),
-                dir.resolve("sqlldr.log").toAbsolutePath(), dir.resolve("sqlldr.bad").toAbsolutePath());
-        Path ctlFile = NativeLoadSupport.write(dir, "sqlldr.ctl", ctl);
-        Path parFile = NativeLoadSupport.write(dir, "sqlldr.par", par);
-        List<String> command = List.of(System.getenv(binaryEnv), "parfile=" + parFile.toAbsolutePath());
-        return runWithRedaction(request, command, List.of(ctlFile, parFile),
-                Map.of("connect", maskConnect(connect), "mode", "DIRECT_PATH"));
     }
 
     private NativeLoadResult sqlServerBcp(NativeLoadRequest request) {
@@ -206,8 +171,4 @@ public class ExternalNativeLoadExecutor implements NativeLoadExecutor {
         return v == null || v.isBlank() ? "10000" : v;
     }
 
-    private String maskConnect(String connect) {
-        if (connect == null) return "";
-        return connect.replaceAll("(?i)(password|pwd)=([^;]+)", "$1=****");
-    }
 }

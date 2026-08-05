@@ -102,6 +102,14 @@ public class DiscoveryController {
 
     @PatchMapping("/classifications/{id}")
     public ClassificationEntity updateClassification(@PathVariable Long id, @RequestBody Map<String, String> body) {
+        if (body.get("structuredSelector") != null && !body.get("structuredSelector").isBlank()) {
+            return svc.updateStructuredField(id,
+                    body.get("structuredSelector"),
+                    body.get("status") == null ? null : body.get("status").toUpperCase(),
+                    body.get("suggestedFunction"),
+                    body.get("suggestedParam1"),
+                    body.get("suggestedParam2"));
+        }
         return svc.updateClassification(id,
                 body.get("status") == null ? null : body.get("status").toUpperCase(),
                 body.get("suggestedFunction"),

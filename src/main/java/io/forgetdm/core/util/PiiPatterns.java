@@ -9,6 +9,15 @@ import java.util.regex.Pattern;
  * confidence = 0.6 * nameSignal + 0.4 * valueSignal
  */
 public final class PiiPatterns {
+    private static final java.util.Set<String> IBAN_COUNTRIES = java.util.Set.of(
+            "AD", "AE", "AL", "AT", "AZ", "BA", "BE", "BG", "BH", "BR", "BY",
+            "CH", "CR", "CY", "CZ", "DE", "DK", "DO", "EE", "EG", "ES", "FI",
+            "FO", "FR", "GB", "GE", "GI", "GL", "GR", "GT", "HR", "HU", "IE",
+            "IL", "IQ", "IS", "IT", "JO", "KW", "KZ", "LB", "LC", "LI", "LT",
+            "LU", "LV", "MC", "MD", "ME", "MK", "MR", "MT", "MU", "NL", "NO",
+            "PK", "PL", "PS", "PT", "QA", "RO", "RS", "SA", "SC", "SE", "SI",
+            "SK", "SM", "ST", "SV", "TL", "TN", "TR", "UA", "VA", "VG", "XK");
+
     private PiiPatterns() {}
 
     /** piiType -> column-name regex */
@@ -165,5 +174,25 @@ public final class PiiPatterns {
         if (v == null) return false;
         String d = v.replaceAll("[ -]", "");
         return d.matches("\\d{12,19}") && Luhn.isValid(d);
+    }
+
+    /** ISO 13616 MOD-97 validation keeps ordinary references from looking like IBANs. */
+    public static boolean looksLikeIban(String value) {
+        if (value == null) return false;
+        String iban = value.replaceAll("\\s+", "").toUpperCase(java.util.Locale.ROOT);
+        if (!iban.matches("[A-Z]{2}\\d{2}[A-Z0-9]{10,30}")) return false;
+        if (!IBAN_COUNTRIES.contains(iban.substring(0, 2))) return false;
+        String rearranged = iban.substring(4) + iban.substring(0, 4);
+        int remainder = 0;
+        for (int i = 0; i < rearranged.length(); i++) {
+            char ch = rearranged.charAt(i);
+            if (Character.isDigit(ch)) {
+                remainder = (remainder * 10 + (ch - '0')) % 97;
+            } else {
+                int expanded = ch - 'A' + 10;
+                remainder = (remainder * 100 + expanded) % 97;
+            }
+        }
+        return remainder == 1;
     }
 }

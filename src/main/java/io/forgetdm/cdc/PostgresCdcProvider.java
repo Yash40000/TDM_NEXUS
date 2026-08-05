@@ -182,11 +182,14 @@ public class PostgresCdcProvider implements CdcProvider {
             LogSequenceNumber last = start;
             Long curXid = null;
 
-            while (out.size() < maxChanges && System.currentTimeMillis() < deadline) {
+            boolean inTransaction = false;
+            boolean stopAfterCommit = false;
+            while ((!stopAfterCommit && out.size() < maxChanges && System.currentTimeMillis() < deadline)
+                    || inTransaction) {
                 ByteBuffer buf = stream.readPending();
                 if (buf == null) {
                     reachedEnd = true;
-                    if (!out.isEmpty()) break;         // drained a batch — stop, don't idle
+                    if (!out.isEmpty() && !inTransaction) break;
                     Thread.sleep(20);
                     continue;
                 }
@@ -195,8 +198,13 @@ public class PostgresCdcProvider implements CdcProvider {
                 LogSequenceNumber lsn = stream.getLastReceiveLSN();
                 last = lsn;
 
-                if (line.startsWith("BEGIN")) { curXid = tailLong(line); continue; }
-                if (line.startsWith("COMMIT")) { curXid = null; continue; }
+                if (line.startsWith("BEGIN")) { curXid = tailLong(line); inTransaction = true; continue; }
+                if (line.startsWith("COMMIT")) {
+                    curXid = null;
+                    inTransaction = false;
+                    if (stopAfterCommit || out.size() >= maxChanges || System.currentTimeMillis() >= deadline) break;
+                    continue;
+                }
 
                 DecodedChange ch = parseChangeLine(line);
                 if (ch == null) continue;
@@ -204,6 +212,7 @@ public class PostgresCdcProvider implements CdcProvider {
                 ch.xid = curXid;
                 attachPk(ch, pkCache, ds);
                 out.add(ch);
+                if (out.size() >= maxChanges || System.currentTimeMillis() >= deadline) stopAfterCommit = true;
             }
 
             // Confirm/flush so the server advances the slot and reclaims WAL.

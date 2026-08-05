@@ -19,6 +19,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.Statement;
@@ -45,6 +46,7 @@ class MaskingSeedWiringTest {
         DataSetDefinitionEntity definition = mock(DataSetDefinitionEntity.class);
         DataSourceEntity dataSource = mock(DataSourceEntity.class);
         Connection connection = mock(Connection.class);
+        DatabaseMetaData databaseMetadata = mock(DatabaseMetaData.class);
         Statement statement = mock(Statement.class);
         ResultSet resultSet = mock(ResultSet.class);
         ResultSetMetaData metadata = mock(ResultSetMetaData.class);
@@ -55,6 +57,8 @@ class MaskingSeedWiringTest {
         when(definition.getSchemaName()).thenReturn("public");
         when(dataSources.get(4L)).thenReturn(dataSource);
         when(connections.openPooled(dataSource)).thenReturn(connection);
+        when(connection.getMetaData()).thenReturn(databaseMetadata);
+        when(databaseMetadata.getIdentifierQuoteString()).thenReturn(" ");
         when(connection.createStatement()).thenReturn(statement);
         when(statement.executeQuery("SELECT * FROM public.customers")).thenReturn(resultSet);
         when(resultSet.getMetaData()).thenReturn(metadata);
@@ -98,6 +102,7 @@ class MaskingSeedWiringTest {
     private static ProvisioningService provisioningService(MaskingEngine engine, AuditService audit) {
         return new ProvisioningService(
                 mock(ProvisionJobRepository.class),
+                mock(ProvisionChunkRepository.class),
                 mock(MaskingRuleRepository.class),
                 mock(DataSourceService.class),
                 mock(ConnectionFactory.class),
@@ -111,7 +116,8 @@ class MaskingSeedWiringTest {
                 mock(DbMaskPushdown.class),
                 mock(AccessControlService.class),
                 new OwnershipGuard(audit),
-                mock(GovernedReferenceGuard.class));
+                mock(GovernedReferenceGuard.class),
+                mock(io.forgetdm.provision.loader.NativeLoadRegistry.class));
     }
 
     private static final class RecordingEngine extends MaskingEngine {

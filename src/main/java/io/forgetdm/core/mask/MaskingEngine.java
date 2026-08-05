@@ -88,6 +88,11 @@ public class MaskingEngine {
         return seeded;
     }
 
+    /** Apply a governed path-aware plan to a Temenos dynamic array or XML value. */
+    public String maskStructured(String structuredConfig, String value, MaskContext ctx) {
+        return StructuredMaskingCodec.mask(this, structuredConfig, value, ctx);
+    }
+
     /** Mask a single value. salt should be stable per logical attribute (e.g. "person.ssn" or just "ssn"). */
     public String mask(MaskFunction fn, String salt, String value, String param1, String param2, MaskContext ctx) {
         if (fn == MaskFunction.PASSTHROUGH) return value;

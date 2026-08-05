@@ -13,6 +13,7 @@ import io.forgetdm.provision.loader.NativeLoadRegistry;
 import io.forgetdm.provision.loader.NativeLoadRequest;
 import io.forgetdm.provision.loader.NativeLoadResult;
 import io.forgetdm.provision.loader.NativeLoadStrategy;
+import io.forgetdm.provision.loader.NativeLoadSupport;
 import io.forgetdm.security.AccessContext;
 import io.forgetdm.security.AccessPrincipal;
 import jakarta.annotation.PostConstruct;
@@ -4366,8 +4367,15 @@ public class SyntheticGenService {
         }
         progress.update(Math.max(startPct, endPct - 4), "Native load", "Running native loader for " + t.name());
         out.commit(); // external native clients use their own connection and must see committed target prep/DDL.
+        NativeLoadSupport.hardenPermissions(dataFile);
+        LinkedHashMap<String, String> nativeOptions = new LinkedHashMap<>();
+        nativeOptions.put("batchSize", String.valueOf(load.batchSize()));
+        nativeOptions.put("rowsExpected", String.valueOf(rows));
+        nativeOptions.put("jdbcTypes", Arrays.stream(jdbc).mapToObj(String::valueOf).collect(java.util.stream.Collectors.joining(",")));
+        nativeOptions.put("oracleLoadProfile", "AUTO");
+        nativeOptions.put("maxRejects", "0");
         NativeLoadRequest request = new NativeLoadRequest(ds, schema, t.name(), cols.stream().map(GenColumn::name).toList(),
-                dataFile, "\t", false, load.action(), Map.of("batchSize", String.valueOf(load.batchSize())));
+                dataFile, "\t", false, load.action(), Map.copyOf(nativeOptions));
         NativeLoadResult result = nativeLoaders.execute(request);
         progress.updateRows(endPct, "Native load", result.success()
                         ? "Native load completed for " + t.name()

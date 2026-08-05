@@ -1068,7 +1068,9 @@ public class BusinessEntityCapsuleService {
     private String applyRule(MaskingRuleEntity rule, String table, String col, String value, MaskContext ctx) {
         try {
             MaskFunction fn = MaskFunction.valueOf(rule.getFunction().toUpperCase(Locale.ROOT));
-            String masked = maskingEngine.mask(fn, saltFor(rule, table, col), value, rule.getParam1(), rule.getParam2(), ctx);
+            String masked = rule.getStructuredConfig() != null && !rule.getStructuredConfig().isBlank()
+                    ? maskingEngine.maskStructured(rule.getStructuredConfig(), value, ctx)
+                    : maskingEngine.mask(fn, saltFor(rule, table, col), value, rule.getParam1(), rule.getParam2(), ctx);
             ctx.masked.put(col, masked);
             return masked;
         } catch (Exception e) {
@@ -1077,6 +1079,7 @@ public class BusinessEntityCapsuleService {
     }
 
     private static String saltFor(MaskingRuleEntity rule, String table, String col) {
+        if (rule.getSemanticSalt() != null && !rule.getSemanticSalt().isBlank()) return rule.getSemanticSalt().trim();
         return switch (rule.getFunction().toUpperCase(Locale.ROOT)) {
             case "FIRST_NAME" -> "name.first";
             case "LAST_NAME" -> "name.last";

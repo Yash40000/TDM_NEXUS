@@ -565,17 +565,30 @@ public class DataSourceService {
             String schemaPattern = dialect == SqlDialect.MYSQL ? null : schema;
             try (ResultSet rs = c.getMetaData().getColumns(catalog, schemaPattern, table, "%")) {
                 while (rs.next()) {
+                    // Oracle exposes COLUMN_DEF as a streamed metadata value. Read JDBC metadata
+                    // in ordinal order so later fields do not close that stream prematurely.
+                    String columnName = rs.getString("COLUMN_NAME");       // 4
+                    int jdbcType = rs.getInt("DATA_TYPE");                // 5
+                    String typeName = rs.getString("TYPE_NAME");          // 6
+                    int size = rs.getInt("COLUMN_SIZE");                  // 7
+                    int scale = rs.getInt("DECIMAL_DIGITS");              // 9
+                    boolean nullable = rs.getInt("NULLABLE") == DatabaseMetaData.columnNullable; // 11
+                    String defaultValue = rs.getString("COLUMN_DEF");      // 13
+                    int ordinal = rs.getInt("ORDINAL_POSITION");           // 17
+                    boolean autoIncrement = "YES".equalsIgnoreCase(safeString(rs, "IS_AUTOINCREMENT")); // 23
+                    boolean generated = "YES".equalsIgnoreCase(safeString(rs, "IS_GENERATEDCOLUMN"));   // 24
+
                     Map<String, Object> col = new LinkedHashMap<>();
-                    col.put("column", rs.getString("COLUMN_NAME"));
-                    col.put("type", rs.getString("TYPE_NAME"));
-                    col.put("jdbcType", rs.getInt("DATA_TYPE"));
-                    col.put("size", rs.getInt("COLUMN_SIZE"));
-                    col.put("scale", rs.getInt("DECIMAL_DIGITS"));
-                    col.put("ordinal", rs.getInt("ORDINAL_POSITION"));
-                    col.put("nullable", rs.getInt("NULLABLE") == DatabaseMetaData.columnNullable);
-                    col.put("defaultValue", rs.getString("COLUMN_DEF"));
-                    col.put("autoIncrement", "YES".equalsIgnoreCase(safeString(rs, "IS_AUTOINCREMENT")));
-                    col.put("generated", "YES".equalsIgnoreCase(safeString(rs, "IS_GENERATEDCOLUMN")));
+                    col.put("column", columnName);
+                    col.put("type", typeName);
+                    col.put("jdbcType", jdbcType);
+                    col.put("size", size);
+                    col.put("scale", scale);
+                    col.put("ordinal", ordinal);
+                    col.put("nullable", nullable);
+                    col.put("defaultValue", defaultValue);
+                    col.put("autoIncrement", autoIncrement);
+                    col.put("generated", generated);
                     out.add(col);
                 }
             }

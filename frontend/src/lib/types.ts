@@ -146,6 +146,7 @@ export type ProvisionJob = {
   specJson?: string | null;
   tableStatesJson?: string | null;
   conflictJson?: string | null;
+  executionMetricsJson?: string | null;
   createdAt?: string | null;
   startedAt?: string | null;
   finishedAt?: string | null;
@@ -257,6 +258,8 @@ export type MaskingRule = {
   function: string;
   param1?: string | null;
   param2?: string | null;
+  semanticSalt?: string | null;
+  structuredConfig?: string | null;
   deterministic?: boolean;
 };
 

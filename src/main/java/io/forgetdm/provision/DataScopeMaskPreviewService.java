@@ -4,6 +4,7 @@ import io.forgetdm.common.ApiException;
 import io.forgetdm.core.mask.MaskContext;
 import io.forgetdm.core.mask.MaskFunction;
 import io.forgetdm.core.mask.MaskingEngine;
+import io.forgetdm.core.mask.StructuredMaskingCodec;
 import io.forgetdm.dataset.DataSetDefinitionEntity;
 import io.forgetdm.dataset.DataSetService;
 import io.forgetdm.dataset.TableProfileEntity;
@@ -15,9 +16,12 @@ import io.forgetdm.policy.MaskingRuleRepository;
 import org.springframework.stereotype.Service;
 
 import java.sql.Connection;
+import java.sql.Clob;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
+import java.sql.SQLXML;
 import java.sql.Statement;
+import java.util.Base64;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -110,7 +114,7 @@ public class DataScopeMaskPreviewService {
             m.put("state", switch (action) {
                 case "NULL_OUT" -> "null";
                 case "LITERAL" -> "literal";
-                default -> rule == null ? "copied as-is" : rule.getFunction();
+                default -> rule == null ? "copied as-is" : ruleSummary(rule);
             });
             columnsOut.add(m);
         }
@@ -136,9 +140,11 @@ public class DataScopeMaskPreviewService {
                             masked = original;
                         } else {
                             String col = rule.getColumnName() != null ? rule.getColumnName() : c.sourceColumn();
-                            masked = eng.mask(MaskFunction.valueOf(rule.getFunction()),
-                                    ProvisioningService.saltFor(rule, req.table(), col, Map.of()),
-                                    original, rule.getParam1(), rule.getParam2(), ctx);
+                            masked = rule.getStructuredConfig() != null && !rule.getStructuredConfig().isBlank()
+                                    ? eng.maskStructured(rule.getStructuredConfig(), original, ctx)
+                                    : eng.mask(MaskFunction.valueOf(rule.getFunction()),
+                                        ProvisioningService.saltFor(rule, req.table(), col, Map.of()),
+                                        original, rule.getParam1(), rule.getParam2(), ctx);
                             ctx.masked.put(c.targetColumn().toLowerCase(Locale.ROOT), masked);
                         }
                     }
@@ -190,9 +196,11 @@ public class DataScopeMaskPreviewService {
 
     private List<Map<String, String>> readSample(Long dsId, String schema, String table, int limit) {
         DataSourceEntity ds = dataSources.get(dsId);
-        String from = notBlank(schema) ? schema + "." + table : table;
+        String displayFrom = notBlank(schema) ? schema + "." + table : table;
         List<Map<String, String>> out = new ArrayList<>();
         try (Connection c = connections.openPooled(ds); Statement st = c.createStatement()) {
+            String physicalSchema = notBlank(schema) ? DataSourceService.normalizeSchema(c, schema) : null;
+            String from = qualifiedName(c, physicalSchema, table);
             st.setMaxRows(limit);
             try (ResultSet rs = st.executeQuery("SELECT * FROM " + from)) {
                 ResultSetMetaData md = rs.getMetaData();
@@ -202,8 +210,7 @@ public class DataScopeMaskPreviewService {
                 while (rs.next() && out.size() < limit) {
                     Map<String, String> row = new LinkedHashMap<>();
                     for (int i = 1; i <= n; i++) {
-                        Object v = rs.getObject(i);
-                        row.put(names[i - 1], v == null ? null : String.valueOf(v));
+                        row.put(names[i - 1], jdbcText(rs, i));
                     }
                     out.add(row);
                 }
@@ -211,9 +218,46 @@ public class DataScopeMaskPreviewService {
         } catch (ApiException e) {
             throw e;
         } catch (Exception e) {
-            throw ApiException.bad("Could not read sample rows from " + from + ": " + e.getMessage());
+            throw ApiException.bad("Could not read sample rows from " + displayFrom + ": " + e.getMessage());
         }
         return out;
+    }
+
+    static String qualifiedName(Connection connection, String schema, String table) throws Exception {
+        String quotedTable = quoteIdentifier(connection, table);
+        return notBlank(schema) ? quoteIdentifier(connection, schema) + "." + quotedTable : quotedTable;
+    }
+
+    private static String quoteIdentifier(Connection connection, String identifier) throws Exception {
+        String quote = connection.getMetaData().getIdentifierQuoteString();
+        if (quote == null || quote.isBlank()) return identifier;
+        return quote + identifier.replace(quote, quote + quote) + quote;
+    }
+
+    static String jdbcText(ResultSet rows, int index) throws Exception {
+        Object value = rows.getObject(index);
+        if (value == null) return null;
+        if (value instanceof Clob clob) {
+            long length = clob.length();
+            if (length > 5_000_000L) {
+                throw ApiException.bad("Structured preview is limited to 5 MB per CLOB value");
+            }
+            return clob.getSubString(1, (int) length);
+        }
+        if (value instanceof SQLXML xml) return xml.getString();
+        if (value instanceof byte[] bytes) return Base64.getEncoder().encodeToString(bytes);
+        return String.valueOf(value);
+    }
+
+    private static String ruleSummary(MaskingRuleEntity rule) {
+        if (rule.getStructuredConfig() == null || rule.getStructuredConfig().isBlank()) return rule.getFunction();
+        try {
+            StructuredMaskingCodec.Config config = StructuredMaskingCodec.decode(rule.getStructuredConfig());
+            String format = config.format() == null || config.format().isBlank() ? "structured" : config.format();
+            return config.rules().size() + " " + format.toUpperCase(Locale.ROOT) + " leaf rules";
+        } catch (Exception ignored) {
+            return rule.getFunction();
+        }
     }
 
     private static String truncate(String v) {

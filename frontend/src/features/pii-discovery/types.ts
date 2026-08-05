@@ -12,6 +12,10 @@ export type DiscoveryFinding = {
   suggestedParam2?: string | null;
   status: string;
   sampleValue?: string | null;
+  contentFormat?: string | null;
+  logicalPaths?: string | null;
+  structuredReview?: string | null;
+  pathReviewRequired?: boolean;
   discoveredAt?: string | null;
 };
 
@@ -62,6 +66,10 @@ export type DiscoveryColumnReviewRow = {
   suggestedParam2?: string | null;
   status?: string | null;
   sampleValue?: string | null;
+  contentFormat?: string | null;
+  logicalPaths?: string | null;
+  structuredReview?: string | null;
+  pathReviewRequired?: boolean;
 };
 
 export type DiscoveryGraph = {

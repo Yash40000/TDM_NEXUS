@@ -8,11 +8,19 @@
 # Native loader timeout. Default is 3600 seconds.
 # $env:FORGETDM_NATIVE_LOAD_TIMEOUT_SECONDS = "3600"
 
+# Sanitized native-loader logs and SHA-256 evidence manifests are retained here.
+# $env:FORGETDM_NATIVE_LOAD_EVIDENCE_DIR = "D:\forgetdm-evidence\native-loader"
+# $env:FORGETDM_NATIVE_LOAD_EVIDENCE_RETENTION_DAYS = "365" # 0 retains indefinitely; a .hold file suspends purge
+
 # Oracle SQL*Loader
 # Install Oracle Instant Client Basic + Tools package, then point this to sqlldr.exe.
 # $env:FORGETDM_ORACLE_SQLLOADER_ENABLED = "true"
 # $env:FORGETDM_ORACLE_SQLLOADER_BIN = "C:\oracle\instantclient_23_26\sqlldr.exe"
 # $env:FORGETDM_ORACLE_SQLLOADER_CONNECT = "//localhost:1521/FREEPDB1"
+# PASSWORD_STDIN keeps passwords out of arguments and files. WALLET and OS_AUTH are also supported.
+# $env:FORGETDM_ORACLE_SQLLOADER_AUTH = "PASSWORD_STDIN"
+# Minimal-redo is fail-closed. Enable only with an approved rebuild/backup procedure.
+# $env:FORGETDM_ORACLE_MINIMAL_REDO_ALLOWED = "false"
 
 # SQL Server bcp
 # Install Microsoft Command Line Utilities for SQL Server.

@@ -1176,6 +1176,10 @@ function NativeLoaderCard({ loader }: { loader: NativeLoaderStatus }) {
   const strategy = stringValue(loader.strategy || loader.label || (ready ? 'Native path available' : 'JDBC fallback'));
   const path = stringValue(loader.binaryPath || loader.path || loader.hint || loader.fallback);
   const env = stringValue(loader.binaryEnv || loader.enabledEnv);
+  const profiles = Array.isArray(loader.profiles) ? loader.profiles.map(stringValue).filter(Boolean) : [];
+  const authMode = stringValue(loader.authMode);
+  const evidenceDirectory = stringValue(loader.evidenceDirectory);
+  const evidenceRetentionDays = Number(loader.evidenceRetentionDays || 0);
   return (
     <div className={`dsx-loader-card ${ready ? 'is-ready' : 'is-waiting'}`}>
       <Group justify="space-between" gap="sm" wrap="nowrap">
@@ -1196,6 +1200,17 @@ function NativeLoaderCard({ loader }: { loader: NativeLoaderStatus }) {
       {env ? (
         <Text size="xs" c="dimmed" className="dsx-mono-line">
           {env}
+        </Text>
+      ) : null}
+      {profiles.length ? (
+        <Group gap={5} mt="xs">
+          {profiles.map((profile) => <Badge key={profile} size="xs" variant="outline">{profile.replaceAll('_', ' ')}</Badge>)}
+        </Group>
+      ) : null}
+      {authMode ? <Text size="xs" mt="xs"><b>Auth:</b> {authMode.replaceAll('_', ' ')}</Text> : null}
+      {evidenceDirectory ? (
+        <Text size="xs" c="dimmed" className="dsx-mono-line">
+          <b>Evidence:</b> {evidenceDirectory}{evidenceRetentionDays > 0 ? ` / ${evidenceRetentionDays} days` : ' / retained'}
         </Text>
       ) : null}
     </div>

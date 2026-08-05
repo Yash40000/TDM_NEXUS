@@ -18,6 +18,7 @@ public class ProvisionJobEntity {
     @Column(name = "rows_processed") private long rowsProcessed;
     @Column(columnDefinition = "text") private String message;
     @Column(name = "table_states_json", columnDefinition = "text") private String tableStatesJson;
+    @Column(name = "execution_metrics_json", columnDefinition = "text") private String executionMetricsJson;
     @Column(name = "created_at") private Instant createdAt = Instant.now();
     @Column(name = "started_at") private Instant startedAt;
     @Column(name = "finished_at") private Instant finishedAt;
@@ -59,6 +60,8 @@ public class ProvisionJobEntity {
     public void setMessage(String v) { message = v; }
     public String getTableStatesJson() { return tableStatesJson; }
     public void setTableStatesJson(String v) { tableStatesJson = v; }
+    public String getExecutionMetricsJson() { return executionMetricsJson; }
+    public void setExecutionMetricsJson(String v) { executionMetricsJson = v; }
     public Instant getCreatedAt() { return createdAt; }
     public Instant getStartedAt() { return startedAt; }
     public void setStartedAt(Instant v) { startedAt = v; }

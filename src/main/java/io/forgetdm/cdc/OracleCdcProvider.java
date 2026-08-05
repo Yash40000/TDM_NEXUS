@@ -31,8 +31,8 @@ import java.util.Set;
  *
  * Prerequisites (reported by preflight): the database in ARCHIVELOG mode, supplemental logging
  * enabled (minimal + primary-key; ALL columns for full update images), and the connecting user
- * granted LogMiner access (e.g. LOGMINING + SELECT ANY DICTIONARY + EXECUTE on DBMS_LOGMNR, or
- * an equivalent role).
+ * granted the version-appropriate LogMiner privileges and direct access to the dynamic views
+ * used by this provider. Oracle 11g does not support the {@code LOGMINING} system privilege.
  */
 @Component
 public class OracleCdcProvider implements CdcProvider {
@@ -59,6 +59,7 @@ public class OracleCdcProvider implements CdcProvider {
         boolean privileged = false;
         boolean supplementalMin = false;
         try (Connection c = open(ds)) {
+            int oracleMajorVersion = oracleMajorVersion(c);
             try {
                 logMode = scalar(c, "SELECT LOG_MODE FROM V$DATABASE");
                 String suppMin = scalar(c, "SELECT SUPPLEMENTAL_LOG_DATA_MIN FROM V$DATABASE");
@@ -84,10 +85,9 @@ public class OracleCdcProvider implements CdcProvider {
                             + "(or (ALL) COLUMNS for full update images).");
                 }
             } catch (Exception dictErr) {
-                messages.add("Cannot read V$DATABASE / redo dictionary. Grant LogMiner access to '"
-                        + ds.getUsername() + "': 'GRANT LOGMINING, SELECT ANY DICTIONARY TO "
-                        + safeIdent(ds.getUsername()) + ";' and 'GRANT EXECUTE ON DBMS_LOGMNR TO "
-                        + safeIdent(ds.getUsername()) + ";'.");
+                messages.add("Cannot read the Oracle redo dictionary. "
+                        + logMinerGrantGuidance(oracleMajorVersion, ds.getUsername())
+                        + " Oracle reported: " + rootMessage(dictErr));
             }
         } catch (Exception e) {
             throw ApiException.bad("CDC preflight failed: " + rootMessage(e));
@@ -451,6 +451,30 @@ public class OracleCdcProvider implements CdcProvider {
 
     private static String safeIdent(String s) {
         return s == null ? "<user>" : s.replaceAll("[^A-Za-z0-9_$#]", "");
+    }
+
+    private static int oracleMajorVersion(Connection connection) {
+        try { return connection.getMetaData().getDatabaseMajorVersion(); }
+        catch (Exception ignored) { return 0; }
+    }
+
+    static String logMinerGrantGuidance(int oracleMajorVersion, String username) {
+        String user = safeIdent(username);
+        StringBuilder sql = new StringBuilder("Ask an Oracle SYSDBA to run: ");
+        if (oracleMajorVersion >= 12) {
+            sql.append("GRANT LOGMINING TO ").append(user).append("; ");
+        } else if (oracleMajorVersion > 0) {
+            sql.append("Oracle ").append(oracleMajorVersion)
+                    .append("g does not support GRANT LOGMINING. ");
+        }
+        sql.append("GRANT SELECT ANY TRANSACTION TO ").append(user).append("; ")
+                .append("GRANT EXECUTE ON SYS.DBMS_LOGMNR TO ").append(user).append("; ")
+                .append("GRANT SELECT ON SYS.V_$DATABASE TO ").append(user).append("; ")
+                .append("GRANT SELECT ON SYS.V_$ARCHIVED_LOG TO ").append(user).append("; ")
+                .append("GRANT SELECT ON SYS.V_$LOG TO ").append(user).append("; ")
+                .append("GRANT SELECT ON SYS.V_$LOGFILE TO ").append(user).append("; ")
+                .append("GRANT SELECT ON SYS.V_$LOGMNR_CONTENTS TO ").append(user).append(";.");
+        return sql.toString();
     }
 
     private static String rootMessage(Throwable e) {

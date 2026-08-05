@@ -35,6 +35,12 @@ class DiscoveryMaskRecommendationTest {
         assertTrue(DiscoveryService.valueMatches("CREDIT_CARD", looseCardPattern, "4111111111111111"));
     }
 
+    @Test void ibanValueSignalRequiresMod97InsteadOfOnlyAnIbanShapedReference() {
+        Pattern ibanPattern = PiiPatterns.VALUE_HINTS.get("IBAN");
+        assertTrue(DiscoveryService.valueMatches("IBAN", ibanPattern, "GB82WEST12345698765432"));
+        assertFalse(DiscoveryService.valueMatches("IBAN", ibanPattern, "FT20250101000000001"));
+    }
+
     @Test void regulatedIdentifiersUseDedicatedMaskers() {
         assertEquals("IBAN", PiiPatterns.SUGGESTED.get("IBAN"));
         assertEquals("SWIFT_BIC", PiiPatterns.SUGGESTED.get("SWIFT_BIC"));

@@ -48,6 +48,12 @@ export type ProvisionForm = {
   maskingSeed: string;
   maxRows: string;
   batchSize: string;
+  fetchRows: string;
+  checkpointRows: string;
+  inFlightBatches: string;
+  nativeLoadMode: string;
+  oracleLoadProfile: string;
+  chunkRetryLimit: string;
   keyColumns: string;
   inPlaceChunkKey: string;
   exchange: boolean;
@@ -66,6 +72,12 @@ const emptyProvisionForm = (blueprint: DataSetDefinition): ProvisionForm => ({
   maskingSeed: '',
   maxRows: '',
   batchSize: '',
+  fetchRows: '2000',
+  checkpointRows: '100000',
+  inFlightBatches: '3',
+  nativeLoadMode: 'AUTO',
+  oracleLoadProfile: 'AUTO',
+  chunkRetryLimit: '3',
   keyColumns: '',
   inPlaceChunkKey: '',
   exchange: false,
@@ -109,6 +121,8 @@ export function RunPanel({
   const [saveDescription, setSaveDescription] = useState('');
   const [busyAction, setBusyAction] = useState<'launch' | 'save' | null>(null);
   const [activeSection, setActiveSection] = useState<RunPanelSection>(initialSection);
+  const selectedTarget = dataSources.find((source) => source.id === (blueprint.targetDataSourceId || blueprint.dataSourceId));
+  const oracleTarget = String(selectedTarget?.kind || '').toUpperCase() === 'ORACLE';
 
   const previewPlan = useMutation({
     mutationFn: () => {
@@ -246,6 +260,12 @@ export function RunPanel({
     if (keyColumns.length) spec.keyColumns = keyColumns;
     const batchSize = numberOrNull(form.batchSize) || 0;
     if (batchSize > 0) spec.batchSize = batchSize;
+    spec.fetchRows = numberOrNull(form.fetchRows) || 2000;
+    spec.checkpointRows = numberOrNull(form.checkpointRows) || 100000;
+    spec.inFlightBatches = numberOrNull(form.inFlightBatches) || 3;
+    spec.nativeLoadMode = form.nativeLoadMode || 'AUTO';
+    spec.oracleLoadProfile = form.oracleLoadProfile || 'AUTO';
+    spec.chunkRetryLimit = numberOrNull(form.chunkRetryLimit) || 3;
     if (inPlace && form.inPlaceChunkKey.trim()) spec.inPlaceChunkKey = form.inPlaceChunkKey.trim();
     if (form.exchange) {
       if (!form.exchangePartition.trim()) {
@@ -352,6 +372,12 @@ export function RunPanel({
       maskingSeed: inner.maskingSeed ? String(inner.maskingSeed) : '',
       maxRows: inner.maxDriverRows ? String(inner.maxDriverRows) : '',
       batchSize: inner.batchSize ? String(inner.batchSize) : '',
+      fetchRows: inner.fetchRows ? String(inner.fetchRows) : '2000',
+      checkpointRows: inner.checkpointRows ? String(inner.checkpointRows) : '100000',
+      inFlightBatches: inner.inFlightBatches ? String(inner.inFlightBatches) : '3',
+      nativeLoadMode: inner.nativeLoadMode ? String(inner.nativeLoadMode) : 'AUTO',
+      oracleLoadProfile: inner.oracleLoadProfile ? String(inner.oracleLoadProfile) : 'AUTO',
+      chunkRetryLimit: inner.chunkRetryLimit ? String(inner.chunkRetryLimit) : '3',
       keyColumns: Array.isArray(inner.keyColumns) ? (inner.keyColumns as string[]).join(', ') : '',
       inPlaceChunkKey: inner.inPlaceChunkKey ? String(inner.inPlaceChunkKey) : '',
       exchange: !!inner.exchangePartition,
@@ -526,6 +552,84 @@ export function RunPanel({
               onChange={(e) => setForm({ ...form, keyColumns: e.currentTarget.value })}
             />
           </SimpleGrid>
+          <details className="ds-scale-controls">
+            <summary>
+              <span>Enterprise scale controls</span>
+              <Text component="span" size="xs" c="dimmed">Bounded streaming, checkpoints, backpressure, and native loading</Text>
+            </summary>
+            <SimpleGrid cols={{ base: 1, sm: 2, lg: oracleTarget ? 3 : 5 }} mt="sm">
+              <NumberInput
+                label="Source fetch rows"
+                description="Rows requested per server cursor fetch."
+                min={100}
+                max={50000}
+                step={500}
+                value={form.fetchRows === '' ? '' : Number(form.fetchRows)}
+                disabled={!canConfigure}
+                onChange={(value) => setForm({ ...form, fetchRows: value === '' || value === null ? '' : String(value) })}
+              />
+              <NumberInput
+                label="Checkpoint rows"
+                description="Maximum rows committed per restartable chunk."
+                min={1}
+                max={1000000}
+                step={10000}
+                value={form.checkpointRows === '' ? '' : Number(form.checkpointRows)}
+                disabled={!canConfigure}
+                onChange={(value) => setForm({ ...form, checkpointRows: value === '' || value === null ? '' : String(value) })}
+              />
+              <NumberInput
+                label="Buffered chunks"
+                description="Bounded producer/consumer queue depth."
+                min={1}
+                max={16}
+                value={form.inFlightBatches === '' ? '' : Number(form.inFlightBatches)}
+                disabled={!canConfigure}
+                onChange={(value) => setForm({ ...form, inFlightBatches: value === '' || value === null ? '' : String(value) })}
+              />
+              <Select
+                label="Target loader"
+                description="Auto prefers a ready native bulk loader."
+                data={[
+                  { value: 'AUTO', label: 'Automatic (recommended)' },
+                  { value: 'JDBC', label: 'Portable JDBC' },
+                  { value: 'NATIVE', label: 'Require native loader' }
+                ]}
+                value={form.nativeLoadMode}
+                disabled={!canConfigure}
+                onChange={(value) => setForm({ ...form, nativeLoadMode: value || 'AUTO' })}
+              />
+              {oracleTarget ? (
+                <Select
+                  label="Oracle load profile"
+                  description="Govern redo, recovery, and SQL*Loader execution."
+                  data={[
+                    { value: 'AUTO', label: 'Governed automatic' },
+                    { value: 'DIRECT_RECOVERABLE', label: 'Direct path - recoverable' },
+                    { value: 'DIRECT_MINIMAL_REDO', label: 'Direct path - minimal redo' },
+                    { value: 'CONVENTIONAL_SAFE', label: 'Conventional - recoverable' }
+                  ]}
+                  value={form.oracleLoadProfile}
+                  disabled={!canConfigure || form.nativeLoadMode === 'JDBC'}
+                  onChange={(value) => setForm({ ...form, oracleLoadProfile: value || 'AUTO' })}
+                />
+              ) : null}
+              <NumberInput
+                label="Chunk retries"
+                description="Retries only the failed bounded chunk."
+                min={1}
+                max={10}
+                value={form.chunkRetryLimit === '' ? '' : Number(form.chunkRetryLimit)}
+                disabled={!canConfigure}
+                onChange={(value) => setForm({ ...form, chunkRetryLimit: value === '' || value === null ? '' : String(value) })}
+              />
+            </SimpleGrid>
+            {oracleTarget && form.oracleLoadProfile === 'DIRECT_MINIMAL_REDO' ? (
+              <Alert mt="sm" color="orange" icon={<IconAlertTriangle size={16} />}>
+                Minimal redo is fail-closed. The runtime must explicitly approve it and the recovery plan must include a post-load backup or reproducible rebuild.
+              </Alert>
+            ) : null}
+          </details>
           {inPlace ? (
             <Alert color="orange" icon={<IconAlertTriangle size={16} />}>
               <Group justify="space-between" align="flex-end" wrap="wrap">

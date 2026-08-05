@@ -3,7 +3,7 @@
 import { Fragment, useMemo, useState } from 'react';
 import { ActionIcon, Badge, Button, Checkbox, Drawer, Group, Modal, Paper, Select, SimpleGrid, Stack, Tabs, Text, TextInput, Tooltip } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
-import { IconEdit, IconLink, IconPlus, IconRefresh, IconShieldCheck, IconTrash, IconX } from '@tabler/icons-react';
+import { IconChevronDown, IconChevronRight, IconEdit, IconLink, IconPlus, IconRefresh, IconShieldCheck, IconTrash, IconX } from '@tabler/icons-react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 
 import { apiFetch, apiPatch, apiPost } from '@/lib/api';
@@ -41,6 +41,28 @@ const emptyRuleDraft: RuleDraft = {
   param2: ''
 };
 
+type StructuredLeafRule = {
+  selector: string;
+  function: string;
+  salt?: string | null;
+  param1?: string | null;
+  param2?: string | null;
+};
+
+type StructuredRuleConfig = {
+  format: string;
+  rules: StructuredLeafRule[];
+};
+
+type StructuredRuleEditor = {
+  parent: MaskingRule;
+  config: StructuredRuleConfig;
+  index: number;
+  functionName: string;
+  param1: string;
+  param2: string;
+};
+
 export function MaskingPoliciesPage() {
   const queryClient = useQueryClient();
   const { confirm, confirmElement } = useConfirm();
@@ -68,6 +90,9 @@ export function MaskingPoliciesPage() {
   const [mapSchema, setMapSchema] = useState('');
   const [mapContextDirty, setMapContextDirty] = useState(false);
   const [selectedFindingIds, setSelectedFindingIds] = useState<number[]>([]);
+  const [expandedStructuredRules, setExpandedStructuredRules] = useState<Set<number>>(() => new Set());
+  const [structuredEditor, setStructuredEditor] = useState<StructuredRuleEditor | null>(null);
+  const [structuredSaving, setStructuredSaving] = useState(false);
 
   const effectivePolicyId = selectedPolicyId;
   const selectedPolicy = policies.find((policy) => policy.id === effectivePolicyId) || null;
@@ -154,6 +179,53 @@ export function MaskingPoliciesPage() {
       queryClient.invalidateQueries({ queryKey: keys.policies.rules(effectivePolicyId) });
     } catch (error) {
       notifications.show({ color: 'red', title: 'Rule update failed', message: (error as Error).message });
+    }
+  };
+
+  const toggleStructuredRule = (ruleId: number) => {
+    setExpandedStructuredRules((current) => {
+      const next = new Set(current);
+      if (next.has(ruleId)) next.delete(ruleId);
+      else next.add(ruleId);
+      return next;
+    });
+  };
+
+  const openStructuredRuleEditor = (parent: MaskingRule, config: StructuredRuleConfig, index: number) => {
+    if (!canManage) return;
+    const leaf = config.rules[index];
+    setStructuredEditor({
+      parent,
+      config,
+      index,
+      functionName: leaf.function,
+      param1: leaf.param1 || '',
+      param2: leaf.param2 || ''
+    });
+  };
+
+  const applyStructuredRule = async () => {
+    if (!canManage || !structuredEditor) return;
+    setStructuredSaving(true);
+    const { parent, config, index, functionName, param1, param2 } = structuredEditor;
+    const nextRules = config.rules.map((leaf, leafIndex) => leafIndex === index
+      ? { ...leaf, function: functionName, param1: param1 || null, param2: param2 || null }
+      : leaf);
+    try {
+      await apiPatch<MaskingRule>(`/api/policies/rules/${parent.id}`, {
+        structuredConfig: JSON.stringify({ ...config, rules: nextRules })
+      });
+      notifications.show({
+        color: 'green',
+        title: 'Structured rule applied',
+        message: `${structuredLeafLabel(nextRules[index].selector)} now uses ${functionName}.`
+      });
+      setStructuredEditor(null);
+      await queryClient.invalidateQueries({ queryKey: keys.policies.rules(effectivePolicyId) });
+    } catch (error) {
+      notifications.show({ color: 'red', title: 'Structured rule update failed', message: (error as Error).message });
+    } finally {
+      setStructuredSaving(false);
     }
   };
 
@@ -450,22 +522,35 @@ export function MaskingPoliciesPage() {
                         </tr>
                       </thead>
                       <tbody>
-                        {rules.map((rule) => (
-                          <Fragment key={rule.id}>
+                        {rules.map((rule) => {
+                          const structured = parseStructuredRuleConfig(rule.structuredConfig);
+                          const structuredOpen = expandedStructuredRules.has(rule.id);
+                          return <Fragment key={rule.id}>
                             <tr>
                               <td>
                                 <Text fw={760}>{rule.columnName}</Text>
                                 <Text size="xs" c="dimmed" className="masking-mono-line">
                                   {rule.schemaName ? `${rule.schemaName}.` : ''}{rule.tableName}
                                 </Text>
+                                {structured ? <Button
+                                  mt={5}
+                                  size="compact-xs"
+                                  variant="subtle"
+                                  leftSection={structuredOpen ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
+                                  onClick={() => toggleStructuredRule(rule.id)}
+                                >
+                                  {structured.rules.length} {structured.format} field{structured.rules.length === 1 ? '' : 's'}
+                                </Button> : null}
                               </td>
                               <td>
-                                <Select size="xs" data={functions} searchable value={rule.function} disabled={!canManage} onChange={(value) => {
+                                {structured ? <Badge variant="light" color="teal">Path-aware {structured.format}</Badge> : <Select size="xs" data={functions} searchable value={rule.function} disabled={!canManage} onChange={(value) => {
                                   if (canManage && value) void patchRule(rule, { function: value, param1: null, param2: null });
-                                }} />
+                                }} />}
                               </td>
                               <td>
-                                {isLookupOptionsFunction(rule.function) ? (
+                                {structured ? (
+                                  <Text size="xs" c="dimmed">Configured per logical field</Text>
+                                ) : isLookupOptionsFunction(rule.function) ? (
                                   <Text size="xs" c="dimmed">Configured below</Text>
                                 ) : canManage ? (
                                   <ParamControl functionName={rule.function} index={1} value={rule.param1 || ''} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} onChange={(value) => void patchRule(rule, { param1: value || null })} />
@@ -474,7 +559,9 @@ export function MaskingPoliciesPage() {
                                 )}
                               </td>
                               <td>
-                                {isLookupOptionsFunction(rule.function) ? (
+                                {structured ? (
+                                  <Text size="xs" c="dimmed">Expand to review and apply</Text>
+                                ) : isLookupOptionsFunction(rule.function) ? (
                                   <Text size="xs" c="dimmed">Optim-style source/hash/options</Text>
                                 ) : canManage ? (
                                   <ParamControl functionName={rule.function} index={2} value={rule.param2 || ''} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} onChange={(value) => void patchRule(rule, { param2: value || null })} />
@@ -492,7 +579,7 @@ export function MaskingPoliciesPage() {
                                 ) : null}
                               </td>
                             </tr>
-                            {isLookupOptionsFunction(rule.function) ? (
+                            {!structured && isLookupOptionsFunction(rule.function) ? (
                               <tr>
                                 <td colSpan={5}>
                                   <LookupOptionsBuilder
@@ -506,8 +593,35 @@ export function MaskingPoliciesPage() {
                                 </td>
                               </tr>
                             ) : null}
+                            {structured && structuredOpen ? (
+                              <tr className="masking-structured-rule-detail">
+                                <td colSpan={5}>
+                                  <div className="masking-structured-rule-head">
+                                    <div>
+                                      <Text fw={780}>Logical fields inside {rule.columnName}</Text>
+                                      <Text size="xs" c="dimmed">Each selector is compiled into this physical column rule and runs during preview, provisioning, and in-place masking.</Text>
+                                    </div>
+                                    <Badge variant="light" color="teal">{structured.format} · {structured.rules.length} rules</Badge>
+                                  </div>
+                                  <div className="masking-structured-rule-list">
+                                    {structured.rules.map((leaf, index) => <div className="masking-structured-rule-row" key={`${rule.id}-${leaf.selector}`}>
+                                      <div>
+                                        <Text size="sm" fw={740}>{structuredLeafLabel(leaf.selector)}</Text>
+                                        <Text size="xs" c="dimmed" className="masking-mono-line" title={leaf.selector}>{leaf.selector}</Text>
+                                      </div>
+                                      <Badge size="sm" variant="light" color="blue">{structuredPiiType(leaf)}</Badge>
+                                      <div>
+                                        <Text size="sm" fw={720}>{leaf.function}</Text>
+                                        <Text size="xs" c="dimmed">{[leaf.param1, leaf.param2].filter(Boolean).join(' / ') || 'Default parameters'}</Text>
+                                      </div>
+                                      {canManage ? <Button size="compact-sm" variant="light" leftSection={<IconEdit size={14} />} onClick={() => openStructuredRuleEditor(rule, structured, index)}>Apply rule</Button> : null}
+                                    </div>)}
+                                  </div>
+                                </td>
+                              </tr>
+                            ) : null}
                           </Fragment>
-                        ))}
+                        })}
                         {!rules.length ? (
                           <tr>
                             <td colSpan={5}>
@@ -584,6 +698,137 @@ export function MaskingPoliciesPage() {
           )}
         </Paper>
       </Modal>
+
+      <Drawer
+        opened={Boolean(structuredEditor)}
+        onClose={() => setStructuredEditor(null)}
+        position="right"
+        size="lg"
+        zIndex={500}
+        title={structuredEditor ? `Apply rule to ${structuredLeafLabel(structuredEditor.config.rules[structuredEditor.index].selector)}` : 'Apply structured rule'}
+      >
+        {structuredEditor ? (() => {
+          const leaf = structuredEditor.config.rules[structuredEditor.index];
+          const piiType = structuredPiiType(leaf);
+          return (
+            <Stack gap="md">
+              <Paper className="masking-structured-editor-context" p="md">
+                <Group justify="space-between" align="flex-start">
+                  <div>
+                    <Text size="xs" tt="uppercase" fw={800} c="dimmed">Physical column</Text>
+                    <Text fw={780}>{structuredEditor.parent.tableName}.{structuredEditor.parent.columnName}</Text>
+                  </div>
+                  <Badge variant="light" color="teal">{structuredEditor.config.format}</Badge>
+                </Group>
+                <Text mt="sm" size="xs" tt="uppercase" fw={800} c="dimmed">Logical selector</Text>
+                <Text className="masking-mono-line" title={leaf.selector}>{leaf.selector}</Text>
+                <Badge mt="sm" variant="light" color="blue">{piiType}</Badge>
+              </Paper>
+
+              <Select
+                label="Masking function"
+                description="Applied only to this logical field inside the structured value."
+                data={functions}
+                searchable
+                value={structuredEditor.functionName}
+                onChange={(value) => {
+                  if (!value) return;
+                  const defaults = defaultMaskParamsForMap(value, piiType);
+                  setStructuredEditor((current) => current ? {
+                    ...current,
+                    functionName: value,
+                    param1: defaults.param1 || '',
+                    param2: defaults.param2 || ''
+                  } : null);
+                }}
+              />
+
+              {isLookupOptionsFunction(structuredEditor.functionName) ? (
+                <LookupOptionsBuilder
+                  functionName={structuredEditor.functionName}
+                  param1={structuredEditor.param1}
+                  param2={structuredEditor.param2}
+                  onParam1Change={(value) => setStructuredEditor((current) => current ? { ...current, param1: value } : null)}
+                  onParam2Change={(value) => setStructuredEditor((current) => current ? { ...current, param2: value } : null)}
+                  lookupReferences={lookupReferences}
+                />
+              ) : (
+                <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
+                  <ParamControl
+                    functionName={structuredEditor.functionName}
+                    index={1}
+                    value={structuredEditor.param1}
+                    scripts={scripts}
+                    valueLists={valueLists}
+                    lookupReferences={lookupReferences}
+                    onChange={(value) => setStructuredEditor((current) => current ? { ...current, param1: value } : null)}
+                  />
+                  <ParamControl
+                    functionName={structuredEditor.functionName}
+                    index={2}
+                    value={structuredEditor.param2}
+                    scripts={scripts}
+                    valueLists={valueLists}
+                    lookupReferences={lookupReferences}
+                    onChange={(value) => setStructuredEditor((current) => current ? { ...current, param2: value } : null)}
+                  />
+                </SimpleGrid>
+              )}
+
+              <Text size="sm" c="dimmed">
+                Saving recompiles the parent structured-column rule. Preview, provisioning, and in-place masking use this exact leaf configuration.
+              </Text>
+              <Group justify="flex-end">
+                <Button variant="default" onClick={() => setStructuredEditor(null)}>Discard</Button>
+                <Button loading={structuredSaving} disabled={!structuredEditor.functionName} onClick={() => void applyStructuredRule()}>
+                  Apply rule
+                </Button>
+              </Group>
+            </Stack>
+          );
+        })() : null}
+      </Drawer>
     </main>
   );
+}
+
+function parseStructuredRuleConfig(value?: string | null): StructuredRuleConfig | null {
+  if (!value?.trim()) return null;
+  try {
+    const parsed = JSON.parse(value) as { format?: unknown; rules?: unknown };
+    if (!Array.isArray(parsed.rules)) return null;
+    const rules = parsed.rules.flatMap((candidate) => {
+      if (!candidate || typeof candidate !== 'object') return [];
+      const source = candidate as Record<string, unknown>;
+      const selector = typeof source.selector === 'string' ? source.selector.trim() : '';
+      const functionName = typeof source.function === 'string' ? source.function.trim().toUpperCase() : '';
+      if (!selector || !functionName) return [];
+      return [{
+        selector,
+        function: functionName,
+        salt: typeof source.salt === 'string' ? source.salt : null,
+        param1: typeof source.param1 === 'string' ? source.param1 : null,
+        param2: typeof source.param2 === 'string' ? source.param2 : null
+      } satisfies StructuredLeafRule];
+    });
+    if (!rules.length) return null;
+    return {
+      format: typeof parsed.format === 'string' && parsed.format.trim() ? parsed.format.trim().toUpperCase() : 'TEMENOS',
+      rules
+    };
+  } catch {
+    return null;
+  }
+}
+
+function structuredLeafLabel(selector: string) {
+  const normalized = selector.replace(/\[\*\]/g, '').replace(/\[\d+\]/g, '');
+  const parts = normalized.split(/[./]/).filter(Boolean);
+  return parts[parts.length - 1] || selector;
+}
+
+function structuredPiiType(leaf: StructuredLeafRule) {
+  const salt = leaf.salt?.trim() || '';
+  if (salt.toLowerCase().startsWith('pii.')) return salt.slice(4).replace(/[^a-z0-9]+/gi, '_').toUpperCase();
+  return leaf.function;
 }

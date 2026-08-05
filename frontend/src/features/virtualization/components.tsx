@@ -323,12 +323,14 @@ export function CaptureDrawer({
   opened,
   onClose,
   dataSources,
+  zfs,
   onSubmit,
   submitting
 }: {
   opened: boolean;
   onClose: () => void;
   dataSources: DataSource[];
+  zfs?: VirtZfs;
   onSubmit: (body: { dataSourceId: number; schemaName?: string; name?: string; note?: string; provider?: string }) => void;
   submitting: boolean;
 }) {
@@ -398,19 +400,32 @@ export function CaptureDrawer({
         <TextInput label="Note" placeholder="e.g. before Q3 load" value={note} onChange={(event) => setNote(event.currentTarget.value)} />
         <Select
           label="Provider"
-          description="Pool = dedup chunk store · Container = Docker image clone"
+          description="Choose the physical storage path used for this snapshot."
           data={[
-            { value: 'POOL', label: 'Storage pool (dedup)' },
+            { value: 'POOL', label: 'Storage pool (logical dedup)' },
+            { value: 'ZFS', label: 'ZFS copy-on-write (real thin clone)' },
             { value: 'CONTAINER', label: 'Container image' }
           ]}
           value={provider}
           onChange={(value) => setProvider(value || 'POOL')}
         />
+        {provider === 'ZFS' ? (
+          <Alert color={zfs?.available ? 'green' : 'yellow'} title={zfs?.available ? 'ZFS engine ready' : 'ZFS engine required'}>
+            {zfs?.available
+              ? `Snapshots and writable clones use block-level copy-on-write on ${zfs.pool || 'the configured ZFS pool'}.`
+              : 'Configure a Linux OpenZFS engine over SSH and run Test engine first. This path does not fall back to H2.'}
+          </Alert>
+        ) : null}
+        {provider === 'POOL' ? (
+          <Text size="xs" c="dimmed">
+            Logical chunk-store snapshots are portable and deduplicated, but they are not storage-level copy-on-write clones.
+          </Text>
+        ) : null}
         <Group justify="flex-end">
           <Button variant="default" onClick={onClose}>
             Cancel
           </Button>
-          <Button onClick={submit} loading={submitting} disabled={!dataSourceId}>
+          <Button onClick={submit} loading={submitting} disabled={!dataSourceId || (provider === 'ZFS' && !zfs?.available)}>
             Capture
           </Button>
         </Group>

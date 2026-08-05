@@ -3,6 +3,7 @@ package io.forgetdm.discovery;
 import io.forgetdm.audit.AuditService;
 import io.forgetdm.common.ApiException;
 import io.forgetdm.config.ForgeProps;
+import io.forgetdm.core.mask.StructuredMaskingCodec;
 import io.forgetdm.core.util.PiiPatterns;
 import io.forgetdm.datasource.ConnectionFactory;
 import io.forgetdm.datasource.DataSourceEntity;
@@ -18,6 +19,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import java.io.Reader;
 import java.sql.*;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -35,6 +37,10 @@ import java.util.regex.Pattern;
 @Service
 public class DiscoveryService {
     private static final ConcurrentMap<String, ReentrantLock> SCAN_SCOPE_LOCKS = new ConcurrentHashMap<>();
+    private static final int MAX_SAMPLE_CELL_CHARS = 262_144;
+    private static final Set<String> HOMOGENEOUS_LEAF_MASKS = Set.of(
+            "PHONE", "EMAIL", "SSN", "CREDIT_CARD", "IBAN", "SWIFT_BIC", "BANK_ACCOUNT",
+            "ROUTING", "IP_ADDRESS", "MAC_ADDRESS");
 
     /**
      * A scope rejection is intentionally distinct from a connection or scan failure.  Callers can
@@ -141,13 +147,14 @@ public class DiscoveryService {
             scanProgress.schemaResolved(schema);
             // Preserve human decisions across re-scans: keep APPROVED / REJECTED / manual classifications,
             // refresh only the machine SUGGESTED ones. (A re-scan must not wipe an analyst's review work.)
-            List<ClassificationEntity> existing = classifications.findByDataSourceIdAndSchemaName(dataSourceId, schema);
+            List<ClassificationEntity> existing = upgradeStructuredRows(
+                    classifications.findByDataSourceIdAndSchemaName(dataSourceId, schema));
             Set<String> locked = new HashSet<>();
             Map<String, ClassificationEntity> refreshable = new LinkedHashMap<>();
             for (ClassificationEntity e : existing) {
                 boolean tableInScope = selectedTableKeys.isEmpty()
                         || selectedTableKeys.contains(normalizeName(e.getTableName()));
-                boolean typeInScope = selected.isEmpty() || selected.contains(normalizeType(e.getPiiType()));
+                boolean typeInScope = classificationMatchesTypes(e, selected);
                 if (!tableInScope) continue;
                 // A classification is unique per physical column. If a narrower profile excludes the
                 // existing type, preserve and lock that column instead of inserting a second type into
@@ -190,20 +197,36 @@ public class DiscoveryService {
                         e.setTableName(table);
                         e.setColumnName(col.getKey());
                         e.setDataType(col.getValue());
-                        e.setPiiType(scored.piiType);
+                        String priorStatus = e.getStatus();
+                        String priorStructuredReview = e.getStructuredReview();
+                        boolean structuredFinding = scored.contentFormat != null && !scored.contentFormat.isBlank();
+                        e.setPiiType(structuredFinding ? "STRUCTURED_DATA" : scored.piiType);
                         e.setConfidence(Math.round(scored.confidence * 100.0) / 100.0);
                         // Never assign a masker that is incompatible with the column's data type
                         // (e.g. a name/text function on a BIGINT or a DATE column).
-                        String fn = typeSafeFunction(suggested.getOrDefault(scored.piiType, "FORMAT_PRESERVE"), col.getValue());
+                        String fn = structuredFinding ? "FORMAT_PRESERVE"
+                                : typeSafeFunction(suggested.getOrDefault(scored.piiType, "FORMAT_PRESERVE"), col.getValue());
                         e.setSuggestedFunction(fn);
-                        e.setSuggestedParam1(defaultParam1(fn, scored.piiType));
-                        e.setSuggestedParam2(defaultParam2(fn, scored.piiType));
+                        e.setSuggestedParam1(structuredFinding ? null : defaultParam1(fn, scored.piiType));
+                        e.setSuggestedParam2(structuredFinding ? null : defaultParam2(fn, scored.piiType));
                         e.setSampleValue(scored.sample);
-                        e.setStatus("SUGGESTED");
+                        e.setContentFormat(scored.contentFormat);
+                        e.setLogicalPaths(scored.logicalPaths);
+                        e.setPathReviewRequired(scored.pathReviewRequired);
+                        if (structuredFinding) {
+                            List<StructuredReviewCodec.Field> fields = structuredReviewFromEvidence(
+                                    scored.logicalPaths, scored.confidence, scored.sample, priorStatus,
+                                    priorStructuredReview, suggested);
+                            e.setStructuredReview(StructuredReviewCodec.encode(fields));
+                            e.setStatus(aggregateStructuredStatus(fields));
+                        } else {
+                            e.setStructuredReview(null);
+                            e.setStatus("SUGGESTED");
+                        }
                         e.setDiscoveredAt(java.time.Instant.now());
                         found.add(classifications.save(e));
                         tableFindings++;
-                        scanProgress.findingDiscovered(table, col.getKey(), scored.piiType);
+                        scanProgress.findingDiscovered(table, col.getKey(), e.getPiiType());
                     }
                     scanProgress.columnScanned(table, col.getKey(), scannedColumns, colTypes.size());
                 }
@@ -360,19 +383,208 @@ public class DiscoveryService {
         }
         if (ids == null || ids.isEmpty()) return 0;
         List<Long> uniqueIds = ids.stream().filter(Objects::nonNull).distinct().limit(10_000).toList();
-        List<ClassificationEntity> rows = classifications.findAllById(uniqueIds);
+        List<ClassificationEntity> rows = upgradeStructuredRows(classifications.findAllById(uniqueIds));
         assertClassificationSources(rows);
-        rows.forEach(row -> row.setStatus(normalizedStatus));
+        rows.forEach(row -> applyClassificationStatus(row, normalizedStatus, Set.of()));
         classifications.saveAll(rows);
         audit.log("system", "CLASSIFICATIONS_BULK_UPDATED",
                 "status=" + normalizedStatus + " requested=" + uniqueIds.size() + " updated=" + rows.size());
         return rows.size();
     }
 
-    private record Scored(String piiType, double confidence, String sample) {}
+    private record Scored(String piiType, double confidence, String sample, String contentFormat,
+                          String logicalPaths, boolean pathReviewRequired) {
+        private Scored(String piiType, double confidence, String sample) {
+            this(piiType, confidence, sample, null, null, false);
+        }
+    }
 
     private Scored classify(Connection c, String schema, String table, String column, String typeName,
                             Map<String, Pattern> nameHints, Map<String, Pattern> valueHints) {
+        List<String> samples = sample(c, schema, table, column, props.getDiscovery().getSampleRows());
+        List<StructuredValueInspector.Inspection> inspections = samples.stream()
+                .map(StructuredValueInspector::inspect).toList();
+        boolean structured = inspections.stream()
+                .anyMatch(inspection -> inspection.format() != StructuredValueInspector.Format.SCALAR);
+        if (!structured) return classifyLegacy(c, schema, table, column, typeName, nameHints, valueHints, samples);
+
+        String category = typeCategory(typeName);
+        boolean valueSignalAllowed = !"NUMERIC".equals(category)
+                && !"BOOLEAN".equals(category) && !"BINARY".equals(category);
+        String physicalSemanticType = structuredPhysicalType(column);
+        if (physicalSemanticType == null) {
+            for (Map.Entry<String, Pattern> hint : nameHints.entrySet()) {
+                if (hint.getValue().matcher(column).find()) {
+                    physicalSemanticType = hint.getKey();
+                    break;
+                }
+            }
+        }
+        Set<String> physicalNameTypes = physicalSemanticType == null
+                ? Set.of() : Set.of(physicalSemanticType);
+        boolean metadataOnlyColumn = structuredMetadataColumn(column) && physicalSemanticType == null;
+
+        Map<String, Set<Integer>> logicalNameRows = new LinkedHashMap<>();
+        Map<String, Set<Integer>> valueRows = new LinkedHashMap<>();
+        Map<String, LinkedHashSet<String>> pathsByType = new LinkedHashMap<>();
+        Map<String, String> sampleByType = new LinkedHashMap<>();
+        StructuredValueInspector.Format format = StructuredValueInspector.Format.SCALAR;
+        int populatedRows = 0;
+        for (int rowIndex = 0; rowIndex < samples.size(); rowIndex++) {
+            String raw = samples.get(rowIndex);
+            StructuredValueInspector.Inspection inspection = inspections.get(rowIndex);
+            if (inspection.format() != StructuredValueInspector.Format.SCALAR) format = inspection.format();
+            if (raw == null || raw.isBlank()) continue;
+            populatedRows++;
+            for (StructuredValueInspector.Leaf leaf : inspection.leaves()) {
+                if (leaf.value() == null || leaf.value().isBlank()) continue;
+                String logicalName = leaf.semanticName() == null ? pathName(leaf.path()) : leaf.semanticName();
+                Set<String> logicalSignals = new LinkedHashSet<>();
+                if (physicalSemanticType != null) {
+                    logicalSignals.add(physicalSemanticType);
+                    logicalNameRows.computeIfAbsent(physicalSemanticType, ignored -> new LinkedHashSet<>()).add(rowIndex);
+                    addPathEvidence(pathsByType, physicalSemanticType, leaf.path());
+                    sampleByType.putIfAbsent(physicalSemanticType, leaf.value());
+                }
+                String logicalType = preciseStructuredType(logicalName, nameHints);
+                if (logicalType != null) {
+                    logicalSignals.add(logicalType);
+                    logicalNameRows.computeIfAbsent(logicalType, ignored -> new LinkedHashSet<>()).add(rowIndex);
+                    addPathEvidence(pathsByType, logicalType, leaf.path());
+                    sampleByType.putIfAbsent(logicalType, leaf.value());
+                }
+                // A named Temenos key/XML element is stronger than a coincidental value shape.
+                // Metadata collections such as ID.TYPE are not PII merely because a code resembles a BIC.
+                if (!valueSignalAllowed || metadataOnlyColumn || !logicalSignals.isEmpty()
+                        || leaf.semanticName() != null) continue;
+                for (Map.Entry<String, Pattern> hint : valueHints.entrySet()) {
+                    if (valueMatches(hint.getKey(), hint.getValue(), leaf.value().trim(), logicalName,
+                            nameHints.get(hint.getKey()))) {
+                        valueRows.computeIfAbsent(hint.getKey(), ignored -> new LinkedHashSet<>()).add(rowIndex);
+                        addPathEvidence(pathsByType, hint.getKey(), leaf.path());
+                        sampleByType.putIfAbsent(hint.getKey(), leaf.value());
+                    }
+                }
+            }
+        }
+
+        int denominator = Math.max(1, populatedRows);
+        Set<String> candidates = new LinkedHashSet<>();
+        candidates.addAll(physicalNameTypes);
+        candidates.addAll(logicalNameRows.keySet());
+        candidates.addAll(valueRows.keySet());
+        String piiType = null;
+        double confidence = 0;
+        for (String candidate : candidates) {
+            double nameScore = physicalNameTypes.contains(candidate) ? 1.0
+                    : logicalNameRows.getOrDefault(candidate, Set.of()).size() / (double) denominator;
+            if (nameScore < 0.6) nameScore = 0;
+            double valueScore = valueRows.getOrDefault(candidate, Set.of()).size() / (double) denominator;
+            if (valueScore < 0.6) valueScore = 0;
+            double score;
+            if (nameScore > 0 && valueScore > 0) score = 0.6 * nameScore + 0.4 * valueScore;
+            else if (nameScore > 0) score = 0.6 * nameScore;
+            // In a structured payload, an incidental value must not outrank an explicit
+            // element/key name. Value-only evidence still creates a reviewable finding.
+            else if (valueScore > 0) score = 0.35 + 0.2 * valueScore;
+            else continue;
+            if (score > confidence) {
+                piiType = candidate;
+                confidence = score;
+            }
+        }
+        if (piiType == null) return null;
+
+        String sampleShown = sampleByType.get(piiType);
+        if (sampleShown == null) {
+            sampleShown = inspections.stream().flatMap(i -> i.leaves().stream())
+                    .map(StructuredValueInspector.Leaf::value).filter(Objects::nonNull).findFirst().orElse(null);
+        }
+        Set<String> observedTypes = new LinkedHashSet<>(pathsByType.keySet());
+        boolean pathReviewRequired = format == StructuredValueInspector.Format.XML
+                || observedTypes.size() > 1 || !HOMOGENEOUS_LEAF_MASKS.contains(piiType);
+        return new Scored(piiType, Math.min(confidence, 0.99), redactSample(truncate(sampleShown)),
+                format.name(), encodePathEvidence(pathsByType, inspections, piiType), pathReviewRequired);
+    }
+
+    private static String pathName(String path) {
+        if (path == null || path.equals("$")) return null;
+        String tail = path.substring(path.lastIndexOf('/') + 1).replaceAll("\\[\\d+\\]", "");
+        if (tail.startsWith("@")) tail = tail.substring(1);
+        return StructuredValueInspector.semanticAlias(tail);
+    }
+
+    /** Resolve one precise semantic type per structured leaf before considering broad/custom patterns. */
+    private static String preciseStructuredType(String logicalName, Map<String, Pattern> nameHints) {
+        if (logicalName == null || logicalName.isBlank()) return null;
+        String normalized = StructuredValueInspector.semanticAlias(logicalName);
+        String exact = switch (normalized == null ? "" : normalized) {
+            case "first_name", "fname", "given_name" -> "FIRST_NAME";
+            case "last_name", "lname", "surname", "family_name" -> "LAST_NAME";
+            case "name", "full_name", "customer_name", "party_name" -> "FULL_NAME";
+            case "phone", "phone_number", "mobile", "mobile_number", "telephone" -> "PHONE";
+            case "email", "email_address" -> "EMAIL";
+            case "account_number", "account_no", "account_num", "acct_no", "acct_num", "bank_account" -> "BANK_ACCOUNT";
+            case "ccn", "card_number", "card_no", "credit_card", "pan" -> "CREDIT_CARD";
+            case "national_id", "national_identifier", "tax_id", "tin" -> "TAX_ID";
+            case "address", "full_address", "mailing_address", "billing_address", "shipping_address" -> "FULL_ADDRESS";
+            case "address_line", "street", "street_address" -> "ADDRESS";
+            case "dob", "date_of_birth", "birth_date", "birthdate" -> "DOB";
+            case "iban" -> "IBAN";
+            case "swift", "bic", "swift_bic" -> "SWIFT_BIC";
+            case "routing", "routing_number", "aba", "sort_code", "ifsc" -> "ROUTING";
+            default -> null;
+        };
+        if (exact != null && nameHints.containsKey(exact)) return exact;
+
+        // Newly added custom patterns are later in the effective map, so evaluate them first.
+        List<Map.Entry<String, Pattern>> candidates = new ArrayList<>(nameHints.entrySet());
+        for (int i = candidates.size() - 1; i >= 0; i--) {
+            Map.Entry<String, Pattern> candidate = candidates.get(i);
+            if (candidate.getValue().matcher(logicalName).find()) return candidate.getKey();
+        }
+        return null;
+    }
+
+    private static String structuredPhysicalType(String column) {
+        String normalized = normalizeName(column).replace('.', '_');
+        if (normalized.matches("(^|.*_)(mv_)?id_(no|number|numbers)$")) return "PERSON_ID";
+        return null;
+    }
+
+    private static boolean structuredMetadataColumn(String column) {
+        String normalized = normalizeName(column).replace('.', '_');
+        return normalized.matches(".*_(type|types|class|classes|status|statuses|flag|flags)$");
+    }
+
+    private static void addPathEvidence(Map<String, LinkedHashSet<String>> evidence, String type, String path) {
+        if (path != null && !path.equals("$"))
+            evidence.computeIfAbsent(type, ignored -> new LinkedHashSet<>()).add(path);
+    }
+
+    private static String encodePathEvidence(Map<String, LinkedHashSet<String>> evidence,
+                                             List<StructuredValueInspector.Inspection> inspections,
+                                             String selectedType) {
+        LinkedHashSet<String> tokens = new LinkedHashSet<>();
+        evidence.forEach((type, paths) -> paths.forEach(path -> tokens.add(path + " [" + type + "]")));
+        if (tokens.isEmpty()) {
+            inspections.stream().flatMap(i -> i.leaves().stream()).map(StructuredValueInspector.Leaf::path)
+                    .filter(path -> !"$".equals(path)).limit(12)
+                    .forEach(path -> tokens.add(path + " [" + selectedType + "]"));
+        }
+        StringBuilder out = new StringBuilder();
+        int count = 0;
+        for (String token : tokens) {
+            if (count++ >= 16 || out.length() + token.length() > 3_900) break;
+            if (out.length() > 0) out.append("; ");
+            out.append(token);
+        }
+        return out.isEmpty() ? null : out.toString();
+    }
+
+    private Scored classifyLegacy(Connection c, String schema, String table, String column, String typeName,
+                                  Map<String, Pattern> nameHints, Map<String, Pattern> valueHints,
+                                  List<String> sample) {
         String category = typeCategory(typeName);
         // 1) name signal
         String best = null; double nameScore = 0;
@@ -383,7 +595,6 @@ public class DiscoveryService {
         //    Skip value matching for NUMERIC/BOOLEAN columns: numbers rendered as strings match too many
         //    patterns (a 9-digit BIGINT id is not an SSN). For these, PII must be name-indicated, which also
         //    prevents suggesting a name/format masker for a key/amount column.
-        List<String> sample = sample(c, schema, table, column, props.getDiscovery().getSampleRows());
         String bestValueType = null; double valueScore = 0;
         boolean valueSignalAllowed = !"NUMERIC".equals(category) && !"BOOLEAN".equals(category) && !"BINARY".equals(category);
         if (valueSignalAllowed && !sample.isEmpty()) {
@@ -420,6 +631,7 @@ public class DiscoveryService {
     static boolean valueMatches(String piiType, Pattern configuredPattern, String value,
                                 String columnName, Pattern configuredNamePattern) {
         if ("CREDIT_CARD".equals(normalizeType(piiType))) return PiiPatterns.looksLikeCard(value);
+        if ("IBAN".equals(normalizeType(piiType))) return PiiPatterns.looksLikeIban(value);
         // A date-shaped value cannot distinguish a DOB from an effective, expiration, posting, or audit date.
         // Require the effective (built-in or custom) DOB name pattern as semantic evidence.
         if ("DOB".equals(normalizeType(piiType))) {
@@ -434,10 +646,33 @@ public class DiscoveryService {
         try (Statement st = c.createStatement()) {
             st.setMaxRows(rows);
             try (ResultSet rs = st.executeQuery("SELECT " + quote(column) + " FROM " + q(schema, table))) {
-                while (rs.next()) out.add(rs.getString(1));
+                while (rs.next()) out.add(readCellBounded(rs));
             }
         } catch (Exception ignored) { /* non-text or unreadable columns are simply skipped */ }
         return out;
+    }
+
+    private static String readCellBounded(ResultSet rs) throws SQLException {
+        Reader reader = null;
+        try {
+            reader = rs.getCharacterStream(1);
+            if (reader == null) return null;
+            StringBuilder out = new StringBuilder(Math.min(4_096, MAX_SAMPLE_CELL_CHARS));
+            char[] buffer = new char[4_096];
+            int read;
+            while (out.length() < MAX_SAMPLE_CELL_CHARS
+                    && (read = reader.read(buffer, 0,
+                    Math.min(buffer.length, MAX_SAMPLE_CELL_CHARS - out.length()))) >= 0) {
+                out.append(buffer, 0, read);
+            }
+            return out.toString();
+        } catch (java.io.IOException | SQLException streamFailure) {
+            String value = rs.getString(1);
+            return value == null || value.length() <= MAX_SAMPLE_CELL_CHARS
+                    ? value : value.substring(0, MAX_SAMPLE_CELL_CHARS);
+        } finally {
+            if (reader != null) try { reader.close(); } catch (Exception ignored) { }
+        }
     }
 
     @Transactional
@@ -456,12 +691,26 @@ public class DiscoveryService {
         ClassificationEntity e = classifications.findById(id)
                 .orElseThrow(() -> ApiException.notFound("Classification " + id + " not found"));
         dataSources.get(e.getDataSourceId());
+        upgradeStructuredRows(List.of(e));
+        List<StructuredReviewCodec.Field> structuredFields = StructuredReviewCodec.decode(e.getStructuredReview());
         if (status != null) {
-            if (!status.equals("APPROVED") && !status.equals("REJECTED") && !status.equals("SUGGESTED"))
-                throw ApiException.bad("Status must be APPROVED, REJECTED or SUGGESTED");
-            e.setStatus(status);
+            validateClassificationStatus(status);
+            if (structuredFields.isEmpty()) {
+                e.setStatus(status);
+            } else {
+                structuredFields = structuredFields.stream()
+                        .map(field -> field.withDecision(status, null,
+                                field.suggestedParam1(), field.suggestedParam2()))
+                        .toList();
+                e.setStructuredReview(StructuredReviewCodec.encode(structuredFields));
+                e.setStatus(aggregateStructuredStatus(structuredFields));
+            }
         }
         if (suggestedFunction != null && !suggestedFunction.isBlank()) {
+            if (!structuredFields.isEmpty()) {
+                throw ApiException.bad("Configure masking on each logical field inside "
+                        + e.getTableName() + "." + e.getColumnName() + "; the structured parent has no masking function.");
+            }
             String fn = suggestedFunction.trim().toUpperCase();
             try { io.forgetdm.core.mask.MaskFunction.valueOf(fn); }
             catch (Exception ex) { throw ApiException.bad("Unknown masking function: " + suggestedFunction); }
@@ -481,6 +730,55 @@ public class DiscoveryService {
         return classifications.save(e);
     }
 
+    @Transactional
+    public ClassificationEntity updateStructuredField(Long id, String selector, String status,
+                                                       String suggestedFunction, String suggestedParam1,
+                                                       String suggestedParam2) {
+        ClassificationEntity e = classifications.findById(id)
+                .orElseThrow(() -> ApiException.notFound("Classification " + id + " not found"));
+        dataSources.get(e.getDataSourceId());
+        upgradeStructuredRows(List.of(e));
+        List<StructuredReviewCodec.Field> fields = new ArrayList<>(StructuredReviewCodec.decode(e.getStructuredReview()));
+        if (fields.isEmpty()) throw ApiException.bad(e.getTableName() + "." + e.getColumnName() + " is not a structured finding");
+        String normalizedSelector = StructuredMaskingCodec.normalize(selector);
+        int index = -1;
+        for (int i = 0; i < fields.size(); i++) {
+            if (StructuredMaskingCodec.normalize(fields.get(i).selector()).equals(normalizedSelector)) {
+                index = i;
+                break;
+            }
+        }
+        if (index < 0) throw ApiException.notFound("Logical field " + selector + " not found in classification " + id);
+        StructuredReviewCodec.Field current = fields.get(index);
+        String nextStatus = status == null ? current.status() : status.trim().toUpperCase(Locale.ROOT);
+        validateClassificationStatus(nextStatus);
+        String nextFunction = suggestedFunction == null || suggestedFunction.isBlank()
+                ? current.suggestedFunction() : suggestedFunction.trim().toUpperCase(Locale.ROOT);
+        try { io.forgetdm.core.mask.MaskFunction.valueOf(nextFunction); }
+        catch (Exception ex) { throw ApiException.bad("Unknown masking function: " + suggestedFunction); }
+        String nextParam1 = suggestedFunction == null
+                ? current.suggestedParam1() : emptyToNull(suggestedParam1);
+        String nextParam2 = suggestedFunction == null
+                ? current.suggestedParam2() : emptyToNull(suggestedParam2);
+        fields.set(index, current.withDecision(nextStatus, nextFunction, nextParam1, nextParam2));
+        e.setStructuredReview(StructuredReviewCodec.encode(fields));
+        e.setStatus(aggregateStructuredStatus(fields));
+        e.setPiiType("STRUCTURED_DATA");
+        e.setSuggestedFunction("FORMAT_PRESERVE");
+        e.setSuggestedParam1(null);
+        e.setSuggestedParam2(null);
+        ClassificationEntity saved = classifications.save(e);
+        audit.log("system", "STRUCTURED_CLASSIFICATION_UPDATED",
+                e.getTableName() + "." + e.getColumnName() + " " + normalizedSelector
+                        + " -> " + nextStatus + "/" + nextFunction);
+        return saved;
+    }
+
+    private static void validateClassificationStatus(String status) {
+        if (!Set.of("APPROVED", "REJECTED", "SUGGESTED").contains(status))
+            throw ApiException.bad("Status must be APPROVED, REJECTED or SUGGESTED");
+    }
+
     /** Compile every APPROVED classification of a data source into a ready-to-run masking policy. */
     @Transactional
     public MaskingPolicyEntity generatePolicy(Long dataSourceId, String policyName) {
@@ -496,13 +794,27 @@ public class DiscoveryService {
             try (Connection c = connections.openPooled(ds)) { schema = DataSourceService.schemaOf(c); }
             catch (Exception e) { schema = null; }
         }
-        List<ClassificationEntity> approved = schema == null
-                ? classifications.findByDataSourceIdAndStatus(dataSourceId, "APPROVED")
-                : classifications.findByDataSourceIdAndSchemaNameAndStatus(dataSourceId, schema, "APPROVED");
+        List<ClassificationEntity> candidates = schema == null
+                ? classifications.findByDataSourceId(dataSourceId)
+                : classifications.findByDataSourceIdAndSchemaName(dataSourceId, schema);
+        List<ClassificationEntity> approved = upgradeStructuredRows(candidates).stream()
+                .filter(DiscoveryService::isPolicyApproved)
+                .toList();
         if (approved.isEmpty()) throw ApiException.bad("No APPROVED classifications for data source " + dataSourceId);
         Set<String> unsafeRiKeys = incompatibleRiMaskKeys(ds, schema, approved);
+        Map<String, String> effectiveSuggested = new LinkedHashMap<>(PiiPatterns.SUGGESTED);
+        PiiPatternService.Effective custom = customPatterns.resolveEffective();
+        if (custom != null && custom.suggested() != null) effectiveSuggested.putAll(custom.suggested());
+        Map<ClassificationEntity, String> structuredPlans = new IdentityHashMap<>();
         List<ClassificationEntity> safeApproved = approved.stream()
                 .filter(cl -> !unsafeRiKeys.contains(colKey(cl.getTableName(), cl.getColumnName())))
+                .filter(cl -> {
+                    if (cl.getContentFormat() == null || cl.getContentFormat().isBlank()) return true;
+                    String plan = structuredMaskingPlan(cl, effectiveSuggested);
+                    if (plan == null) return false;
+                    structuredPlans.put(cl, plan);
+                    return true;
+                })
                 .toList();
         if (!unsafeRiKeys.isEmpty()) {
             audit.log("system", "POLICY_RI_RULE_SKIPPED",
@@ -511,7 +823,8 @@ public class DiscoveryService {
                             + String.join(", ", unsafeRiKeys));
         }
         if (safeApproved.isEmpty()) {
-            throw ApiException.bad("No referentially safe APPROVED classifications for data source " + dataSourceId);
+            throw ApiException.bad("No policy-ready APPROVED classifications for data source " + dataSourceId
+                    + ". Resolve referential-integrity findings and approve structured path evidence first.");
         }
         MaskingPolicyEntity p = new MaskingPolicyEntity();
         p.setName(cleanPolicyName);
@@ -528,10 +841,140 @@ public class DiscoveryService {
             r.setFunction(cl.getSuggestedFunction());
             r.setParam1(cl.getSuggestedParam1() == null ? defaultParam1(cl.getSuggestedFunction(), cl.getPiiType()) : cl.getSuggestedParam1());
             r.setParam2(cl.getSuggestedParam2() == null ? defaultParam2(cl.getSuggestedFunction(), cl.getPiiType()) : cl.getSuggestedParam2());
+            r.setSemanticSalt(semanticSalt(cl.getPiiType()));
+            r.setStructuredConfig(structuredPlans.get(cl));
             rules.save(r);
         }
-        audit.log("system", "POLICY_GENERATED", cleanPolicyName + " (" + safeApproved.size() + " rules)");
+        audit.log("system", "POLICY_GENERATED", cleanPolicyName + " (" + safeApproved.size() + " rules, "
+                + structuredPlans.size() + " structured)");
         return p;
+    }
+
+    static String structuredMaskingPlan(ClassificationEntity classification,
+                                        Map<String, String> suggestedFunctions) {
+        if (classification.getContentFormat() == null || classification.getLogicalPaths() == null) return null;
+        List<StructuredReviewCodec.Field> reviewed = StructuredReviewCodec.decode(classification.getStructuredReview());
+        if (!reviewed.isEmpty()) {
+            List<StructuredMaskingCodec.RuleSpec> approved = reviewed.stream()
+                    .filter(field -> "APPROVED".equals(field.status()))
+                    .map(field -> new StructuredMaskingCodec.RuleSpec(
+                            StructuredMaskingCodec.normalize(field.selector()),
+                            field.suggestedFunction(), semanticSalt(field.piiType()),
+                            field.suggestedParam1(), field.suggestedParam2()))
+                    .toList();
+            return approved.isEmpty() ? null
+                    : StructuredMaskingCodec.encode(classification.getContentFormat(), approved);
+        }
+        Pattern token = Pattern.compile("(?:^|;\\s*)(.+?)\\s+\\[([A-Z0-9_]+)](?=;|$)");
+        java.util.regex.Matcher matcher = token.matcher(classification.getLogicalPaths());
+        Map<String, StructuredMaskingCodec.RuleSpec> bySelector = new LinkedHashMap<>();
+        while (matcher.find()) {
+            String selector = StructuredMaskingCodec.normalize(matcher.group(1));
+            String piiType = normalizeType(matcher.group(2));
+            String function = suggestedFunctions.getOrDefault(piiType, "FORMAT_PRESERVE");
+            bySelector.putIfAbsent(selector, new StructuredMaskingCodec.RuleSpec(selector, function,
+                    semanticSalt(piiType), defaultParam1(function, piiType), defaultParam2(function, piiType)));
+        }
+        if (bySelector.isEmpty()) return null;
+        return StructuredMaskingCodec.encode(classification.getContentFormat(), new ArrayList<>(bySelector.values()));
+    }
+
+    private List<ClassificationEntity> upgradeStructuredRows(List<ClassificationEntity> rows) {
+        Map<String, String> suggested = new LinkedHashMap<>(PiiPatterns.SUGGESTED);
+        PiiPatternService.Effective custom = customPatterns.resolveEffective();
+        if (custom != null && custom.suggested() != null) suggested.putAll(custom.suggested());
+        List<ClassificationEntity> changed = new ArrayList<>();
+        for (ClassificationEntity row : rows) {
+            if (row.getContentFormat() == null || row.getContentFormat().isBlank()
+                    || row.getLogicalPaths() == null || row.getLogicalPaths().isBlank()) continue;
+            boolean needsReview = row.getStructuredReview() == null || row.getStructuredReview().isBlank();
+            boolean needsNeutralParent = !"STRUCTURED_DATA".equals(row.getPiiType())
+                    || !"FORMAT_PRESERVE".equals(row.getSuggestedFunction())
+                    || row.getSuggestedParam1() != null || row.getSuggestedParam2() != null;
+            if (!needsReview && !needsNeutralParent) continue;
+            List<StructuredReviewCodec.Field> fields = needsReview
+                    ? structuredReviewFromEvidence(row.getLogicalPaths(), row.getConfidence(), row.getSampleValue(),
+                            row.getStatus(), null, suggested)
+                    : StructuredReviewCodec.decode(row.getStructuredReview());
+            row.setStructuredReview(StructuredReviewCodec.encode(fields));
+            row.setPiiType("STRUCTURED_DATA");
+            row.setSuggestedFunction("FORMAT_PRESERVE");
+            row.setSuggestedParam1(null);
+            row.setSuggestedParam2(null);
+            row.setStatus(aggregateStructuredStatus(fields));
+            row.setPathReviewRequired(true);
+            changed.add(row);
+        }
+        if (!changed.isEmpty()) classifications.saveAll(changed);
+        return rows;
+    }
+
+    private static List<StructuredReviewCodec.Field> structuredReviewFromEvidence(
+            String logicalPaths, double confidence, String sampleValue, String inheritedStatus,
+            String existingJson, Map<String, String> suggestedFunctions) {
+        Map<String, StructuredReviewCodec.Field> existing = new LinkedHashMap<>();
+        for (StructuredReviewCodec.Field field : StructuredReviewCodec.decode(existingJson)) {
+            existing.put(StructuredMaskingCodec.normalize(field.selector()), field);
+        }
+        Pattern token = Pattern.compile("(?:^|;\\s*)(.+?)\\s+\\[([A-Z0-9_]+)](?=;|$)");
+        java.util.regex.Matcher matcher = token.matcher(logicalPaths == null ? "" : logicalPaths);
+        Map<String, StructuredReviewCodec.Field> fields = new LinkedHashMap<>();
+        while (matcher.find()) {
+            String selector = StructuredMaskingCodec.normalize(matcher.group(1));
+            String piiType = normalizeType(matcher.group(2));
+            StructuredReviewCodec.Field prior = existing.get(selector);
+            if (prior != null) {
+                fields.put(selector, prior);
+                continue;
+            }
+            String function = suggestedFunctions.getOrDefault(piiType, "FORMAT_PRESERVE");
+            String status = "APPROVED".equals(inheritedStatus) || "REJECTED".equals(inheritedStatus)
+                    ? inheritedStatus : "SUGGESTED";
+            fields.put(selector, new StructuredReviewCodec.Field(selector, piiType, confidence,
+                    sampleValue, status, function, defaultParam1(function, piiType), defaultParam2(function, piiType)));
+        }
+        return new ArrayList<>(fields.values());
+    }
+
+    private static String aggregateStructuredStatus(List<StructuredReviewCodec.Field> fields) {
+        if (fields.isEmpty()) return "SUGGESTED";
+        if (fields.stream().allMatch(field -> "APPROVED".equals(field.status()))) return "APPROVED";
+        if (fields.stream().allMatch(field -> "REJECTED".equals(field.status()))) return "REJECTED";
+        return "SUGGESTED";
+    }
+
+    private static boolean classificationMatchesTypes(ClassificationEntity classification, Set<String> selected) {
+        if (selected == null || selected.isEmpty()) return true;
+        if (selected.contains(normalizeType(classification.getPiiType()))) return true;
+        return StructuredReviewCodec.decode(classification.getStructuredReview()).stream()
+                .anyMatch(field -> selected.contains(normalizeType(field.piiType())));
+    }
+
+    private static boolean isPolicyApproved(ClassificationEntity classification) {
+        List<StructuredReviewCodec.Field> fields = StructuredReviewCodec.decode(classification.getStructuredReview());
+        if (!fields.isEmpty()) return fields.stream().anyMatch(field -> "APPROVED".equals(field.status()));
+        return "APPROVED".equals(classification.getStatus());
+    }
+
+    private static void applyClassificationStatus(ClassificationEntity classification, String status,
+                                                  Set<String> piiTypes) {
+        List<StructuredReviewCodec.Field> fields = StructuredReviewCodec.decode(classification.getStructuredReview());
+        if (fields.isEmpty()) {
+            classification.setStatus(status);
+            return;
+        }
+        Set<String> selected = normalizeTypes(piiTypes);
+        boolean allStructured = selected.contains("STRUCTURED_DATA");
+        fields = fields.stream().map(field ->
+                selected.isEmpty() || allStructured || selected.contains(normalizeType(field.piiType()))
+                        ? field.withDecision(status, null, field.suggestedParam1(), field.suggestedParam2())
+                        : field).toList();
+        classification.setStructuredReview(StructuredReviewCodec.encode(fields));
+        classification.setStatus(aggregateStructuredStatus(fields));
+    }
+
+    private static String semanticSalt(String piiType) {
+        return "pii." + normalizeType(piiType).toLowerCase(Locale.ROOT);
     }
 
     /**
@@ -613,7 +1056,7 @@ public class DiscoveryService {
 
     public List<ClassificationEntity> results(Long dataSourceId) {
         dataSources.get(dataSourceId);
-        return stableOrder(classifications.findByDataSourceId(dataSourceId));
+        return stableOrder(upgradeStructuredRows(classifications.findByDataSourceId(dataSourceId)));
     }
 
     public List<ClassificationEntity> results(Long dataSourceId, String schemaName) {
@@ -621,7 +1064,7 @@ public class DiscoveryService {
         List<ClassificationEntity> rows = (schemaName == null || schemaName.isBlank())
                 ? classifications.findByDataSourceId(dataSourceId)
                 : classifications.findByDataSourceIdAndSchemaName(dataSourceId, schemaName);
-        return stableOrder(rows);
+        return stableOrder(upgradeStructuredRows(rows));
     }
 
     /** Fixed (table, column) order so editing a finding's status/mask never reshuffles the review list.
@@ -653,7 +1096,7 @@ public class DiscoveryService {
     @Transactional
     public int approveAll(Long dataSourceId, String schemaName, String tableFilter) {
         List<ClassificationEntity> rows = results(dataSourceId, schemaName, tableFilter);
-        rows.forEach(r -> r.setStatus("APPROVED"));
+        rows.forEach(r -> applyClassificationStatus(r, "APPROVED", Set.of()));
         classifications.saveAll(rows);
         audit.log("system", "CLASSIFICATIONS_APPROVED",
                 "datasource=" + dataSourceId + " schema=" + schemaName + " tableFilter=" + tableFilter + " count=" + rows.size());
@@ -666,14 +1109,14 @@ public class DiscoveryService {
         Set<String> types = normalizeTypes(piiTypes);
         if (types.isEmpty()) return rows;
         return rows.stream()
-                .filter(r -> types.contains(normalizeType(r.getPiiType())))
+                .filter(r -> classificationMatchesTypes(r, types))
                 .toList();
     }
 
     @Transactional
     public int approveAll(Long dataSourceId, String schemaName, String tableFilter, Set<String> piiTypes) {
         List<ClassificationEntity> rows = results(dataSourceId, schemaName, tableFilter, piiTypes);
-        rows.forEach(r -> r.setStatus("APPROVED"));
+        rows.forEach(r -> applyClassificationStatus(r, "APPROVED", piiTypes));
         classifications.saveAll(rows);
         audit.log("system", "CLASSIFICATIONS_APPROVED",
                 "datasource=" + dataSourceId + " schema=" + schemaName + " tableFilter=" + tableFilter +
@@ -684,7 +1127,7 @@ public class DiscoveryService {
     @Transactional
     public int rejectAll(Long dataSourceId, String schemaName, String tableFilter) {
         List<ClassificationEntity> rows = results(dataSourceId, schemaName, tableFilter);
-        rows.forEach(r -> r.setStatus("REJECTED"));
+        rows.forEach(r -> applyClassificationStatus(r, "REJECTED", Set.of()));
         classifications.saveAll(rows);
         audit.log("system", "CLASSIFICATIONS_REJECTED",
                 "datasource=" + dataSourceId + " schema=" + schemaName + " tableFilter=" + tableFilter + " count=" + rows.size());
@@ -694,7 +1137,7 @@ public class DiscoveryService {
     @Transactional
     public int rejectAll(Long dataSourceId, String schemaName, String tableFilter, Set<String> piiTypes) {
         List<ClassificationEntity> rows = results(dataSourceId, schemaName, tableFilter, piiTypes);
-        rows.forEach(r -> r.setStatus("REJECTED"));
+        rows.forEach(r -> applyClassificationStatus(r, "REJECTED", piiTypes));
         classifications.saveAll(rows);
         audit.log("system", "CLASSIFICATIONS_REJECTED",
                 "datasource=" + dataSourceId + " schema=" + schemaName + " tableFilter=" + tableFilter +
@@ -712,9 +1155,9 @@ public class DiscoveryService {
             String schema = DataSourceService.normalizeSchema(c, schemaName);
             Set<String> types = normalizeTypes(piiTypes);
             Map<String, ClassificationEntity> existing = new LinkedHashMap<>();
-            classifications.findByDataSourceIdAndSchemaNameAndTableName(dataSourceId, schema, table)
+            upgradeStructuredRows(classifications.findByDataSourceIdAndSchemaNameAndTableName(dataSourceId, schema, table))
                     .forEach(cl -> {
-                        if (types.isEmpty() || types.contains(normalizeType(cl.getPiiType()))) {
+                        if (classificationMatchesTypes(cl, types)) {
                             existing.put(columnKey(cl.getColumnName()), cl);
                         }
                     });
@@ -744,6 +1187,9 @@ public class DiscoveryService {
                         row.put("suggestedFunction", cl.getSuggestedFunction());
                         row.put("suggestedParam1", cl.getSuggestedParam1());
                         row.put("suggestedParam2", cl.getSuggestedParam2());
+                        row.put("contentFormat", cl.getContentFormat());
+                        row.put("logicalPaths", cl.getLogicalPaths());
+                        row.put("pathReviewRequired", cl.isPathReviewRequired());
                     }
                     out.add(row);
                 }
@@ -791,8 +1237,22 @@ public class DiscoveryService {
             e.setSuggestedParam1(p1);
             e.setSuggestedParam2(p2);
             e.setStatus(status);
-            e.setSampleValue(redactSample(sample(c, schema, table, actualColumn, 1).stream()
-                    .filter(Objects::nonNull).findFirst().orElse(null)));
+            List<String> rawSamples = sample(c, schema, table, actualColumn, 1);
+            String rawSample = rawSamples.stream().filter(Objects::nonNull).findFirst().orElse(null);
+            StructuredValueInspector.Inspection inspection = StructuredValueInspector.inspect(rawSample);
+            String displaySample = inspection.leaves().stream().map(StructuredValueInspector.Leaf::value)
+                    .filter(Objects::nonNull).findFirst().orElse(rawSample);
+            e.setSampleValue(redactSample(displaySample));
+            if (inspection.format() == StructuredValueInspector.Format.SCALAR) {
+                e.setContentFormat(null);
+                e.setLogicalPaths(null);
+                e.setPathReviewRequired(false);
+            } else {
+                e.setContentFormat(inspection.format().name());
+                e.setLogicalPaths(encodePathEvidence(Map.of(), List.of(inspection), piiType));
+                e.setPathReviewRequired(inspection.format() == StructuredValueInspector.Format.XML
+                        || !HOMOGENEOUS_LEAF_MASKS.contains(piiType));
+            }
             ClassificationEntity saved = classifications.save(e);
             audit.log("system", "CLASSIFICATION_MANUAL",
                     ds.getName() + " " + schema + "." + table + "." + actualColumn + " -> " + piiType + "/" + fn);

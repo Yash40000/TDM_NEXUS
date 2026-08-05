@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState, type ReactNode } from 'react';
+import { Fragment, useMemo, useState, type ReactNode } from 'react';
 import {
   ActionIcon,
   Badge,
@@ -20,6 +20,8 @@ import {
 } from '@mantine/core';
 import {
   IconAlertTriangle,
+  IconChevronDown,
+  IconChevronRight,
   IconCircleCheck,
   IconDatabase,
   IconLoader2,
@@ -571,8 +573,12 @@ export function FindingsWorkspaceTable({
   onUpdate: (id: number, body: Record<string, string | null>) => void;
 }) {
   const [tableFilter, setTableFilter] = useState<string | null>(null);
+  const [expandedStructured, setExpandedStructured] = useState<Set<number>>(() => new Set());
   const [editing, setEditing] = useState<{
     row: DiscoveryFinding;
+    structuredSelector?: string;
+    logicalLabel?: string;
+    piiType: string;
     fn: string;
     param1: string;
     param2: string;
@@ -596,9 +602,32 @@ export function FindingsWorkspaceTable({
     if (!canManage) return;
     setEditing({
       row,
+      piiType: row.piiType,
       fn: row.suggestedFunction || defaultFunctionForPii(row.piiType),
       param1: row.suggestedParam1 || '',
       param2: row.suggestedParam2 || ''
+    });
+  };
+
+  const openStructuredEditor = (row: DiscoveryFinding, field: StructuredReviewField) => {
+    if (!canManage) return;
+    setEditing({
+      row,
+      structuredSelector: field.selector,
+      logicalLabel: field.label,
+      piiType: field.piiType,
+      fn: field.suggestedFunction || defaultFunctionForPii(field.piiType),
+      param1: field.suggestedParam1 || '',
+      param2: field.suggestedParam2 || ''
+    });
+  };
+
+  const toggleStructured = (id: number) => {
+    setExpandedStructured((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
     });
   };
 
@@ -623,29 +652,100 @@ export function FindingsWorkspaceTable({
     </div>
     <div className="pii-review-list pii-findings-list">
       <div className="pii-review-list-head"><span>Table</span><span>Column</span><span>Classification</span><span>Masking</span><span>Status</span><span>Decision</span></div>
-      {visibleRows.map((row) => (
-        <div className="pii-review-list-row" key={row.id}>
+      {visibleRows.map((row) => {
+        const structuredFields = parseStructuredReview(row.structuredReview, row.logicalPaths, row.status);
+        const isStructured = Boolean(row.contentFormat && structuredFields.length);
+        const structuredOpen = expandedStructured.has(row.id);
+        const structuredCounts = countStructuredStatuses(structuredFields);
+        return <Fragment key={row.id}>
+        <div className="pii-review-list-row">
           <Text size="sm" fw={700} className="pii-review-table" title={row.tableName}>{row.tableName}</Text>
           <div className="pii-review-primary">
             <Text size="sm" fw={760} className="pii-review-column" title={row.columnName}>{row.columnName}</Text>
             <Text size="xs" c="dimmed" className="pii-review-sample">{row.dataType || 'type unknown'}{row.sampleValue ? ` - sample ${row.sampleValue}` : ''}</Text>
+            {row.contentFormat ? <Group gap={5} wrap="wrap" className="pii-structured-evidence">
+              <Badge size="xs" variant="light" color={row.pathReviewRequired ? 'yellow' : 'teal'}>{row.contentFormat}</Badge>
+              {structuredFields.length ? <Button
+                size="compact-xs"
+                variant="subtle"
+                leftSection={structuredOpen ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
+                onClick={() => toggleStructured(row.id)}
+              >
+                {structuredFields.length} logical field{structuredFields.length === 1 ? '' : 's'}
+              </Button> : <Text size="xs" c="dimmed">Structured leaves inspected</Text>}
+            </Group> : null}
           </div>
-          <div><Badge color="blue" variant="light">{row.piiType}</Badge><Confidence value={row.confidence} /></div>
-          <div className="pii-review-mask"><Text size="sm" fw={700}>{row.suggestedFunction || 'Not configured'}</Text><Text size="xs" c="dimmed" truncate="end">{[row.suggestedParam1, row.suggestedParam2].filter(Boolean).join(' / ') || 'No parameters'}</Text>{canManage ? <Button size="compact-xs" variant="subtle" onClick={() => openEditor(row)}>Configure</Button> : null}</div>
-          <StatusIcon status={row.status} />
+          <div><Badge color={isStructured ? 'teal' : 'blue'} variant="light">{isStructured ? 'STRUCTURED DATA' : row.piiType}</Badge><Confidence value={row.confidence} /></div>
+          <div className="pii-review-mask">{isStructured ? <><Text size="sm" fw={700}>Configured by logical field</Text><Text size="xs" c="dimmed">Expand to review {structuredFields.length} independent rules</Text></> : <><Text size="sm" fw={700}>{row.suggestedFunction || 'Not configured'}</Text><Text size="xs" c="dimmed" truncate="end">{[row.suggestedParam1, row.suggestedParam2].filter(Boolean).join(' / ') || 'No parameters'}</Text>{canManage ? <Button size="compact-xs" variant="subtle" onClick={() => openEditor(row)}>Configure</Button> : null}</>}</div>
+          <div><StatusIcon status={row.status} />{row.pathReviewRequired ? <Tooltip label="Review the detected leaf paths. Approval compiles them into one path-aware masking rule."><Badge mt={4} size="xs" color="yellow" variant="light">Path review</Badge></Tooltip> : null}</div>
           {canManage ? (
             <Group gap={5} wrap="nowrap" justify="flex-end">
-              <Tooltip label="Approve as PII"><ActionIcon aria-label={`Approve ${row.tableName}.${row.columnName} as PII`} variant="light" color="green" disabled={updating} onClick={() => { if (canManage) onUpdate(row.id, { status: 'APPROVED' }); }}><IconCircleCheck size={17} /></ActionIcon></Tooltip>
-              <Tooltip label="Mark as not PII"><ActionIcon aria-label={`Mark ${row.tableName}.${row.columnName} as not PII`} variant="subtle" color="red" disabled={updating} onClick={() => { if (canManage) onUpdate(row.id, { status: 'REJECTED' }); }}><IconX size={17} /></ActionIcon></Tooltip>
+              <Tooltip label={isStructured ? 'Approve every logical field' : 'Approve as PII'}><ActionIcon aria-label={`Approve ${row.tableName}.${row.columnName} as PII`} variant="light" color="green" disabled={updating} onClick={() => { if (canManage) onUpdate(row.id, { status: 'APPROVED' }); }}><IconCircleCheck size={17} /></ActionIcon></Tooltip>
+              <Tooltip label={isStructured ? 'Reject every logical field' : 'Mark as not PII'}><ActionIcon aria-label={`Mark ${row.tableName}.${row.columnName} as not PII`} variant="subtle" color="red" disabled={updating} onClick={() => { if (canManage) onUpdate(row.id, { status: 'REJECTED' }); }}><IconX size={17} /></ActionIcon></Tooltip>
             </Group>
           ) : <span />}
         </div>
-      ))}
+        {structuredOpen && structuredFields.length ? <div className="pii-structured-path-panel">
+          <div className="pii-structured-path-head">
+            <div>
+              <Text size="sm" fw={760}>Logical fields inside {row.columnName}</Text>
+              <Text size="xs" c="dimmed">The physical column is only a container. Review and configure every logical field independently.</Text>
+            </div>
+            <Group gap={6}>
+              <Badge color="green" variant="light">{structuredCounts.approved} approved</Badge>
+              <Badge color="red" variant="light">{structuredCounts.rejected} not PII</Badge>
+              <Badge color="yellow" variant="light">{structuredCounts.suggested} to review</Badge>
+            </Group>
+          </div>
+          <div className="pii-structured-path-grid">
+            {structuredFields.map((field) => {
+              const fn = field.suggestedFunction || defaultFunctionForPii(field.piiType);
+              return <div className="pii-structured-path-row" key={`${row.id}-${field.selector}-${field.piiType}`}>
+                <div>
+                  <Text size="sm" fw={720}>{field.label}</Text>
+                  <Text size="xs" c="dimmed" className="pii-mono-muted" title={field.selector}>{field.selector}</Text>
+                </div>
+                <Badge size="sm" color="blue" variant="light">{field.piiType}</Badge>
+                <div>
+                  <Text size="sm" fw={700}>{fn}</Text>
+                  <Text size="xs" c="dimmed">{[field.suggestedParam1, field.suggestedParam2].filter(Boolean).join(' / ') || 'Default parameters'}</Text>
+                  {canManage ? <Button size="compact-xs" variant="subtle" onClick={() => openStructuredEditor(row, field)}>Configure</Button> : null}
+                </div>
+                <Group gap={5} wrap="nowrap">
+                  <StatusIcon status={field.status} />
+                  <Text size="xs" fw={650}>{field.status === 'REJECTED' ? 'NOT PII' : field.status}</Text>
+                </Group>
+                {canManage ? <Group gap={5} wrap="nowrap" justify="flex-end">
+                  <Tooltip label={`Approve ${field.label} as PII`}><ActionIcon aria-label={`Approve ${field.label} as PII`} variant="light" color="green" disabled={updating} onClick={() => onUpdate(row.id, { structuredSelector: field.selector, status: 'APPROVED' })}><IconCircleCheck size={17} /></ActionIcon></Tooltip>
+                  <Tooltip label={`Mark ${field.label} as not PII`}><ActionIcon aria-label={`Mark ${field.label} as not PII`} variant="subtle" color="red" disabled={updating} onClick={() => onUpdate(row.id, { structuredSelector: field.selector, status: 'REJECTED' })}><IconX size={17} /></ActionIcon></Tooltip>
+                </Group> : <span />}
+              </div>;
+            })}
+          </div>
+        </div> : null}
+        </Fragment>;
+      })}
       {!visibleRows.length ? <div className="pii-empty-small">No findings match the selected table.</div> : null}
     </div>
 
-    <Modal opened={canManage && Boolean(editing)} onClose={() => setEditing(null)} title={editing ? `Configure ${editing.row.tableName}.${editing.row.columnName}` : 'Configure masking'} size="md" centered zIndex={420}>
+    <Modal
+      opened={canManage && Boolean(editing)}
+      onClose={() => setEditing(null)}
+      title={editing
+        ? editing.structuredSelector
+          ? `Configure ${editing.logicalLabel || editing.piiType}`
+          : `Configure ${editing.row.tableName}.${editing.row.columnName}`
+        : 'Configure masking'}
+      size="md"
+      centered
+      zIndex={420}
+    >
       {editing ? <Stack gap="sm">
+        {editing.structuredSelector ? <div className="pii-structured-editor-context">
+          <Text size="xs" c="dimmed">Logical field in {editing.row.tableName}.{editing.row.columnName}</Text>
+          <Text size="sm" fw={700}>{editing.structuredSelector}</Text>
+          <Badge mt={6} color="blue" variant="light">{editing.piiType}</Badge>
+        </div> : null}
         <Select
           label="Masking function"
           data={compatibleFunctions(functions, editing.row.dataType, editing.fn)}
@@ -653,7 +753,7 @@ export function FindingsWorkspaceTable({
           searchable
           onChange={(value) => {
             if (!value) return;
-            const params = defaultMaskParamsForMap(value, editing.row.piiType);
+            const params = defaultMaskParamsForMap(value, editing.piiType);
             setEditing((current) => current ? { ...current, fn: value, param1: params.param1 || '', param2: params.param2 || '' } : current);
           }}
         />
@@ -663,10 +763,100 @@ export function FindingsWorkspaceTable({
           param2={editing.param2}
           onParam={(n, value) => setEditing((current) => current ? { ...current, [n === 1 ? 'param1' : 'param2']: value } : current)}
         />
-        <Group justify="flex-end"><Button variant="default" onClick={() => setEditing(null)}>Discard</Button><Button loading={updating} disabled={!canManage} onClick={() => { if (!canManage) return; onUpdate(editing.row.id, { suggestedFunction: editing.fn, suggestedParam1: editing.param1 || null, suggestedParam2: editing.param2 || null }); setEditing(null); }}>Apply recommendation</Button></Group>
+        <Group justify="flex-end"><Button variant="default" onClick={() => setEditing(null)}>Discard</Button><Button loading={updating} disabled={!canManage} onClick={() => {
+          if (!canManage) return;
+          onUpdate(editing.row.id, {
+            ...(editing.structuredSelector ? { structuredSelector: editing.structuredSelector } : {}),
+            suggestedFunction: editing.fn,
+            suggestedParam1: editing.param1 || null,
+            suggestedParam2: editing.param2 || null
+          });
+          setEditing(null);
+        }}>Apply rule</Button></Group>
       </Stack> : null}
     </Modal>
   </>;
+}
+
+function parseStructuredPaths(logicalPaths?: string | null) {
+  if (!logicalPaths) return [];
+  const paths: Array<{ selector: string; piiType: string; label: string }> = [];
+  const token = /(?:^|;\s*)(.+?)\s+\[([A-Z0-9_]+)](?=;|$)/g;
+  for (const match of logicalPaths.matchAll(token)) {
+    const selector = match[1].trim();
+    const piiType = match[2].trim();
+    const tail = selector.split('/').pop()?.replace(/\[(?:\d+|\*)]/g, '').replace(/^@/, '') || selector;
+    paths.push({ selector, piiType, label: tail });
+  }
+  return paths;
+}
+
+type StructuredReviewField = {
+  selector: string;
+  piiType: string;
+  confidence: number;
+  sampleValue?: string | null;
+  status: string;
+  suggestedFunction: string;
+  suggestedParam1?: string | null;
+  suggestedParam2?: string | null;
+  label: string;
+};
+
+function structuredFieldLabel(selector: string) {
+  return selector.split('/').pop()?.replace(/\[(?:\d+|\*)]/g, '').replace(/^@/, '') || selector;
+}
+
+function parseStructuredReview(
+  structuredReview?: string | null,
+  logicalPaths?: string | null,
+  inheritedStatus?: string | null
+): StructuredReviewField[] {
+  if (structuredReview) {
+    try {
+      const parsed = JSON.parse(structuredReview) as Array<Partial<StructuredReviewField>>;
+      if (Array.isArray(parsed)) {
+        return parsed
+          .filter((field) => typeof field.selector === 'string' && typeof field.piiType === 'string')
+          .map((field) => ({
+            selector: field.selector as string,
+            piiType: field.piiType as string,
+            confidence: Number.isFinite(Number(field.confidence)) ? Number(field.confidence) : 0,
+            sampleValue: field.sampleValue ?? null,
+            status: String(field.status || 'SUGGESTED').toUpperCase(),
+            suggestedFunction: String(field.suggestedFunction || defaultFunctionForPii(field.piiType as string)),
+            suggestedParam1: field.suggestedParam1 ?? null,
+            suggestedParam2: field.suggestedParam2 ?? null,
+            label: structuredFieldLabel(field.selector as string)
+          }));
+      }
+    } catch {
+      // Older findings are upgraded by the backend; keep this fallback for an in-flight response.
+    }
+  }
+
+  return parseStructuredPaths(logicalPaths).map((field) => {
+    const fn = defaultFunctionForPii(field.piiType);
+    const params = defaultMaskParamsForMap(fn, field.piiType);
+    return {
+      ...field,
+      confidence: 0,
+      status: String(inheritedStatus || 'SUGGESTED').toUpperCase(),
+      suggestedFunction: fn,
+      suggestedParam1: params.param1 ?? null,
+      suggestedParam2: params.param2 ?? null,
+      sampleValue: null
+    };
+  });
+}
+
+function countStructuredStatuses(fields: StructuredReviewField[]) {
+  return fields.reduce((counts, field) => {
+    if (field.status === 'APPROVED') counts.approved += 1;
+    else if (field.status === 'REJECTED') counts.rejected += 1;
+    else counts.suggested += 1;
+    return counts;
+  }, { approved: 0, rejected: 0, suggested: 0 });
 }
 
 export function ColumnReviewWorkspace({

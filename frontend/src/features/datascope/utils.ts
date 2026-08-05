@@ -73,6 +73,19 @@ export type ColumnMapPreviewResult = {
   >;
 };
 
+export type StructuredMaskingLeaf = {
+  selector: string;
+  function: string;
+  salt?: string | null;
+  param1?: string | null;
+  param2?: string | null;
+};
+
+export type StructuredMaskingRule = {
+  format: string;
+  rules: StructuredMaskingLeaf[];
+};
+
 export const emptyBlueprintForm: CreateBlueprintForm = {
   name: '',
   description: '',
@@ -428,8 +441,49 @@ export function matchingRule(rules: MaskingRule[], profile: TableProfile, row: C
 
 export function ruleLabel(rule: MaskingRule | null) {
   if (!rule) return 'No matching policy rule';
+  const structured = parseStructuredMaskingRule(rule.structuredConfig);
+  if (structured) {
+    return `${structured.rules.length} path-aware ${structured.format} field rules`;
+  }
   const params = [rule.param1, rule.param2].filter(Boolean).join(', ');
   return params ? `${rule.function}(${params})` : rule.function;
+}
+
+export function parseStructuredMaskingRule(value?: string | null): StructuredMaskingRule | null {
+  if (!value?.trim()) return null;
+  try {
+    const parsed = JSON.parse(value) as { format?: unknown; rules?: unknown };
+    if (!Array.isArray(parsed.rules)) return null;
+    const rules = parsed.rules.flatMap((candidate) => {
+      if (!candidate || typeof candidate !== 'object') return [];
+      const source = candidate as Record<string, unknown>;
+      const selector = typeof source.selector === 'string' ? source.selector.trim() : '';
+      const functionName = typeof source.function === 'string' ? source.function.trim().toUpperCase() : '';
+      if (!selector || !functionName) return [];
+      return [{
+        selector,
+        function: functionName,
+        salt: typeof source.salt === 'string' ? source.salt : null,
+        param1: typeof source.param1 === 'string' ? source.param1 : null,
+        param2: typeof source.param2 === 'string' ? source.param2 : null
+      } satisfies StructuredMaskingLeaf];
+    });
+    if (!rules.length) return null;
+    return {
+      format: typeof parsed.format === 'string' && parsed.format.trim()
+        ? parsed.format.trim().toUpperCase()
+        : 'STRUCTURED',
+      rules
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function structuredLeafLabel(selector: string) {
+  const normalized = selector.replace(/\[\*\]/g, '').replace(/\[\d+\]/g, '');
+  const parts = normalized.split(/[./]/).filter(Boolean);
+  return parts[parts.length - 1] || selector;
 }
 
 export function policyRuleHint(row: ColumnMapRow, rule: MaskingRule | null, policyId: number | null) {

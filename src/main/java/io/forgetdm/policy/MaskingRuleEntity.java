@@ -13,6 +13,8 @@ public class MaskingRuleEntity {
     @Column(name = "function", nullable = false) private String function;
     private String param1;
     private String param2;
+    @Column(name = "semantic_salt", length = 300) private String semanticSalt;
+    @Column(name = "structured_config", columnDefinition = "text") private String structuredConfig;
     private boolean deterministic = true;
 
     public Long getId() { return id; }
@@ -30,6 +32,10 @@ public class MaskingRuleEntity {
     public void setParam1(String param1) { this.param1 = param1; }
     public String getParam2() { return param2; }
     public void setParam2(String param2) { this.param2 = param2; }
+    public String getSemanticSalt() { return semanticSalt; }
+    public void setSemanticSalt(String semanticSalt) { this.semanticSalt = semanticSalt; }
+    public String getStructuredConfig() { return structuredConfig; }
+    public void setStructuredConfig(String structuredConfig) { this.structuredConfig = structuredConfig; }
     public boolean isDeterministic() { return deterministic; }
     public void setDeterministic(boolean deterministic) { this.deterministic = deterministic; }
 }

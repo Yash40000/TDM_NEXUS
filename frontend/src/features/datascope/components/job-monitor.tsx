@@ -17,7 +17,7 @@ import {
   Tooltip
 } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
-import { IconCheck, IconEye, IconPlayerStop, IconRefresh, IconTrash, IconX } from '@tabler/icons-react';
+import { IconCheck, IconEye, IconPlayerPlay, IconPlayerStop, IconRefresh, IconTrash, IconX } from '@tabler/icons-react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { useConfirm } from '@/components/confirm';
@@ -91,6 +91,18 @@ export function ProvisionJobMonitor({ datasetId }: { datasetId: number }) {
     onError: (error) => notifications.show({ color: 'red', title: 'Could not cancel job', message: errorText(error) })
   });
 
+  const resumeMutation = useMutation({
+    mutationFn: (id: number) => {
+      if (!canRun) throw new Error('Provision run permission is required.');
+      return apiPost<ProvisionJob>(`/api/jobs/${id}/resume`, {});
+    },
+    onSuccess: (job) => {
+      notifications.show({ color: 'blue', title: 'Checkpoint resume started', message: `Job #${job.id} will continue after its last committed chunk.` });
+      void refreshJobs();
+    },
+    onError: (error) => notifications.show({ color: 'red', title: 'Could not resume job', message: errorText(error) })
+  });
+
   const approvalMutation = useMutation({
     mutationFn: ({ job, action, note }: ApprovalDraft) => {
       if (!canApprove) throw new Error('Provision approval permission is required.');
@@ -152,6 +164,17 @@ export function ProvisionJobMonitor({ datasetId }: { datasetId: number }) {
       danger: true
     });
     if (ok) deleteMutation.mutate(job.id);
+  };
+
+  const resumeJob = async (job: ProvisionJob) => {
+    if (!canRun) return;
+    const metrics = executionMetrics(job);
+    const ok = await confirm({
+      title: 'Resume from durable checkpoint',
+      message: `Continue job #${job.id}, "${job.name}", after chunk ${Number(metrics?.currentChunk || metrics?.chunksCommitted || 0)}? Already committed chunks will not be loaded again.`,
+      okText: 'Resume failed chunks'
+    });
+    if (ok) resumeMutation.mutate(job.id);
   };
 
   const openSample = (job: ProvisionJob, table?: string) => {
@@ -245,6 +268,9 @@ export function ProvisionJobMonitor({ datasetId }: { datasetId: number }) {
                           ) : canRun && canCancel(job.status) ? (
                             <Tooltip label="Cancel job"><ActionIcon color="red" variant="light" aria-label={`Cancel ${job.name}`} loading={cancelMutation.isPending && cancelMutation.variables === job.id} onClick={() => void cancelJob(job)}><IconPlayerStop size={16} /></ActionIcon></Tooltip>
                           ) : null}
+                          {canRun && canResume(job) ? (
+                            <Tooltip label="Resume after last committed chunk"><ActionIcon color="blue" variant="light" aria-label={`Resume ${job.name}`} loading={resumeMutation.isPending && resumeMutation.variables === job.id} onClick={() => void resumeJob(job)}><IconPlayerPlay size={16} /></ActionIcon></Tooltip>
+                          ) : null}
                           {String(job.status).toUpperCase() === 'COMPLETED' ? (
                             <Tooltip label="Compare source and target sample"><ActionIcon color="blue" variant="subtle" aria-label={`Sample ${job.name}`} onClick={() => openSample(job)}><IconEye size={16} /></ActionIcon></Tooltip>
                           ) : null}
@@ -254,7 +280,7 @@ export function ProvisionJobMonitor({ datasetId }: { datasetId: number }) {
                         </Group>
                       </Table.Td>
                     </Table.Tr>
-                    {tables.length || job.conflictJson ? (
+                    {tables.length || job.conflictJson || job.executionMetricsJson ? (
                       <Table.Tr className="ds-job-evidence-row">
                         <Table.Td colSpan={6}>
                           <JobEvidence job={job} tables={tables} onSample={(table) => openSample(job, table)} />
@@ -312,12 +338,14 @@ export function ProvisionJobMonitor({ datasetId }: { datasetId: number }) {
 
 function JobEvidence({ job, tables, onSample }: { job: ProvisionJob; tables: TableState[]; onSample: (table: string) => void }) {
   const conflict = parseObject(job.conflictJson);
+  const metrics = executionMetrics(job);
   return (
     <details className="ds-job-evidence" open={canCancel(job.status) || Boolean(conflict)}>
       <summary>
         {tables.length ? `${tables.length} table${tables.length === 1 ? '' : 's'} in execution evidence` : 'Failure evidence'}
         {conflict ? ' - constraint conflict captured' : ''}
       </summary>
+      {metrics ? <RuntimeEvidence metrics={metrics} /> : null}
       {tables.length ? (
         <div className="ds-job-table-grid">
           {tables.map((table, index) => {
@@ -343,6 +371,42 @@ function JobEvidence({ job, tables, onSample }: { job: ProvisionJob; tables: Tab
         </div>
       ) : null}
     </details>
+  );
+}
+
+function RuntimeEvidence({ metrics }: { metrics: Record<string, unknown> }) {
+  const heapUsed = Number(metrics.heapUsedBytes || 0);
+  const heapMax = Number(metrics.heapMaxBytes || 0);
+  const heapPercent = heapMax > 0 ? Math.round((heapUsed * 100) / heapMax) : 0;
+  const queueDepth = Number(metrics.queueDepth || 0);
+  const queueCapacity = Number(metrics.queueCapacity || 0);
+  const cells: Array<[string, string]> = [
+    ['Source cursor', `${String(metrics.sourceEngine || 'JDBC')} / ${String(metrics.cursorMode || 'FORWARD_ONLY')}`],
+    ['Target loader', String(metrics.loaderStrategy || 'JDBC_MULTI_ROW')],
+    ['Checkpoint', `${Number(metrics.chunksCommitted || 0).toLocaleString()} committed / chunk ${Number(metrics.currentChunk || 0).toLocaleString()}`],
+    ['Throughput', `${Number(metrics.rowsPerSecond || 0).toLocaleString()} rows/s`],
+    ['Backpressure', `${queueDepth}/${queueCapacity || '-'} queued / ${Number(metrics.backpressureWaitMs || 0).toLocaleString()} ms wait`],
+    ['Heap', heapMax ? `${formatBytes(heapUsed)} / ${formatBytes(heapMax)} (${heapPercent}%)` : 'Not reported'],
+    ['Retries', Number(metrics.chunkRetries || 0).toLocaleString()],
+    ['Last durable commit', metrics.lastCheckpoint ? formatTime(String(metrics.lastCheckpoint)) : '-']
+  ];
+  if (metrics.loaderRouteReason) cells.splice(2, 0, ['Loader route', String(metrics.loaderRouteReason)]);
+  if (metrics.nativeLoadProfile) {
+    cells.splice(3, 0,
+      ['Oracle profile', `${String(metrics.nativeLoadProfile)} / ${metrics.nativeRecoverable === false ? 'rebuild required' : 'recoverable'}`],
+      ['Native result', `${Number(metrics.nativeRowsLoaded || 0).toLocaleString()} loaded / ${Number(metrics.nativeRowsRejected || 0).toLocaleString()} rejected`],
+      ['Authentication', String(metrics.nativeLoadAuthMode || 'deployment default')]
+    );
+  }
+  if (metrics.nativeEvidenceSha256) {
+    cells.push(['Evidence', `${String(metrics.nativeEvidenceSha256).slice(0, 16)}... / ${String(metrics.nativeEvidencePath || 'retained manifest')}`]);
+  }
+  return (
+    <div className="ds-runtime-evidence">
+      {cells.map(([label, value]) => (
+        <div key={label} className="ds-runtime-evidence-cell"><Text size="xs" c="dimmed" tt="uppercase" fw={750}>{label}</Text><Text size="sm" fw={720} truncate>{value}</Text></div>
+      ))}
+    </div>
   );
 }
 
@@ -389,6 +453,12 @@ function canCancel(status: string | null | undefined) {
   return ['PENDING', 'RUNNING', 'CANCEL_REQUESTED'].includes(String(status || '').toUpperCase());
 }
 
+function canResume(job: ProvisionJob) {
+  const status = String(job.status || '').toUpperCase();
+  const metrics = executionMetrics(job);
+  return ['FAILED', 'CANCELED', 'CANCELLED'].includes(status) && Boolean(metrics?.resumable) && Number(metrics?.chunksCommitted || 0) > 0;
+}
+
 function awaitingApproval(status: string | null | undefined) {
   return String(status || '').toUpperCase() === 'AWAITING_APPROVAL';
 }
@@ -417,16 +487,28 @@ function jobProgress(job: ProvisionJob) {
 }
 
 function rateAndEta(job: ProvisionJob, rowsDone: number, rowsTotal: number) {
+  const measured = Number(executionMetrics(job)?.rowsPerSecond || 0);
   if (!rowsDone || !job.startedAt) return '';
   const elapsed = (Date.now() - new Date(job.startedAt).getTime()) / 1000;
   if (!Number.isFinite(elapsed) || elapsed < 2) return '';
-  const rate = rowsDone / elapsed;
+  const rate = measured > 0 ? measured : rowsDone / elapsed;
   const rateText = rate >= 1 ? `${Math.round(rate).toLocaleString()} rows/s` : `${(rate * 60).toFixed(1)} rows/min`;
   if (rowsTotal > rowsDone && rate > 0) {
     const seconds = (rowsTotal - rowsDone) / rate;
     return `${seconds < 90 ? `~${Math.ceil(seconds)}s` : `~${Math.ceil(seconds / 60)}min`} left - ${rateText}`;
   }
   return rateText;
+}
+
+function executionMetrics(job: ProvisionJob) {
+  return parseObject(job.executionMetricsJson);
+}
+
+function formatBytes(value: number) {
+  if (!Number.isFinite(value) || value <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const index = Math.min(units.length - 1, Math.floor(Math.log(value) / Math.log(1024)));
+  return `${(value / Math.pow(1024, index)).toFixed(index < 2 ? 0 : 1)} ${units[index]}`;
 }
 
 function parseObject(value?: string | null): Record<string, unknown> | null {

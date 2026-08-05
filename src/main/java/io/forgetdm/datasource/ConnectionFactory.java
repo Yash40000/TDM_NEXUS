@@ -40,6 +40,9 @@ public class ConnectionFactory implements DisposableBean {
     private record Pool(String signature, HikariDataSource ds) {}
     private final Map<Long, Pool> pools = new ConcurrentHashMap<>();
 
+    /** Evidence returned to provisioning so the UI reports the physical source-read mode. */
+    public record BulkReadConfig(String engine, String cursorMode, int fetchRows, boolean transactionBound) {}
+
     /** Interactive connection: short read timeout so metadata browsing fails fast on a slow/dead server. */
     public Connection open(DataSourceEntity ds) {
         return open(ds, READ_TIMEOUT_SECONDS);
@@ -66,6 +69,27 @@ public class ConnectionFactory implements DisposableBean {
     /** Long-running connection for bulk loads — no (or large) socket read timeout so big loads aren't killed mid-flight. */
     public Connection openForBulk(DataSourceEntity ds) {
         return open(ds, LOAD_READ_TIMEOUT_SECONDS);
+    }
+
+    /**
+     * Configure a long-running source connection for bounded, server-side streaming. JDBC fetch size alone is
+     * not sufficient for PostgreSQL (it requires a transaction) and several drivers have their own cursor mode.
+     * Unsupported hints remain best-effort, but the transaction boundary is always explicit.
+     */
+    public BulkReadConfig configureBulkRead(Connection connection, int requestedFetchRows) throws java.sql.SQLException {
+        int fetchRows = Math.max(100, Math.min(requestedFetchRows <= 0 ? 2_000 : requestedFetchRows, 50_000));
+        SqlDialect dialect = SqlDialect.fromConnection(connection);
+        try { connection.setReadOnly(true); } catch (java.sql.SQLException ignored) { }
+        if (connection.getAutoCommit()) connection.setAutoCommit(false);
+        String mode = switch (dialect) {
+            case POSTGRES -> "SERVER_CURSOR";
+            case MYSQL -> "SERVER_CURSOR_FETCH";
+            case SQLSERVER -> "ADAPTIVE_RESPONSE_BUFFER";
+            case ORACLE -> "ROW_PREFETCH";
+            case DB2 -> "PROGRESSIVE_STREAMING";
+            default -> "FORWARD_ONLY_FETCH";
+        };
+        return new BulkReadConfig(dialect.name(), mode, fetchRows, true);
     }
 
     public Connection open(DataSourceEntity ds, int readTimeoutSeconds) {

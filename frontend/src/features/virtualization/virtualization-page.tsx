@@ -583,7 +583,15 @@ export function VirtualizationPage() {
         )}
       </Stack>
 
-      <CaptureDrawer key={`capture-${captureOpen}`} opened={canManage && captureOpen} onClose={() => setCaptureOpen(false)} dataSources={dataSources} onSubmit={submitCapture} submitting={mutations.captureSnapshot.isPending} />
+      <CaptureDrawer
+        key={`capture-${captureOpen}`}
+        opened={canManage && captureOpen}
+        onClose={() => setCaptureOpen(false)}
+        dataSources={dataSources}
+        zfs={zfsQuery.data}
+        onSubmit={submitCapture}
+        submitting={mutations.captureSnapshot.isPending}
+      />
       <ProvisionDrawer
         key={`provision-${provisionSnapshot?.id || 'closed'}`}
         opened={canManage && Boolean(provisionSnapshot)}

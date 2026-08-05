@@ -338,6 +338,7 @@ Required workloads:
 | 100 million rows / 500 tables | Concurrency, skew, metadata, and operational usability |
 | 1 TB | Pre-scale infrastructure and throughput validation |
 | 5 TB | Production-scale qualification, not an extrapolation |
+| 500 TB logical | Overflow-safe planning, bounded manifest traversal, checkpoint capacity, and exact restart |
 
 Every performance result must identify commit/image, hardware, topology, server/driver/client versions, schema,
 row width, LOB mix, worker/partition/batch settings, prep/load mode, loader strategy, and validation queries.
@@ -359,6 +360,26 @@ A claim that ForgeTDM handles 5 TB is allowed only after all of the following pa
 10. Verify UI/API progress remains timely and accurate without unbounded run-history or partition payloads.
 11. Retain sanitized logs, metrics, query plans, loader logs, validation reports, and signed results.
 12. Capacity owner signs the measured throughput and resource envelope; Product signs the supported topology.
+
+### 13.1 Five-hundred-terabyte logical qualification
+
+The 500 TB logical operation is an engineering gate, not a physical capacity claim. It must plan exactly
+500,000,000,000,000 bytes without overflow, reject checkpoint geometries that exceed persisted sequence capacity,
+traverse a sparse manifest with constant working memory, and resume an injected failure without missing or
+duplicating a chunk. The retained result must say `PHYSICAL_CERTIFICATION_PENDING` until the full staged physical
+gate runs on production-equivalent source and target infrastructure. Local streaming rates may be used for
+capacity-model projections only and must never be reported as measured database, masking, or loader throughput.
+
+### 13.2 Five-hundred-terabyte synthetic logical qualification
+
+The synthetic qualification must model exactly 500,000,000,000,000 bytes while respecting the supported DB
+per-table row ceiling. It must use the production row-range and global-row seed implementation to prove exact row
+coverage, single/partitioned replay equivalence, receiver-independent deterministic output, dependency-wave order,
+valid sampled FK domains, uniqueness capacity, bounded row retention, bounded receiver backpressure, and exact
+partition-boundary restart. The retained result must be
+`SYNTHETIC_LOGICAL_SCALE_PASS_PHYSICAL_CERTIFICATION_PENDING`; no physical 500 TB generation or throughput claim
+is permitted until the staged production-equivalent gate runs with real generators, constraints, LOBs, targets,
+loaders, telemetry, cancellation, restart, reconciliation, concurrency, and endurance evidence.
 
 ## 14. UX, accessibility, and visual regression
 

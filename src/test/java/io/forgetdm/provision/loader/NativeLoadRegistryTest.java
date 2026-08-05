@@ -17,6 +17,7 @@ class NativeLoadRegistryTest {
 
         NativeLoadStrategy strategy = registry.strategyFor(ds);
         assertEquals("ORACLE_SQLLOADER_DIRECT_PATH", strategy.strategy());
+        assertEquals("OracleSqlLoaderExecutor", strategy.executor());
 
         NativeLoadResult result = registry.execute(new NativeLoadRequest(ds, "APP", "CUSTOMERS",
                 List.of("ID", "NAME"), Path.of("target", "missing.tsv"), "\t", false, "INSERT", Map.of()));

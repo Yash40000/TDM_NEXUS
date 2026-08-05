@@ -75,6 +75,7 @@ class ProvisioningTenancyTest {
         OwnershipGuard ownership = new OwnershipGuard(audit);
         service = new ProvisioningService(
                 jobs,
+                mock(ProvisionChunkRepository.class),
                 mock(MaskingRuleRepository.class),
                 dataSources,
                 connections,
@@ -88,7 +89,8 @@ class ProvisioningTenancyTest {
                 mock(DbMaskPushdown.class),
                 access,
                 ownership,
-                references);
+                references,
+                mock(io.forgetdm.provision.loader.NativeLoadRegistry.class));
     }
 
     @Test

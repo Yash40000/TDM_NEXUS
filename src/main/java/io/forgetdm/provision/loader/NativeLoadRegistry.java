@@ -16,9 +16,7 @@ import java.util.Map;
 public class NativeLoadRegistry {
     private final List<NativeLoadExecutor> executors = List.of(
             new PostgresCopyLoadExecutor(),
-            new ExternalNativeLoadExecutor("ORACLE", "ORACLE_SQLLOADER_DIRECT_PATH",
-                    "FORGETDM_ORACLE_SQLLOADER_ENABLED", "FORGETDM_ORACLE_SQLLOADER_BIN", "JDBC_BATCH",
-                    "Oracle SQL*Loader direct path adapter."),
+            new OracleSqlLoaderExecutor(),
             new ExternalNativeLoadExecutor("SQLSERVER", "SQLSERVER_BULK_COPY",
                     "FORGETDM_SQLSERVER_BULK_COPY_ENABLED", "FORGETDM_SQLSERVER_BULK_COPY_BIN", "JDBC_MULTI_ROW",
                     "SQL Server bulk-copy adapter."),
@@ -116,10 +114,19 @@ public class NativeLoadRegistry {
         row.put("binaryPath", binaryConfigured && binary != null ? binary : "");
         row.put("status", available ? "READY" : enabled ? "MISSING_BINARY" : "FALLBACK");
         row.put("hint", builtIn ? "No setup needed." : "Set " + enabledEnv + "=true and " + binaryEnv + " to the vendor executable path.");
+        if ("ORACLE".equals(engine)) {
+            row.put("profiles", List.of("DIRECT_RECOVERABLE", "DIRECT_MINIMAL_REDO", "CONVENTIONAL_SAFE"));
+            row.put("authMode", NativeLoadSupport.firstNonBlank(System.getenv(OracleSqlLoaderExecutor.AUTH_ENV), "PASSWORD_STDIN"));
+            row.put("minimalRedoApproved", NativeLoadSupport.truthy(System.getenv(OracleSqlLoaderExecutor.MINIMAL_REDO_ENV)));
+            row.put("evidenceDirectory", NativeLoadSupport.firstNonBlank(System.getenv(OracleSqlLoaderExecutor.EVIDENCE_DIR_ENV),
+                    Path.of(System.getProperty("user.home"), ".forgetdm", "evidence", "native-loader").toString()));
+            row.put("evidenceRetentionDays", NativeLoadEvidenceRetentionService.retentionDays());
+            row.put("security", "Credential-free parameter files; wallet, OS authentication, or password through stdin");
+        }
         return row;
     }
 
-    static String engineOf(DataSourceEntity target) {
+    public static String engineOf(DataSourceEntity target) {
         if (target == null || target.getKind() == null || target.getKind().isBlank()) return "GENERIC";
         String engine = target.getKind().trim().toUpperCase(Locale.ROOT);
         return switch (engine) {
