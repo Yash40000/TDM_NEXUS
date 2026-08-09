@@ -54,7 +54,13 @@ type ApprovalDraft = {
   note: string;
 };
 
-export function ProvisionJobMonitor({ datasetId }: { datasetId: number }) {
+export function ProvisionJobMonitor({
+  datasetId,
+  datasetNames = {}
+}: {
+  datasetId?: number;
+  datasetNames?: Record<number, string>;
+}) {
   const queryClient = useQueryClient();
   const { confirm, confirmElement } = useConfirm();
   const { can } = usePermissions();
@@ -72,7 +78,10 @@ export function ProvisionJobMonitor({ datasetId }: { datasetId: number }) {
   const [sampleResult, setSampleResult] = useState<JobSample | null>(null);
 
   const jobs = useMemo(
-    () => (jobsQuery.data || []).filter((job) => job.datasetId === datasetId && job.jobType !== 'SYNTHETIC_LOAD'),
+    () => (jobsQuery.data || []).filter((job) =>
+      job.jobType !== 'SYNTHETIC_LOAD'
+      && (datasetId === undefined ? job.datasetId !== null && job.datasetId !== undefined : job.datasetId === datasetId)
+    ),
     [datasetId, jobsQuery.data]
   );
   const active = jobs.filter((job) => canCancel(job.status) || awaitingApproval(job.status)).length;
@@ -205,7 +214,9 @@ export function ProvisionJobMonitor({ datasetId }: { datasetId: number }) {
             {active ? <Badge color="blue" variant="light">{active} active or awaiting approval</Badge> : null}
           </Group>
           <Text size="sm" c="dimmed">
-            Live and completed runs for this blueprint. Table and row counters refresh while work is active.
+            {datasetId === undefined
+              ? 'Live and completed runs across DataScope. Open this history without selecting a blueprint.'
+              : 'Live and completed runs for this blueprint. Table and row counters refresh while work is active.'}
           </Text>
           {retentionDays > 0 ? <Text size="xs" c="dimmed">Completed run evidence is retained for {retentionDays} days.</Text> : null}
         </div>
@@ -244,6 +255,9 @@ export function ProvisionJobMonitor({ datasetId }: { datasetId: number }) {
                       <Table.Td>
                         <Text fw={760}>{job.name}</Text>
                         <Text size="xs" c="dimmed">#{job.id} - {job.jobType}</Text>
+                        {datasetId === undefined && job.datasetId ? (
+                          <Text size="xs" c="dimmed">Blueprint: {datasetNames[job.datasetId] || `#${job.datasetId}`}</Text>
+                        ) : null}
                         {job.message ? <Text size="xs" c="dimmed" lineClamp={2}>{job.message}</Text> : null}
                       </Table.Td>
                       <Table.Td><StatusPill value={job.status} /></Table.Td>

@@ -1,8 +1,8 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import { ActionIcon, Badge, Button, Drawer, Group, Loader, Paper, Stack, Text, Title, Tooltip } from '@mantine/core';
-import { IconDatabase, IconFolderOpen, IconPlus, IconRefresh } from '@tabler/icons-react';
+import { ActionIcon, Badge, Button, Drawer, Group, Loader, Modal, Paper, Stack, Text, Title, Tooltip } from '@mantine/core';
+import { IconDatabase, IconFolderOpen, IconHistory, IconPlus, IconRefresh } from '@tabler/icons-react';
 import { useQueryClient } from '@tanstack/react-query';
 
 import { ErrorBoundary } from '@/components/error-boundary';
@@ -24,6 +24,7 @@ import {
 import { BlueprintList } from './components/blueprint-list';
 import { SelectedBlueprintWorkspace } from './components/blueprint-workspace';
 import { CreateBlueprintPanel } from './components/create-blueprint-panel';
+import { ProvisionJobMonitor } from './components/job-monitor';
 
 export function DataScopePage() {
   const queryClient = useQueryClient();
@@ -34,6 +35,7 @@ export function DataScopePage() {
   const [workspaceDirty, setWorkspaceDirty] = useState(false);
   const [libraryOpened, setLibraryOpened] = useState(false);
   const [createOpened, setCreateOpened] = useState(false);
+  const [historyOpened, setHistoryOpened] = useState(false);
 
   // Never let a session-expiry redirect silently destroy unsaved blueprint edits (AUTH-003-05 / DEF-0003).
   useUnsavedGuard(workspaceDirty);
@@ -46,6 +48,10 @@ export function DataScopePage() {
   const selectedBlueprint = useMemo(
     () => blueprintsQuery.data?.find((item) => item.id === selectedId) || null,
     [blueprintsQuery.data, selectedId]
+  );
+  const blueprintNames = useMemo(
+    () => Object.fromEntries((blueprintsQuery.data || []).map((blueprint) => [blueprint.id, blueprint.name])),
+    [blueprintsQuery.data]
   );
 
   // File-only scopes have no relational catalog. A null query key also prevents
@@ -93,6 +99,9 @@ export function DataScopePage() {
             </div>
           </Group>
           <Group gap="xs" className="datascope-page-actions">
+            <Button variant="subtle" leftSection={<IconHistory size={16} />} onClick={() => setHistoryOpened(true)}>
+              Run history
+            </Button>
             <Button variant="subtle" leftSection={<IconFolderOpen size={16} />} onClick={() => setLibraryOpened(true)}>
               Blueprints <Badge size="xs" variant="light">{blueprintsQuery.data?.length || 0}</Badge>
             </Button>
@@ -176,6 +185,10 @@ export function DataScopePage() {
           }}
         />
       </Drawer>
+
+      <Modal opened={historyOpened} onClose={() => setHistoryOpened(false)} title="DataScope run history" fullScreen>
+        <ProvisionJobMonitor datasetNames={blueprintNames} />
+      </Modal>
     </main>
   );
 }
