@@ -61,6 +61,35 @@ class TimeFlowSchemaTest {
         }
     }
 
+    @Test
+    void rematerializeReplacesTablesWithCircularForeignKeys() throws Exception {
+        try (Connection c = DriverManager.getConnection(
+                "jdbc:h2:mem:timeflow-circular-replace;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE", "sa", "")) {
+            SnapshotManifest.TableManifest customers = new SnapshotManifest.TableManifest(
+                    "CUSTOMERS",
+                    List.of(
+                            new SnapshotManifest.ColumnInfo("CUSTOMER_ID", Types.BIGINT, "BIGINT", 19, 0, false),
+                            new SnapshotManifest.ColumnInfo("PRIMARY_ACCOUNT_ID", Types.BIGINT, "BIGINT", 19, 0, true)),
+                    List.of("CUSTOMER_ID"), 0, List.of());
+            SnapshotManifest.TableManifest accounts = new SnapshotManifest.TableManifest(
+                    "ACCOUNTS",
+                    List.of(
+                            new SnapshotManifest.ColumnInfo("ACCOUNT_ID", Types.BIGINT, "BIGINT", 19, 0, false),
+                            new SnapshotManifest.ColumnInfo("CUSTOMER_ID", Types.BIGINT, "BIGINT", 19, 0, true)),
+                    List.of("ACCOUNT_ID"), 0, List.of());
+            SnapshotManifest manifest = new SnapshotManifest(1, "BANKING", List.of(customers, accounts), List.of(
+                    new SnapshotManifest.FkInfo("CUSTOMERS", List.of("PRIMARY_ACCOUNT_ID"), "ACCOUNTS", List.of("ACCOUNT_ID")),
+                    new SnapshotManifest.FkInfo("ACCOUNTS", List.of("CUSTOMER_ID"), "CUSTOMERS", List.of("CUSTOMER_ID"))));
+
+            TimeFlowEngine engine = new TimeFlowEngine(new ChunkStore());
+            engine.materialize(c, SqlDialect.H2, manifest);
+            engine.materialize(c, SqlDialect.H2, manifest);
+
+            assertTrue(tableExists(c, "BANKING", "CUSTOMERS"));
+            assertTrue(tableExists(c, "BANKING", "ACCOUNTS"));
+        }
+    }
+
     private static SnapshotManifest.TableManifest table(String table, String id) {
         return new SnapshotManifest.TableManifest(
                 table,

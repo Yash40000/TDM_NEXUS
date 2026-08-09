@@ -206,24 +206,28 @@ public class TimeFlowEngine {
             case SQLSERVER -> "IF OBJECT_ID(N'" + sqlServerObjectName(schema, table) + "', N'U') IS NOT NULL DROP TABLE " + qt;
             case ORACLE    -> "BEGIN EXECUTE IMMEDIATE 'DROP TABLE " + qt + " CASCADE CONSTRAINTS'; EXCEPTION WHEN OTHERS THEN IF SQLCODE != -942 THEN RAISE; END IF; END;";
             case DB2       -> "DROP TABLE " + qt;   // caller suppresses "table not found" (SQLCODE -204)
-            default        -> "DROP TABLE IF EXISTS " + qt;  // Postgres, H2, MySQL, Generic
+            // Portable H2 VDBs and PostgreSQL targets may contain circular or self-referencing
+            // foreign keys. CASCADE removes only dependent schema objects; the tables are rebuilt
+            // immediately from the governed manifest below.
+            case H2, POSTGRES -> "DROP TABLE IF EXISTS " + qt + " CASCADE";
+            default        -> "DROP TABLE IF EXISTS " + qt;  // MySQL, Teradata, Generic
         };
     }
 
     /** Drop the manifest's tables from a target (children before parents). Missing tables are skipped. */
     public void dropTables(Connection target, SnapshotManifest manifest) {
-        String schema = normalizedTargetSchema(target, manifest.schemaName());
-        List<String> order = new ArrayList<>(manifest.tables().stream().map(SnapshotManifest.TableManifest::name).toList());
-        // children first: reverse a parent-first topological order over the FK edges
-        order.sort(Comparator.comparingInt(t -> depth(t, manifest)));
-        Collections.reverse(order);
-        for (String table : order) {
+        try {
+            boolean auto = target.getAutoCommit();
+            target.setAutoCommit(false);
             try (Statement st = target.createStatement()) {
-                st.execute("DROP TABLE " + q(schema, table));
-            } catch (SQLException ignored) {
-                // table may not exist yet on this target
+                String schema = normalizedTargetSchema(target, manifest.schemaName());
+                dropTablesIfExist(st, SqlDialect.fromConnection(target), manifest, schema);
+                target.commit();
+            } finally {
+                target.setAutoCommit(auto);
             }
-        }
+        } catch (ApiException e) { throw e; }
+        catch (Exception e) { throw ApiException.bad("Could not clear VDB target tables: " + e.getMessage()); }
     }
 
     private int depth(String table, SnapshotManifest manifest) {
