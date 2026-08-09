@@ -24,8 +24,9 @@ public class CdcController {
 
     /** Is the source configured for log-based CDC (wal_level, replication privilege, slots)? */
     @GetMapping("/datasources/{id}/preflight")
-    public CdcService.Preflight preflight(@PathVariable Long id) {
-        return svc.preflight(id);
+    public CdcService.Preflight preflight(@PathVariable Long id,
+                                          @RequestParam(required = false) String controlSchema) {
+        return svc.preflight(id, controlSchema);
     }
 
     @GetMapping("/datasources/{id}/status")
@@ -46,7 +47,8 @@ public class CdcController {
                                     @RequestBody(required = false) Map<String, Object> body) {
         String schema = body == null ? null : (String) body.get("schema");
         List<String> tables = body == null ? null : (List<String>) body.get("tables");
-        return svc.enable(id, schema, tables);
+        String controlSchema = body == null ? null : str(body, "controlSchema");
+        return svc.enable(id, schema, tables, controlSchema);
     }
 
     @PostMapping("/datasources/{id}/disable")

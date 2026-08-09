@@ -344,6 +344,15 @@ export function CaptureDrawer({
 
   const schemasQuery = useVirtSchemas(dataSourceId ? Number(dataSourceId) : null);
   const selectedSource = dataSources.find((source) => String(source.id) === dataSourceId) || null;
+  const selectedKind = (selectedSource?.kind || '').toLowerCase();
+  const selectedUrl = (selectedSource?.jdbcUrl || '').toLowerCase();
+  const isDb2Zos = selectedKind.includes('db2zos') || selectedKind.includes('db2_zos') || selectedKind.includes('z/os');
+  const isPostgres = selectedKind.includes('postgres') || selectedUrl.startsWith('jdbc:postgresql:');
+  const providerOptions = [
+    { value: 'POOL', label: 'Storage pool (portable logical VDB)' },
+    { value: 'ZFS', label: isDb2Zos ? 'ZFS manifest clone + isolated Db2 runtime' : 'ZFS copy-on-write' },
+    ...(isPostgres ? [{ value: 'CONTAINER', label: 'Container image' }] : [])
+  ];
 
   const submit = () => {
     if (!dataSourceId) return;
@@ -401,11 +410,7 @@ export function CaptureDrawer({
         <Select
           label="Provider"
           description="Choose the physical storage path used for this snapshot."
-          data={[
-            { value: 'POOL', label: 'Storage pool (logical dedup)' },
-            { value: 'ZFS', label: 'ZFS copy-on-write (real thin clone)' },
-            { value: 'CONTAINER', label: 'Container image' }
-          ]}
+          data={providerOptions}
           value={provider}
           onChange={(value) => setProvider(value || 'POOL')}
         />
@@ -420,6 +425,13 @@ export function CaptureDrawer({
           <Text size="xs" c="dimmed">
             Logical chunk-store snapshots are portable and deduplicated, but they are not storage-level copy-on-write clones.
           </Text>
+        ) : null}
+        {isDb2Zos ? (
+          <Alert color="indigo" title="Db2 for z/OS virtualization path">
+            Forge captures a read-only, schema-aware logical baseline over JDBC. POOL can materialize it into a registered target;
+            ZFS thin-clones the governed manifest and starts an isolated writable Db2-compatible test runtime. Neither option claims
+            to clone production z/OS DASD or alter the source subsystem.
+          </Alert>
         ) : null}
         <Group justify="flex-end">
           <Button variant="default" onClick={onClose}>
@@ -443,6 +455,11 @@ export function CaptureDrawer({
         onPick={(value) => {
           setDataSourceId(value);
           setSchemaName('');
+          const source = dataSources.find((candidate) => String(candidate.id) === value);
+          const sourceKind = (source?.kind || '').toLowerCase();
+          const sourceUrl = (source?.jdbcUrl || '').toLowerCase();
+          const postgres = sourceKind.includes('postgres') || sourceUrl.startsWith('jdbc:postgresql:');
+          if (!postgres && provider === 'CONTAINER') setProvider('POOL');
         }}
         emptyText="No data sources found."
       />
@@ -483,6 +500,9 @@ export function ProvisionDrawer({
   const [targetBrowse, setTargetBrowse] = useState(false);
 
   const selectedTarget = dataSources.find((source) => String(source.id) === targetDataSourceId) || null;
+  const snapshotSource = dataSources.find((source) => source.id === snapshot?.sourceId) || null;
+  const snapshotKind = (snapshotSource?.kind || '').toLowerCase();
+  const isDb2ZosSnapshot = snapshotKind.includes('db2zos') || snapshotKind.includes('db2_zos') || snapshotKind.includes('z/os');
 
   const canSubmit = Boolean(snapshot) && name.trim().length > 0;
   const submit = () => {
@@ -500,9 +520,18 @@ export function ProvisionDrawer({
     <Drawer opened={opened} onClose={onClose} position="right" size="md" title="Provision virtual database">
       <Stack gap="md">
         {snapshot ? (
-          <Alert color="blue" variant="light">
-            Thin-clone from <b>{snapshot.name}</b> — shares blocks with the snapshot, so it provisions in seconds and uses almost no
-            extra space.
+          <Alert color={isDb2ZosSnapshot ? 'indigo' : 'blue'} variant="light">
+            {isDb2ZosSnapshot ? (
+              <>
+                Provision from <b>{snapshot.name}</b> into an isolated writable Db2-compatible runtime. The governed snapshot and ZFS
+                manifest are shared; table rows are materialized and verified before the VDB becomes ready.
+              </>
+            ) : (
+              <>
+                Provision from <b>{snapshot.name}</b>. Physical providers share storage blocks; logical providers materialize the
+                governed snapshot into the selected target.
+              </>
+            )}
           </Alert>
         ) : null}
         <TextInput
@@ -518,6 +547,7 @@ export function ProvisionDrawer({
           placeholder="Default target — browse to pick"
           value={selectedTarget ? `${selectedTarget.name} (${selectedTarget.kind || 'db'})` : ''}
           readOnly
+          disabled={isDb2ZosSnapshot && snapshot?.provider === 'ZFS'}
           onClick={() => setTargetBrowse(true)}
           styles={{ input: { cursor: 'pointer' } }}
           rightSectionWidth={targetDataSourceId ? 58 : 34}
@@ -540,12 +570,13 @@ export function ProvisionDrawer({
         />
         <Select
           label="Target environment"
-          description="ZFS snapshots only — SSH host that mounts the clone"
+          description={isDb2ZosSnapshot ? 'Not used for a materialized Db2 z/OS logical snapshot' : 'ZFS snapshots only — SSH host that mounts the clone'}
           placeholder="None"
           data={environments.map((env) => ({ value: String(env.id), label: `${env.name} (${env.host})` }))}
           value={environmentId}
           onChange={setEnvironmentId}
           clearable
+          disabled={isDb2ZosSnapshot}
         />
         <TextInput
           label="Point in time"
@@ -553,6 +584,7 @@ export function ProvisionDrawer({
           placeholder="2026-07-12T10:00:00Z"
           value={pointInTime}
           onChange={(event) => setPointInTime(event.currentTarget.value)}
+          disabled={isDb2ZosSnapshot}
         />
         <Group justify="flex-end">
           <Button variant="default" onClick={onClose}>

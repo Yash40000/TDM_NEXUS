@@ -24,7 +24,7 @@ export function isCdcCapable(ds: DataSource): boolean {
   const isDb2Zos = kind.includes('db2zos') || kind.includes('db2_zos') || kind.includes('z/os');
   const isDb2Luw = !isDb2Zos &&
     (kind === 'db2' || kind.includes('db2udb') || kind.includes('db2luw') || url.startsWith('jdbc:db2:'));
-  return kind.includes('postgres') || kind.includes('oracle') || isDb2Luw;
+  return kind.includes('postgres') || kind.includes('oracle') || isDb2Luw || isDb2Zos;
 }
 
 export function useCdcDataSources() {
@@ -50,12 +50,13 @@ export function useCdcStatus(dataSourceId: number | null) {
   });
 }
 
-export function useCdcPreflight(dataSourceId: number | null) {
+export function useCdcPreflight(dataSourceId: number | null, controlSchema?: string) {
+  const query = controlSchema?.trim() ? `?controlSchema=${encodeURIComponent(controlSchema.trim())}` : '';
   return useQuery({
-    queryKey: ['cdc', 'preflight', dataSourceId],
+    queryKey: ['cdc', 'preflight', dataSourceId, controlSchema?.trim() || 'default'],
     enabled: dataSourceId != null,
     retry: false,
-    queryFn: () => apiFetch<CdcPreflight>(`${BASE}/${dataSourceId}/preflight`)
+    queryFn: () => apiFetch<CdcPreflight>(`${BASE}/${dataSourceId}/preflight${query}`)
   });
 }
 
@@ -76,7 +77,7 @@ export function useCdcMutations(dataSourceId: number | null) {
   };
 
   const enable = useMutation({
-    mutationFn: (body: { schema?: string; tables?: string[] }) =>
+    mutationFn: (body: { schema?: string; tables?: string[]; controlSchema?: string }) =>
       apiPost<CdcStatus>(`${BASE}/${dataSourceId}/enable`, body),
     onSuccess: invalidate
   });

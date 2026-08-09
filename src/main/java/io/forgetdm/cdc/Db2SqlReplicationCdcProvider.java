@@ -32,7 +32,7 @@ import java.util.Set;
 import java.util.TreeMap;
 
 /**
- * Native Db2 LUW CDC through IBM SQL Replication.
+ * Native Db2 LUW and Db2 for z/OS CDC through IBM SQL Replication.
  *
  * <p>The IBM Capture program reads the Db2 recovery log and writes committed row images to the
  * registered CD tables. Forge reads those CD tables by commit sequence; it never rescans the source
@@ -46,23 +46,22 @@ public class Db2SqlReplicationCdcProvider implements CdcProvider {
     private static final Set<String> META_COLUMNS = Set.of(
             "IBMSNAP_COMMITSEQ", "IBMSNAP_INTENTSEQ", "IBMSNAP_OPERATION");
 
-    private final String captureSchema;
+    private final String defaultCaptureSchema;
     private final ObjectMapper json;
 
     public Db2SqlReplicationCdcProvider(
             @Value("${forgetdm.cdc.db2-capture-schema:ASN}") String captureSchema,
             ObjectMapper json) {
-        this.captureSchema = captureSchema == null || captureSchema.isBlank()
-                ? "ASN" : captureSchema.trim().toUpperCase(Locale.ROOT);
+        this.defaultCaptureSchema = normalizeControlSchema(captureSchema, "ASN");
         this.json = json;
     }
 
     @Override
     public boolean supports(DataSourceEntity ds) {
         String kind = lower(ds.getKind());
-        if (kind.contains("db2zos") || kind.contains("db2_zos") || kind.contains("z/os")) return false;
         String url = lower(ds.getJdbcUrl());
         return kind.equals("db2") || kind.contains("db2udb") || kind.contains("db2luw")
+                || isZos(ds)
                 || url.startsWith("jdbc:db2:");
     }
 
@@ -70,17 +69,30 @@ public class Db2SqlReplicationCdcProvider implements CdcProvider {
     public String mechanism() { return "IBM Db2 SQL Replication (recovery log)"; }
 
     @Override
+    public String mechanism(DataSourceEntity ds) {
+        return isZos(ds)
+                ? "IBM Db2 for z/OS SQL Capture (recovery log / CD tables)"
+                : mechanism();
+    }
+
+    @Override
     public String pluginName() { return "ibm_sql_replication"; }
 
     @Override
     public Preflight preflight(DataSourceEntity ds) {
+        return preflight(ds, new CaptureOptions(defaultCaptureSchema));
+    }
+
+    @Override
+    public Preflight preflight(DataSourceEntity ds, CaptureOptions options) {
+        String captureSchema = controlSchema(options);
         List<String> messages = new ArrayList<>();
         try (Connection c = open(ds)) {
-            RegistrationCounts counts = registrationCounts(c);
+            RegistrationCounts counts = registrationCounts(c, captureSchema);
             if (counts.total == 0) {
                 messages.add("No IBM SQL Replication registrations exist in capture schema "
                         + captureSchema + ". Create Capture control tables and register the source "
-                        + "tables with ASNCLP before enabling CDC.");
+                        + "tables with ASNCLP before enabling CDC. Source tables must use DATA CAPTURE CHANGES.");
             } else if (counts.active == 0) {
                 messages.add(counts.total + " registration(s) exist but none are active. Start the "
                         + "IBM Capture program and complete the supported CAPSTART handshake.");
@@ -90,7 +102,7 @@ public class Db2SqlReplicationCdcProvider implements CdcProvider {
                         + "the asncap log, repair the registration, and reactivate it.");
             }
 
-            Timestamp checkpointTs = latestCaptureTime(c);
+            Timestamp checkpointTs = latestCaptureTime(c, captureSchema);
             if (checkpointTs == null) {
                 messages.add("No IBM Capture restart checkpoint is visible. Verify that asncap is "
                         + "running for database " + ds.getName() + " and capture schema " + captureSchema + ".");
@@ -102,9 +114,13 @@ public class Db2SqlReplicationCdcProvider implements CdcProvider {
                 }
             }
 
-            String archive = dbConfig(c, "logarchmeth1");
-            String status = (archive == null ? "Db2 recovery log" : "LOGARCHMETH1=" + archive)
+            String archive = isZos(ds) ? null : dbConfig(c, "logarchmeth1");
+            String platform = isZos(ds) ? "Db2 z/OS SQL Capture" : "Db2 LUW SQL Capture";
+            String status = (archive == null ? platform : "LOGARCHMETH1=" + archive)
                     + "; active registrations " + counts.active + "/" + counts.total;
+            if (isZos(ds) && counts.active > 0 && counts.stopped == 0) {
+                messages.add("Db2 z/OS registration and restart checkpoints are ready. IFI 306 filtering is an optional DBA-operated Capture performance setting; Forge does not alter subsystem parameters.");
+            }
             return new Preflight(counts.active > 0 && counts.stopped == 0,
                     status, true, messages);
         } catch (Exception e) {
@@ -116,8 +132,15 @@ public class Db2SqlReplicationCdcProvider implements CdcProvider {
 
     @Override
     public void validateScope(DataSourceEntity ds, String schema, List<String> tables) {
+        validateScope(ds, schema, tables, new CaptureOptions(defaultCaptureSchema));
+    }
+
+    @Override
+    public void validateScope(DataSourceEntity ds, String schema, List<String> tables,
+                              CaptureOptions options) {
+        String captureSchema = controlSchema(options);
         try (Connection c = open(ds)) {
-            List<Registration> registered = registrations(c, schema, tables, false);
+            List<Registration> registered = registrations(c, captureSchema, schema, tables, false);
             List<Registration> active = registered.stream()
                     .filter(registration -> "A".equalsIgnoreCase(registration.state))
                     .toList();
@@ -148,12 +171,27 @@ public class Db2SqlReplicationCdcProvider implements CdcProvider {
 
     @Override
     public String currentLogPosition(DataSourceEntity ds) {
-        try (Connection c = open(ds)) { return currentPosition(c); }
+        try (Connection c = open(ds)) { return currentPosition(c, defaultCaptureSchema); }
+        catch (Exception e) { return null; }
+    }
+
+    @Override
+    public String currentLogPosition(DataSourceEntity ds, CdcCaptureEntity capture) {
+        try (Connection c = open(ds)) { return currentPosition(c, controlSchema(capture)); }
         catch (Exception e) { return null; }
     }
 
     @Override
     public Long lag(DataSourceEntity ds, String confirmedPosition) {
+        return lag(ds, defaultCaptureSchema, confirmedPosition);
+    }
+
+    @Override
+    public Long lag(DataSourceEntity ds, CdcCaptureEntity capture, String confirmedPosition) {
+        return lag(ds, controlSchema(capture), confirmedPosition);
+    }
+
+    private Long lag(DataSourceEntity ds, String captureSchema, String confirmedPosition) {
         if (!isCommitSequence(confirmedPosition)) return null;
         String sql = "SELECT COUNT(*) FROM " + q(captureSchema)
                 + ".IBMSNAP_UOW WHERE HEX(IBMSNAP_COMMITSEQ) > ?";
@@ -170,9 +208,17 @@ public class Db2SqlReplicationCdcProvider implements CdcProvider {
 
     @Override
     public SlotInfo createSlot(DataSourceEntity ds, String slotName) {
+        return createSlot(ds, slotName, new CaptureOptions(defaultCaptureSchema));
+    }
+
+    @Override
+    public SlotInfo createSlot(DataSourceEntity ds, String slotName, CaptureOptions options) {
+        String captureSchema = controlSchema(options);
         try (Connection c = open(ds)) {
-            String position = currentPosition(c);
-            return new SlotInfo("asn:" + slotName, position, position);
+            String position = currentPosition(c, captureSchema);
+            String prefix = isZos(ds) ? "asn-zos:" : "asn:";
+            return new SlotInfo(prefix + captureSchema.toLowerCase(Locale.ROOT) + ":" + slotName,
+                    position, position);
         } catch (Exception e) {
             throw ApiException.bad("Cannot establish the Db2 CDC checkpoint: " + rootMessage(e));
         }
@@ -188,17 +234,18 @@ public class Db2SqlReplicationCdcProvider implements CdcProvider {
     public PollResult poll(DataSourceEntity ds, CdcCaptureEntity capture,
                            int maxChanges, long budgetMillis) {
         String after = normalizePosition(capture.getConfirmedLsn());
+        String captureSchema = controlSchema(capture);
         int limit = Math.max(1, maxChanges);
         try (Connection c = open(ds)) {
             List<Registration> registrations = registrations(
-                    c, capture.getSchemaName(), readTables(capture.getTablesJson()), true);
+                    c, captureSchema, capture.getSchemaName(), readTables(capture.getTablesJson()), true);
             if (registrations.isEmpty()) {
                 throw ApiException.bad("No active IBM SQL Replication registration matches the "
                         + "configured Db2 CDC scope.");
             }
 
             List<Pointer> pointers = firstPointers(c, registrations, after, limit + 1);
-            String current = currentPosition(c);
+            String current = currentPosition(c, captureSchema);
             if (pointers.isEmpty()) return new PollResult(List.of(), current, true);
 
             pointers.sort(Comparator.comparing(Pointer::commitSeq).thenComparing(Pointer::intentSeq));
@@ -311,7 +358,8 @@ public class Db2SqlReplicationCdcProvider implements CdcProvider {
         return new ArrayList<>(ordered.values());
     }
 
-    private List<Registration> registrations(Connection c, String requestedSchema,
+    private List<Registration> registrations(Connection c, String captureSchema,
+                                             String requestedSchema,
                                              List<String> requestedTables, boolean activeOnly)
             throws SQLException {
         String sql = "SELECT SOURCE_OWNER, SOURCE_TABLE, CD_OWNER, CD_TABLE, STATE FROM "
@@ -336,7 +384,7 @@ public class Db2SqlReplicationCdcProvider implements CdcProvider {
         return out;
     }
 
-    private RegistrationCounts registrationCounts(Connection c) throws SQLException {
+    private RegistrationCounts registrationCounts(Connection c, String captureSchema) throws SQLException {
         String sql = "SELECT COUNT(*), "
                 + "COALESCE(SUM(CASE WHEN STATE='A' THEN 1 ELSE 0 END),0), "
                 + "COALESCE(SUM(CASE WHEN STATE='S' THEN 1 ELSE 0 END),0) FROM "
@@ -347,7 +395,7 @@ public class Db2SqlReplicationCdcProvider implements CdcProvider {
         }
     }
 
-    private String currentPosition(Connection c) throws SQLException {
+    private String currentPosition(Connection c, String captureSchema) throws SQLException {
         String uow = scalar(c, "SELECT MAX(HEX(IBMSNAP_COMMITSEQ)) FROM "
                 + q(captureSchema) + ".IBMSNAP_UOW");
         if (isCommitSequence(uow)) return uow;
@@ -356,7 +404,7 @@ public class Db2SqlReplicationCdcProvider implements CdcProvider {
         return isCommitSequence(restart) ? restart : zeroPosition();
     }
 
-    private Timestamp latestCaptureTime(Connection c) {
+    private Timestamp latestCaptureTime(Connection c, String captureSchema) {
         try {
             String sql = "SELECT MAX(CURR_COMMIT_TIME) FROM " + q(captureSchema) + ".IBMSNAP_RESTART";
             try (Statement st = c.createStatement(); ResultSet rs = st.executeQuery(sql)) {
@@ -382,6 +430,29 @@ public class Db2SqlReplicationCdcProvider implements CdcProvider {
         if (ds.getUsername() != null) properties.setProperty("user", ds.getUsername());
         if (ds.getPassword() != null) properties.setProperty("password", ds.getPassword());
         return DriverManager.getConnection(ds.getJdbcUrl(), properties);
+    }
+
+    private String controlSchema(CaptureOptions options) {
+        return normalizeControlSchema(options == null ? null : options.controlSchema(), defaultCaptureSchema);
+    }
+
+    private String controlSchema(CdcCaptureEntity capture) {
+        return normalizeControlSchema(capture == null ? null : capture.getControlSchema(), defaultCaptureSchema);
+    }
+
+    static String normalizeControlSchema(String value, String fallback) {
+        String schema = value == null || value.isBlank() ? fallback : value.trim();
+        if (schema == null || schema.isBlank()) schema = "ASN";
+        if (!schema.matches("[A-Za-z_][A-Za-z0-9_@$#]{0,127}")) {
+            throw ApiException.bad("IBM Capture control schema must be an unquoted Db2 identifier (letters, digits, _, @, $, or #; maximum 128 characters).");
+        }
+        return schema.toUpperCase(Locale.ROOT);
+    }
+
+    static boolean isZos(DataSourceEntity ds) {
+        String kind = lower(ds == null ? null : ds.getKind());
+        return kind.contains("db2zos") || kind.contains("db2_zos")
+                || kind.contains("db2 z/os") || kind.contains("z/os");
     }
 
     private static String readValue(ResultSet rs, int index, int type) throws SQLException {

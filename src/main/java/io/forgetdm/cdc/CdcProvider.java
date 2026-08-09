@@ -18,14 +18,25 @@ public interface CdcProvider {
     /** Human name of the log mechanism, e.g. "PostgreSQL logical replication". */
     String mechanism();
 
+    /** Data-source-aware mechanism name for families such as Db2 LUW and Db2 for z/OS. */
+    default String mechanism(DataSourceEntity ds) { return mechanism(); }
+
     /** Short plugin/engine identifier stored on the capture, e.g. "test_decoding" or "logminer". */
     String pluginName();
 
     /** Check the source is configured for log-based CDC before any slot is created. */
     Preflight preflight(DataSourceEntity ds);
 
+    /** Check readiness using capture-definition options that must remain stable after enablement. */
+    default Preflight preflight(DataSourceEntity ds, CaptureOptions options) { return preflight(ds); }
+
     /** Validate that an engine-specific capture definition covers the requested schema/tables. */
     default void validateScope(DataSourceEntity ds, String schema, List<String> tables) { }
+
+    default void validateScope(DataSourceEntity ds, String schema, List<String> tables,
+                               CaptureOptions options) {
+        validateScope(ds, schema, tables);
+    }
 
     /**
      * Current transaction-log position (Postgres LSN / Oracle SCN / Db2 commit sequence) read cheaply, without creating a
@@ -34,11 +45,19 @@ public interface CdcProvider {
      */
     default String currentLogPosition(DataSourceEntity ds) { return null; }
 
+    default String currentLogPosition(DataSourceEntity ds, CdcCaptureEntity capture) {
+        return currentLogPosition(ds);
+    }
+
     /**
      * How far the confirmed checkpoint lags the current log position — Postgres: WAL bytes;
      * Oracle: SCN delta; Db2: committed UOW count. Null if it can't be computed.
      */
     default Long lag(DataSourceEntity ds, String confirmedPosition) { return null; }
+
+    default Long lag(DataSourceEntity ds, CdcCaptureEntity capture, String confirmedPosition) {
+        return lag(ds, confirmedPosition);
+    }
 
     /** Unit returned by {@link #lag(DataSourceEntity, String)}. */
     default String lagUnit() { return "positions"; }
@@ -46,8 +65,16 @@ public interface CdcProvider {
     /** Create (idempotently) the replication slot; returns the starting LSN checkpoint. */
     SlotInfo createSlot(DataSourceEntity ds, String slotName);
 
+    default SlotInfo createSlot(DataSourceEntity ds, String slotName, CaptureOptions options) {
+        return createSlot(ds, slotName);
+    }
+
     /** Drop the replication slot so the server can reclaim WAL. */
     void dropSlot(DataSourceEntity ds, String slotName);
+
+    default void dropSlot(DataSourceEntity ds, CdcCaptureEntity capture) {
+        dropSlot(ds, capture.getSlotName());
+    }
 
     /**
      * Read pending changes from the log starting at {@code capture.confirmedLsn}, up to
@@ -59,6 +86,8 @@ public interface CdcProvider {
     // ---------------------------------------------------------------- value types
 
     record Preflight(boolean ok, String logLevel, boolean privileged, List<String> messages) {}
+
+    record CaptureOptions(String controlSchema) {}
 
     record SlotInfo(String slotName, String restartLsn, String confirmedLsn) {}
 

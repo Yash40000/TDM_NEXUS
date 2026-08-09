@@ -62,10 +62,14 @@ public class CdcService {
     // ------------------------------------------------------------------ queries
 
     public Preflight preflight(Long dataSourceId) {
+        return preflight(dataSourceId, null);
+    }
+
+    public Preflight preflight(Long dataSourceId, String controlSchema) {
         DataSourceEntity ds = requireVisibleDataSource(dataSourceId);
         CdcProvider provider = providerFor(ds);
-        CdcProvider.Preflight p = provider.preflight(ds);
-        return new Preflight(provider.mechanism(), p.ok(), p.logLevel(), p.privileged(), p.messages());
+        CdcProvider.Preflight p = provider.preflight(ds, new CdcProvider.CaptureOptions(controlSchema));
+        return new Preflight(provider.mechanism(ds), p.ok(), p.logLevel(), p.privileged(), p.messages());
     }
 
     public Status status(Long dataSourceId) {
@@ -73,9 +77,9 @@ public class CdcService {
         CdcProvider provider = providerFor(ds);
         Optional<CdcCaptureEntity> maybe = captures.findByDataSourceId(dataSourceId);
         if (maybe.isEmpty()) {
-            return new Status(dataSourceId, ds.getName(), provider.mechanism(),
+            return new Status(dataSourceId, ds.getName(), provider.mechanism(ds),
                     false, "INACTIVE", null, null, null, 0, 0, null, null, null, null,
-                    provider.lagUnit());
+                    provider.lagUnit(), null);
         }
         CdcCaptureEntity c = maybe.get();
         assertCanTouch(c);
@@ -83,13 +87,14 @@ public class CdcService {
         String currentPosition = null;
         Long lag = null;
         if ("ACTIVE".equals(c.getStatus())) {
-            try { currentPosition = provider.currentLogPosition(ds); } catch (Exception ignored) {}
-            try { lag = provider.lag(ds, c.getConfirmedLsn()); } catch (Exception ignored) {}
+            try { currentPosition = provider.currentLogPosition(ds, c); } catch (Exception ignored) {}
+            try { lag = provider.lag(ds, c, c.getConfirmedLsn()); } catch (Exception ignored) {}
         }
-        return new Status(dataSourceId, ds.getName(), provider.mechanism(),
+        return new Status(dataSourceId, ds.getName(), provider.mechanism(ds),
                 "ACTIVE".equals(c.getStatus()), c.getStatus(), c.getSlotName(),
                 c.getConfirmedLsn(), c.getRestartLsn(), c.getRowsCaptured(), buffered,
-                c.getLastPolledAt(), c.getLastError(), currentPosition, lag, provider.lagUnit());
+                c.getLastPolledAt(), c.getLastError(), currentPosition, lag, provider.lagUnit(),
+                c.getControlSchema());
     }
 
     public List<CdcChangeEntity> recentChanges(Long dataSourceId, int limit) {
@@ -102,8 +107,14 @@ public class CdcService {
     // ------------------------------------------------------------------ lifecycle
 
     public Status enable(Long dataSourceId, String schema, List<String> tables) {
+        return enable(dataSourceId, schema, tables, null);
+    }
+
+    public Status enable(Long dataSourceId, String schema, List<String> tables,
+                         String controlSchema) {
         DataSourceEntity ds = requireVisibleDataSource(dataSourceId);
         CdcProvider provider = providerFor(ds);
+        CdcProvider.CaptureOptions options = new CdcProvider.CaptureOptions(controlSchema);
 
         Optional<CdcCaptureEntity> existing = captures.findByDataSourceId(dataSourceId);
         if (existing.isPresent() && "ACTIVE".equals(existing.get().getStatus())) {
@@ -111,19 +122,21 @@ public class CdcService {
             return status(dataSourceId);
         }
 
-        CdcProvider.Preflight pf = provider.preflight(ds);
+        CdcProvider.Preflight pf = provider.preflight(ds, options);
         if (!pf.ok()) {
             throw ApiException.bad("Source is not ready for log-based CDC: " + String.join(" ", pf.messages()));
         }
-        provider.validateScope(ds, schema, tables);
+        provider.validateScope(ds, schema, tables, options);
 
         String slot = slotName(dataSourceId);
-        CdcProvider.SlotInfo slotInfo = provider.createSlot(ds, slot);
+        CdcProvider.SlotInfo slotInfo = provider.createSlot(ds, slot, options);
 
         CdcCaptureEntity c = existing.orElseGet(CdcCaptureEntity::new);
         c.setDataSourceId(dataSourceId);
         c.setSlotName(slot);
         c.setPlugin(provider.pluginName());
+        c.setControlSchema(controlSchema == null || controlSchema.isBlank()
+                ? null : controlSchema.trim().toUpperCase(Locale.ROOT));
         c.setSchemaName(schema);
         c.setTablesJson(writeTables(tables));
         c.setStatus("ACTIVE");
@@ -149,7 +162,7 @@ public class CdcService {
         assertCanTouch(c);
         DataSourceEntity ds = dataSources.get(dataSourceId);
         CdcProvider provider = providerFor(ds);
-        provider.dropSlot(ds, c.getSlotName());
+        provider.dropSlot(ds, c);
         c.setStatus("INACTIVE");
         captures.save(c);
         audit.log(actor(), "CDC_DISABLED", "dataSource=" + ds.getName() + " slot=" + c.getSlotName());
@@ -321,7 +334,7 @@ public class CdcService {
         return providers.stream().filter(p -> p.supports(ds)).findFirst()
                 .orElseThrow(() -> ApiException.bad(
                         "Log-based CDC is not yet supported for source '" + ds.getName()
-                                + "'. Supported today: PostgreSQL, Oracle, and IBM Db2 LUW/UDB."));
+                                + "'. Supported today: PostgreSQL, Oracle, IBM Db2 LUW/UDB, and IBM Db2 for z/OS."));
     }
 
     private DataSourceEntity requireVisibleDataSource(Long dataSourceId) {
@@ -379,7 +392,8 @@ public class CdcService {
                          boolean active, String status, String slotName,
                          String confirmedLsn, String restartLsn, long rowsCaptured,
                          long bufferedChanges, Instant lastPolledAt, String lastError,
-                         String currentPosition, Long lag, String lagUnit) {}
+                         String currentPosition, Long lag, String lagUnit,
+                         String controlSchema) {}
 
     public record PollSummary(Long dataSourceId, int captured, int decoded,
                               String confirmedLsn, boolean reachedEnd) {

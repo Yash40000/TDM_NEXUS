@@ -80,13 +80,21 @@ export function CdcPage() {
   const sourcesQuery = useCdcDataSources();
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [schema, setSchema] = useState('');
+  const [controlSchema, setControlSchema] = useState('ASN');
   const [targetId, setTargetId] = useState<string | null>(null);
   const [purge, setPurge] = useState(true);
   const [asOfChangeId, setAsOfChangeId] = useState<number | string>('');
   const [operationId, setOperationId] = useState<string | null>(null);
 
+  const selectedSource = (sourcesQuery.data ?? []).find((source) => source.id === selectedId);
+  const selectedKind = (selectedSource?.kind || '').toLowerCase();
+  const selectedUrl = (selectedSource?.jdbcUrl || '').toLowerCase();
+  const isDb2Zos = selectedKind.includes('db2zos') || selectedKind.includes('db2_zos') || selectedKind.includes('z/os');
+  const isDb2 = isDb2Zos || selectedKind === 'db2' || selectedKind.includes('db2udb')
+    || selectedKind.includes('db2luw') || selectedUrl.startsWith('jdbc:db2:');
+
   const statusQuery = useCdcStatus(selectedId);
-  const preflightQuery = useCdcPreflight(selectedId);
+  const preflightQuery = useCdcPreflight(selectedId, isDb2 ? controlSchema : undefined);
   const status = statusQuery.data;
   const changesQuery = useCdcChanges(selectedId, Boolean(status?.active));
   const anchorsQuery = useCdcAnchors(selectedId, Boolean(status?.active));
@@ -101,6 +109,10 @@ export function CdcPage() {
       anchorsQuery.refetch();
     }
   }, [operationQuery.data?.status, operationQuery.data?.kind]);
+
+  useEffect(() => {
+    if (isDb2 && status?.controlSchema) setControlSchema(status.controlSchema);
+  }, [isDb2, selectedId, status?.controlSchema]);
 
   const sourceOptions = useMemo(
     () =>
@@ -135,7 +147,7 @@ export function CdcPage() {
           <Title order={2}>Change Data Capture</Title>
           <Text c="dimmed" size="sm">
             Log-based CDC - capture only changed rows from PostgreSQL logical replication, Oracle
-            LogMiner, or IBM Db2 SQL Replication. No business-table rescan.
+            LogMiner, or IBM Db2 SQL Replication on LUW and z/OS. No business-table rescan.
           </Text>
         </div>
         <Select
@@ -146,6 +158,7 @@ export function CdcPage() {
           onChange={(v) => {
             setSelectedId(v ? Number(v) : null);
             setSchema('');
+            setControlSchema('ASN');
             setOperationId(null);
           }}
           w={320}
@@ -158,12 +171,38 @@ export function CdcPage() {
           <Group gap="sm">
             <IconDatabaseImport size={20} />
             <Text c="dimmed">
-              Pick a PostgreSQL, Oracle, or IBM Db2 LUW/UDB source to inspect and drive its CDC capture.
+              Pick a PostgreSQL, Oracle, IBM Db2 LUW/UDB, or IBM Db2 for z/OS source to inspect and drive its CDC capture.
             </Text>
           </Group>
         </Paper>
       ) : (
         <Stack gap="md">
+          {isDb2 && (
+            <Paper withBorder p="md" radius="md">
+              <Group justify="space-between" align="flex-end" wrap="wrap">
+                <div>
+                  <Group gap="xs">
+                    <Text fw={650}>IBM Capture definition</Text>
+                    <Badge variant="light" color={isDb2Zos ? 'indigo' : 'blue'}>
+                      {isDb2Zos ? 'DB2 FOR Z/OS' : 'DB2 LUW / UDB'}
+                    </Badge>
+                  </Group>
+                  <Text size="xs" c="dimmed" mt={4}>
+                    Forge consumes DBA-managed SQL Replication CD tables and checkpoints. It never stops the shared IBM Capture task.
+                  </Text>
+                </div>
+                <TextInput
+                  label="Capture control schema"
+                  description="Usually ASN; persisted with this source capture."
+                  value={controlSchema}
+                  onChange={(event) => setControlSchema(event.currentTarget.value)}
+                  disabled={Boolean(status?.active)}
+                  w={240}
+                />
+              </Group>
+            </Paper>
+          )}
+
           {/* Preflight */}
           <Paper withBorder p="md" radius="md">
             <Group justify="space-between" mb="xs">
@@ -219,7 +258,7 @@ export function CdcPage() {
                 {!status?.active ? (
                   <>
                     <TextInput
-                      placeholder="schema (optional)"
+                      placeholder="source schema (optional)"
                       value={schema}
                       onChange={(e) => setSchema(e.currentTarget.value)}
                       size="xs"
@@ -234,7 +273,10 @@ export function CdcPage() {
                         onClick={() =>
                           run(
                             'Enable',
-                            () => mutations.enable.mutateAsync({ schema: schema.trim() || undefined }),
+                            () => mutations.enable.mutateAsync({
+                              schema: schema.trim() || undefined,
+                              controlSchema: isDb2 ? controlSchema.trim() || 'ASN' : undefined
+                            }),
                             () => 'CDC enabled'
                           )
                         }
@@ -279,6 +321,7 @@ export function CdcPage() {
 
             <Group gap="xl">
               <Metric label="Mechanism" value={status?.mechanism ?? '—'} />
+              {isDb2 && <Metric label="Control schema" value={(status?.controlSchema ?? controlSchema) || 'ASN'} />}
               <Metric label="Slot / checkpoint" value={status?.slotName ?? '—'} />
               <Metric label="Confirmed position" value={status?.confirmedLsn ?? '—'} />
               <Metric label="Rows captured" value={String(status?.rowsCaptured ?? 0)} />

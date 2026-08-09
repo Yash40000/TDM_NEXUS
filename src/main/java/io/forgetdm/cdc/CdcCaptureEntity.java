@@ -17,6 +17,7 @@ public class CdcCaptureEntity {
     @Column(name = "slot_name", nullable = false) private String slotName;
     @Column(nullable = false) private String plugin = "test_decoding";
     @Column(name = "publication_name") private String publicationName;
+    @Column(name = "control_schema") private String controlSchema;
     @Column(name = "schema_name") private String schemaName;
     @Column(name = "tables_json") private String tablesJson;
     @Column(nullable = false) private String status = "INACTIVE";     // INACTIVE | ACTIVE | ERROR
@@ -46,6 +47,8 @@ public class CdcCaptureEntity {
     public void setPlugin(String v) { this.plugin = v; }
     public String getPublicationName() { return publicationName; }
     public void setPublicationName(String v) { this.publicationName = v; }
+    public String getControlSchema() { return controlSchema; }
+    public void setControlSchema(String v) { this.controlSchema = v; }
     public String getSchemaName() { return schemaName; }
     public void setSchemaName(String v) { this.schemaName = v; }
     public String getTablesJson() { return tablesJson; }

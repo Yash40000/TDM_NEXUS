@@ -15,6 +15,8 @@ export interface CdcStatus {
   /** Lag behind current: Postgres WAL bytes / Oracle SCN delta / Db2 committed UOWs. */
   lag: number | null;
   lagUnit: string;
+  /** Persisted IBM Capture control schema for Db2 LUW/z/OS captures. */
+  controlSchema: string | null;
 }
 
 export interface CdcPreflight {

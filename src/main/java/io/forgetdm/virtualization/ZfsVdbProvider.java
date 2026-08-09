@@ -257,7 +257,7 @@ public class ZfsVdbProvider {
         }
     }
 
-    private static boolean isDb2Zos(DataSourceEntity ds) {
+    static boolean isDb2Zos(DataSourceEntity ds) {
         String kind = ds.getKind() == null ? "" : ds.getKind().trim().toUpperCase(Locale.ROOT);
         return kind.equals("DB2ZOS") || kind.equals("DB2_ZOS");
     }
