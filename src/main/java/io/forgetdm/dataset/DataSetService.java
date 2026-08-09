@@ -97,6 +97,7 @@ public class DataSetService {
     /** Tenant-scoped: only blueprints the caller owns, their group owns, or that are SHARED. */
     public List<DataSetDefinitionEntity> list() {
         List<DataSetDefinitionEntity> all = new java.util.ArrayList<>(defs.findAll().stream()
+                .filter(d -> !d.isDriftMonitorOnly())
                 .filter(d -> ownership.canSee(d.getOwnerUserId(), d.getOwnerGroupId(), d.getVisibility()))
                 .toList());
         all.sort(Comparator.comparing(DataSetDefinitionEntity::getId).reversed());
@@ -114,6 +115,7 @@ public class DataSetService {
 
     public DataSetDefinitionEntity create(DataSetDefinitionEntity req) {
         String name = validateBlueprintName(req.getName());
+        req.setDriftMonitorOnly(false);
         req.setScopeKind(normalizeScopeKind(req.getScopeKind()));
         assertDefinitionReferences(req);
         defs.findByName(name).ifPresent(d -> {

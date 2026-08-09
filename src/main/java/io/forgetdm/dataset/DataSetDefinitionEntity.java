@@ -28,6 +28,8 @@ public class DataSetDefinitionEntity {
     @Column(name = "global_q1", nullable = false) private boolean globalQ1 = true;
     /** Global default: include child rows (Q2). Each table can override. */
     @Column(name = "global_q2", nullable = false) private boolean globalQ2 = true;
+    /** True for standalone whole-schema monitors; these are not provisioning blueprints. */
+    @Column(name = "drift_monitor_only", nullable = false) private boolean driftMonitorOnly;
     @Column(name = "created_at")               private Instant createdAt = Instant.now();
     @Column(name = "updated_at")               private Instant updatedAt = Instant.now();
 
@@ -72,6 +74,8 @@ public class DataSetDefinitionEntity {
     public void setGlobalQ1(boolean v) { globalQ1 = v; }
     public boolean isGlobalQ2() { return globalQ2; }
     public void setGlobalQ2(boolean v) { globalQ2 = v; }
+    public boolean isDriftMonitorOnly() { return driftMonitorOnly; }
+    public void setDriftMonitorOnly(boolean v) { driftMonitorOnly = v; }
     public Instant getCreatedAt() { return createdAt; }
     public Instant getUpdatedAt() { return updatedAt; }
     public void setUpdatedAt(Instant v) { updatedAt = v; }

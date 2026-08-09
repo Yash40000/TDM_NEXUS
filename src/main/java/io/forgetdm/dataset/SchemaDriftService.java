@@ -96,6 +96,7 @@ public class SchemaDriftService {
     public record BaselineRequest(String reason) {}
     public record AcceptRequest(Long runId, String reason) {}
     public record ScheduleRequest(Boolean enabled, String cron, String zone) {}
+    public record MonitorRequest(String name, String description, Long dataSourceId, String schemaName) {}
 
     public record SchemaSnapshot(Instant capturedAt, List<TableSnapshot> tables) {}
     public record TableSnapshot(String scope, Long dataSourceId, String dataSourceName, String schema,
@@ -124,6 +125,77 @@ public class SchemaDriftService {
                           int issueCount, int blockingCount, String summaryJson, String issuesJson,
                           String snapshotJson, String checkedBy, Instant checkedAt) {}
 
+    /** Whole-schema monitors are retained in the same evidence model but never shown as DataScope blueprints. */
+    public List<Map<String, Object>> listMonitors() {
+        return definitions.findByDriftMonitorOnlyTrue().stream()
+                .filter(definition -> ownership.canSee(definition.getOwnerUserId(), definition.getOwnerGroupId(),
+                        definition.getVisibility()))
+                .sorted(Comparator.comparing(DataSetDefinitionEntity::getUpdatedAt,
+                        Comparator.nullsLast(Comparator.reverseOrder())))
+                .map(this::monitorSummary)
+                .toList();
+    }
+
+    @Transactional
+    public Map<String, Object> createMonitor(MonitorRequest request) {
+        if (request == null) throw ApiException.bad("Monitor details are required");
+        String name = clean(request.name());
+        if (name == null || name.length() < 8 || name.length() > 64) {
+            throw ApiException.bad("Monitor name must be between 8 and 64 characters");
+        }
+        if (request.dataSourceId() == null) throw ApiException.bad("Choose a data source");
+        String schema = clean(request.schemaName());
+        if (schema == null || schema.length() > 128) throw ApiException.bad("Choose a valid schema");
+        DataSourceEntity source = dataSources.getSourceCapable(request.dataSourceId());
+        // This validates the physical schema now, so a typo never becomes a scheduled runtime failure.
+        dataSources.tables(source.getId(), schema);
+        definitions.findByName(name).ifPresent(existing -> {
+            throw ApiException.bad("Name '" + name + "' is already in use");
+        });
+        definitions.findByDriftMonitorOnlyTrue().stream()
+                .filter(existing -> ownership.canSee(existing.getOwnerUserId(), existing.getOwnerGroupId(),
+                        existing.getVisibility()))
+                .filter(existing -> Objects.equals(existing.getDataSourceId(), source.getId())
+                        && schema.equalsIgnoreCase(String.valueOf(existing.getSchemaName())))
+                .findFirst()
+                .ifPresent(existing -> {
+                    throw ApiException.conflict("Schema " + source.getName() + "." + schema
+                            + " is already monitored by '" + existing.getName() + "'");
+                });
+
+        DataSetDefinitionEntity monitor = new DataSetDefinitionEntity();
+        monitor.setName(name);
+        monitor.setDescription(trimTo(request.description(), 500));
+        monitor.setDataSourceId(source.getId());
+        monitor.setSchemaName(schema);
+        monitor.setScopeKind("RELATIONAL");
+        monitor.setDriftMonitorOnly(true);
+        monitor.setOwnerUserId(ownership.defaultOwnerUserId());
+        monitor.setOwnerUsername(ownership.defaultOwnerUsername());
+        monitor.setOwnerGroupId(ownership.defaultOwnerGroupId());
+        monitor.setVisibility(ownership.defaultVisibility());
+        monitor.setUpdatedAt(Instant.now());
+        DataSetDefinitionEntity saved = definitions.save(monitor);
+        audit.record(actor(), "SCHEMA_DRIFT_MONITOR_CREATED", "SCHEMA_DRIFT", "schema-monitor",
+                String.valueOf(saved.getId()), saved.getName(), "SUCCESS",
+                "Created whole-schema drift monitor",
+                write(Map.of("dataSourceId", source.getId(), "schema", schema)));
+        return monitorSummary(saved);
+    }
+
+    @Transactional
+    public void deleteMonitor(long monitorId) {
+        DataSetDefinitionEntity monitor = monitorDefinition(monitorId);
+        definitions.delete(monitor);
+        audit.record(actor(), "SCHEMA_DRIFT_MONITOR_DELETED", "SCHEMA_DRIFT", "schema-monitor",
+                String.valueOf(monitorId), monitor.getName(), "SUCCESS",
+                "Deleted schema drift monitor and its associated evidence", null);
+    }
+
+    public void requireMonitor(long monitorId) {
+        monitorDefinition(monitorId);
+    }
+
     /** Retained state only: opening DataScope never launches an external metadata scan. */
     public Map<String, Object> current(long datasetId) {
         DataSetDefinitionEntity definition = definition(datasetId);
@@ -137,7 +209,7 @@ public class SchemaDriftService {
     public Map<String, Object> createBaseline(long datasetId, BaselineRequest request) {
         DataSetDefinitionEntity definition = definition(datasetId);
         String reason = requireReason(request == null ? null : request.reason());
-        SchemaSnapshot snapshot = capture(definition);
+        SchemaSnapshot snapshot = capture(definition, null);
         assertBaselineCaptureIsUsable(snapshot);
         String snapshotJson = write(snapshot);
         String fingerprint = fingerprint(snapshot);
@@ -168,7 +240,7 @@ public class SchemaDriftService {
         if (baseline == null) return report(definition, null, latestRun(datasetId));
 
         SchemaSnapshot expected = read(baseline.snapshotJson(), SchemaSnapshot.class);
-        SchemaSnapshot actual = capture(definition);
+        SchemaSnapshot actual = capture(definition, expected);
         List<DriftIssue> issues = compare(datasetId, definition, expected, actual);
         int blocking = (int) issues.stream().filter(issue -> BLOCKING_SEVERITIES.contains(issue.severity())).count();
         String status = blocking > 0 ? "BLOCKED" : issues.isEmpty() ? "READY" : "WARN";
@@ -338,7 +410,8 @@ public class SchemaDriftService {
 
     // ---------------------------------------------------------------- capture
 
-    private SchemaSnapshot capture(DataSetDefinitionEntity definition) {
+    private SchemaSnapshot capture(DataSetDefinitionEntity definition, SchemaSnapshot expected) {
+        if (definition.isDriftMonitorOnly()) return captureSchemaMonitor(definition, expected);
         List<TableSpec> specs = tableSpecs(definition);
         Map<ContextKey, List<TableSpec>> grouped = new LinkedHashMap<>();
         for (TableSpec spec : specs) {
@@ -377,6 +450,40 @@ public class SchemaDriftService {
                 .thenComparing(t -> String.valueOf(t.schema()), String.CASE_INSENSITIVE_ORDER)
                 .thenComparing(TableSnapshot::physicalTable, String.CASE_INSENSITIVE_ORDER));
         return new SchemaSnapshot(Instant.now(), List.copyOf(tables));
+    }
+
+    private SchemaSnapshot captureSchemaMonitor(DataSetDefinitionEntity definition, SchemaSnapshot expected) {
+        DataSourceEntity source = null;
+        try {
+            source = dataSources.getSourceCapable(definition.getDataSourceId());
+            try (Connection connection = connections.openPooled(source)) {
+                String schema = DataSourceService.normalizeSchema(connection, definition.getSchemaName());
+                Map<String, String> actual = actualTables(connection, source, schema);
+                List<String> names = actual.values().stream()
+                        .sorted(String.CASE_INSENSITIVE_ORDER)
+                        .toList();
+                List<TableSnapshot> tables = new ArrayList<>();
+                for (String table : names) {
+                    TableSpec spec = new TableSpec("SOURCE", source.getId(), schema, table, table);
+                    tables.add(readTable(connection, source, schema, spec, table));
+                }
+                return new SchemaSnapshot(Instant.now(), List.copyOf(tables));
+            }
+        } catch (Exception error) {
+            List<TableSpec> fallback = expected == null ? List.of() : expected.tables().stream()
+                    .filter(table -> "SOURCE".equals(table.scope()))
+                    .map(table -> new TableSpec("SOURCE", definition.getDataSourceId(), definition.getSchemaName(),
+                            table.logicalTable(), table.physicalTable()))
+                    .toList();
+            if (fallback.isEmpty()) {
+                fallback = List.of(new TableSpec("SOURCE", definition.getDataSourceId(),
+                        definition.getSchemaName(), "__SCHEMA__", "__SCHEMA__"));
+            }
+            DataSourceEntity resolved = source;
+            return new SchemaSnapshot(Instant.now(), fallback.stream()
+                    .map(spec -> unreachable(spec, resolved, rootMessage(error)))
+                    .toList());
+        }
     }
 
     private static void assertBaselineCaptureIsUsable(SchemaSnapshot snapshot) {
@@ -569,8 +676,12 @@ public class SchemaDriftService {
             TableSnapshot newTable = after.get(key);
             TableSnapshot table = newTable != null ? newTable : oldTable;
             if (newTable == null) {
-                issues.add(issue("TABLE_REMOVED_FROM_SCOPE", "BLOCKER", table, null, definition,
-                        "A baseline table is no longer part of this DataScope capture", table.physicalTable(), null, affectedJobs));
+                issues.add(issue(definition.isDriftMonitorOnly() ? "TABLE_REMOVED" : "TABLE_REMOVED_FROM_SCOPE",
+                        "BLOCKER", table, null, definition,
+                        definition.isDriftMonitorOnly()
+                                ? "A baseline table no longer exists in the monitored schema"
+                                : "A baseline table is no longer part of this DataScope capture",
+                        table.physicalTable(), null, affectedJobs));
                 continue;
             }
             if (!newTable.reachable()) {
@@ -579,8 +690,12 @@ public class SchemaDriftService {
                 continue;
             }
             if (oldTable == null) {
-                issues.add(issue("TABLE_ADDED_TO_SCOPE", "INFO", newTable, null, definition,
-                        "A table was added to the governed DataScope", null, newTable.physicalTable(), affectedJobs));
+                issues.add(issue(definition.isDriftMonitorOnly() ? "TABLE_ADDED" : "TABLE_ADDED_TO_SCOPE",
+                        "INFO", newTable, null, definition,
+                        definition.isDriftMonitorOnly()
+                                ? "A new table appeared in the monitored schema"
+                                : "A table was added to the governed DataScope",
+                        null, newTable.physicalTable(), affectedJobs));
                 continue;
             }
             if (oldTable.exists() && !newTable.exists()) {
@@ -688,6 +803,7 @@ public class SchemaDriftService {
     }
 
     private String artifact(TableSnapshot table, String column, DataSetDefinitionEntity definition) {
+        if (definition.isDriftMonitorOnly()) return column == null ? "SCHEMA" : "SCHEMA_COLUMN";
         if ("TARGET".equals(table.scope())) return "PROVISION_TARGET";
         if (table.logicalTable().equalsIgnoreCase(String.valueOf(definition.getDriverTable()))) return "DRIVER_TABLE";
         if (column != null) {
@@ -714,6 +830,9 @@ public class SchemaDriftService {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("datasetId", definition.getId());
         out.put("datasetName", definition.getName());
+        out.put("monitorOnly", definition.isDriftMonitorOnly());
+        out.put("dataSourceId", definition.getDataSourceId());
+        out.put("schemaName", definition.getSchemaName());
         out.put("baselineRequired", baseline == null);
         out.put("baseline", baseline == null ? null : baselineMap(baseline));
         out.put("latestRunId", run == null ? null : run.id());
@@ -829,6 +948,41 @@ public class SchemaDriftService {
         ownership.assertCanSee("DataScope", datasetId, definition.getOwnerUserId(),
                 definition.getOwnerGroupId(), definition.getVisibility());
         return definition;
+    }
+
+    private DataSetDefinitionEntity monitorDefinition(long monitorId) {
+        DataSetDefinitionEntity definition = definition(monitorId);
+        if (!definition.isDriftMonitorOnly()) {
+            throw ApiException.notFound("Schema monitor " + monitorId + " not found");
+        }
+        return definition;
+    }
+
+    private Map<String, Object> monitorSummary(DataSetDefinitionEntity monitor) {
+        Map<String, Object> report = report(monitor, activeBaseline(monitor.getId()), latestRun(monitor.getId()));
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("id", monitor.getId());
+        out.put("name", monitor.getName());
+        out.put("description", monitor.getDescription());
+        out.put("dataSourceId", monitor.getDataSourceId());
+        try {
+            DataSourceEntity source = dataSources.get(monitor.getDataSourceId());
+            out.put("dataSourceName", source.getName());
+            out.put("engine", SqlDialect.of(source).name());
+        } catch (RuntimeException unavailable) {
+            out.put("dataSourceName", "Unavailable data source");
+            out.put("engine", "UNKNOWN");
+        }
+        out.put("schemaName", monitor.getSchemaName());
+        out.put("createdAt", monitor.getCreatedAt());
+        out.put("updatedAt", monitor.getUpdatedAt());
+        out.put("report", report);
+        return out;
+    }
+
+    private static String trimTo(String value, int maxLength) {
+        String cleaned = clean(value);
+        return cleaned == null ? null : cleaned.substring(0, Math.min(cleaned.length(), maxLength));
     }
 
     private List<String> affectedJobs(long datasetId) {

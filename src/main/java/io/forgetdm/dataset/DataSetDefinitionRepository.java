@@ -7,4 +7,5 @@ import java.util.Optional;
 public interface DataSetDefinitionRepository extends JpaRepository<DataSetDefinitionEntity, Long> {
     Optional<DataSetDefinitionEntity> findByName(String name);
     List<DataSetDefinitionEntity> findByDataSourceId(Long dataSourceId);
+    List<DataSetDefinitionEntity> findByDriftMonitorOnlyTrue();
 }

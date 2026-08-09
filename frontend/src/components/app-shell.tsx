@@ -49,6 +49,7 @@ import {
   IconShieldSearch,
   IconCode,
   IconArrowsExchange,
+  IconArrowsDiff,
   IconRobot,
   IconFileTextShield,
   IconServerCog,
@@ -160,6 +161,7 @@ const navigationGroups: NavigationGroup[] = [
   {
     label: 'Operations & governance',
     items: [
+      { label: 'Schema Drift', href: '/schema-drift', icon: IconArrowsDiff, permission: requireAll('datascope.read') },
       { label: 'Automation', href: '/automation', icon: IconApi, permission: requireAll('integration.read') },
       { label: 'Validation', href: '/validation', icon: IconChecklist, permission: requireAll('validation.read') },
       { label: 'Compliance', href: '/compliance', icon: IconShieldCheck, permission: requireAll('compliance.read') },
@@ -493,6 +495,7 @@ function sectionForPath(pathname: string) {
   if (pathname.startsWith('/mainframe-files')) return 'mainframe-files';
   if (pathname.startsWith('/mf-file-generator')) return 'mainframe-generator';
   if (pathname.startsWith('/datascope')) return 'datascope';
+  if (pathname.startsWith('/schema-drift')) return 'datascope';
   if (pathname.startsWith('/self-service')) return 'datascope';
   if (pathname.startsWith('/automation')) return 'default';
   if (pathname.startsWith('/synthetic')) return 'synthetic';

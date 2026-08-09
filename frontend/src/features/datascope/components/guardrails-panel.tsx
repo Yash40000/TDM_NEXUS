@@ -150,7 +150,19 @@ export function GuardrailsPanel({
   );
 }
 
-function SchemaDriftWorkspace({ datasetId, drift }: { datasetId: number; drift?: DriftReport }) {
+export function SchemaDriftWorkspace({
+  datasetId,
+  drift,
+  endpointBase,
+  heading = 'Schema drift',
+  description = 'Versioned source and target structure evidence. Provisioning performs a fresh blocking check.'
+}: {
+  datasetId: number;
+  drift?: DriftReport;
+  endpointBase?: string;
+  heading?: string;
+  description?: string;
+}) {
   const queryClient = useQueryClient();
   const { can } = usePermissions();
   const canManage = can('datascope.manage');
@@ -165,9 +177,13 @@ function SchemaDriftWorkspace({ datasetId, drift }: { datasetId: number; drift?:
   const [scheduleCron, setScheduleCron] = useState('0 0 2 * * *');
   const [scheduleZone, setScheduleZone] = useState('UTC');
 
+  const basePath = endpointBase || `/api/datasets/${datasetId}/drift`;
+  const driftKey = endpointBase ? keys.schemaDrift.monitor(datasetId) : keys.datascope.drift(datasetId);
+  const historyKey = endpointBase ? keys.schemaDrift.history(datasetId) : [...keys.datascope.drift(datasetId), 'history'];
+
   const historyQuery = useQuery({
-    queryKey: [...keys.datascope.drift(datasetId), 'history'],
-    queryFn: () => apiFetch<DriftHistoryEntry[]>(`/api/datasets/${datasetId}/drift/history?limit=25`)
+    queryKey: historyKey,
+    queryFn: () => apiFetch<DriftHistoryEntry[]>(`${basePath}/history?limit=25`)
   });
 
   useEffect(() => {
@@ -189,17 +205,18 @@ function SchemaDriftWorkspace({ datasetId, drift }: { datasetId: number; drift?:
   }, [issues, scope, search, severity]);
 
   const refreshDrift = async (updated?: DriftReport) => {
-    if (updated) queryClient.setQueryData(keys.datascope.drift(datasetId), updated);
+    if (updated) queryClient.setQueryData(driftKey, updated);
     await Promise.all([
-      queryClient.invalidateQueries({ queryKey: keys.datascope.drift(datasetId) }),
-      queryClient.invalidateQueries({ queryKey: [...keys.datascope.drift(datasetId), 'history'] })
+      queryClient.invalidateQueries({ queryKey: driftKey }),
+      queryClient.invalidateQueries({ queryKey: historyKey }),
+      ...(endpointBase ? [queryClient.invalidateQueries({ queryKey: keys.schemaDrift.monitors })] : [])
     ]);
   };
 
   const scanNow = async () => {
     setBusy('scan');
     try {
-      const updated = await apiPost<DriftReport>(`/api/datasets/${datasetId}/drift/check`, {});
+      const updated = await apiPost<DriftReport>(`${basePath}/check`, {});
       await refreshDrift(updated);
       notifications.show({ color: updated.blocking ? 'red' : updated.issues?.length ? 'yellow' : 'green', title: 'Schema drift scan complete', message: driftMessage(updated) });
     } catch (error) {
@@ -215,8 +232,8 @@ function SchemaDriftWorkspace({ datasetId, drift }: { datasetId: number; drift?:
     setBusy(acceptanceMode);
     try {
       const updated = acceptanceMode === 'capture'
-        ? await apiPost<DriftReport>(`/api/datasets/${datasetId}/drift/baseline`, { reason: cleanReason })
-        : await apiPost<DriftReport>(`/api/datasets/${datasetId}/drift/accept`, { runId: drift?.latestRunId, reason: cleanReason });
+        ? await apiPost<DriftReport>(`${basePath}/baseline`, { reason: cleanReason })
+        : await apiPost<DriftReport>(`${basePath}/accept`, { runId: drift?.latestRunId, reason: cleanReason });
       await refreshDrift(updated);
       notifications.show({ color: 'green', title: acceptanceMode === 'capture' ? 'Baseline captured' : 'Scan accepted', message: `Active baseline v${updated.baseline?.version || 1}` });
       setAcceptanceMode(null);
@@ -231,12 +248,12 @@ function SchemaDriftWorkspace({ datasetId, drift }: { datasetId: number; drift?:
   const saveSchedule = async () => {
     setBusy('schedule');
     try {
-      const schedule = await apiPut<NonNullable<DriftReport['schedule']>>(`/api/datasets/${datasetId}/drift/schedule`, {
+      const schedule = await apiPut<NonNullable<DriftReport['schedule']>>(`${basePath}/schedule`, {
         enabled: scheduleEnabled,
         cron: scheduleCron.trim() || null,
         zone: scheduleZone.trim() || 'UTC'
       });
-      queryClient.setQueryData<DriftReport>(keys.datascope.drift(datasetId), (current) => ({ ...(current || {}), schedule }));
+      queryClient.setQueryData<DriftReport>(driftKey, (current) => ({ ...(current || {}), schedule }));
       notifications.show({ color: 'green', title: 'Drift schedule saved', message: schedule.enabled ? `${schedule.cron} (${schedule.zone})` : 'Scheduled checks disabled' });
     } catch (error) {
       notifications.show({ color: 'red', title: 'Could not save schedule', message: (error as Error).message });
@@ -253,8 +270,8 @@ function SchemaDriftWorkspace({ datasetId, drift }: { datasetId: number; drift?:
       <Stack gap="md">
         <Group justify="space-between" align="flex-start">
           <div>
-            <Group gap="xs"><Title order={3} size="h4">Schema drift</Title><StatusPill value={status} /></Group>
-            <Text size="sm" c="dimmed">Versioned source and target structure evidence. Provisioning performs a fresh blocking check.</Text>
+            <Group gap="xs"><Title order={3} size="h4">{heading}</Title><StatusPill value={status} /></Group>
+            <Text size="sm" c="dimmed">{description}</Text>
           </div>
           <Group gap="xs">
             <Button variant="light" leftSection={<IconRefresh size={16} />} loading={busy === 'scan'} disabled={!drift?.baseline || !canManage} onClick={() => void scanNow()}>

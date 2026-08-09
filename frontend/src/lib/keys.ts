@@ -114,6 +114,11 @@ export const keys = {
       ['datascope', 'mainframe-asset', assetId, 'field-mappings', policyId] as const,
     versions: (id: number | null | undefined) => ['datascope', id, 'versions'] as const
   },
+  schemaDrift: {
+    monitors: ['schema-drift', 'monitors'] as const,
+    monitor: (id: number | null | undefined) => ['schema-drift', 'monitors', id || ''] as const,
+    history: (id: number | null | undefined) => ['schema-drift', 'monitors', id || '', 'history'] as const
+  },
   synthetic: {
     generators: ['synthetic', 'generators'] as const,
     valueLists: ['synthetic', 'value-lists'] as const,

@@ -1,0 +1,82 @@
+.page {
+  width: 100%;
+  min-width: 0;
+}
+
+.pageHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+  margin-bottom: 18px;
+}
+
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(230px, 286px) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+.rail {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.monitorList {
+  max-height: calc(100vh - 270px);
+  overflow-y: auto;
+  padding: 4px;
+}
+
+.monitorButton {
+  width: 100%;
+  display: block;
+  padding: 11px 12px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  text-align: left;
+  color: inherit;
+}
+
+.monitorButton:hover {
+  background: var(--mantine-color-default-hover);
+}
+
+.monitorButtonActive {
+  border-color: var(--mantine-primary-color-filled);
+  background: var(--mantine-primary-color-light);
+}
+
+.main {
+  min-width: 0;
+}
+
+.monitorHeader {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.empty {
+  min-height: 390px;
+  display: grid;
+  place-items: center;
+  text-align: center;
+}
+
+@media (max-width: 900px) {
+  .pageHeader,
+  .monitorHeader {
+    flex-direction: column;
+  }
+
+  .workspace {
+    grid-template-columns: 1fr;
+  }
+
+  .monitorList {
+    max-height: 240px;
+  }
+}

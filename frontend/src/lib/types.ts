@@ -146,6 +146,19 @@ export type DriftReport = {
   issues?: DriftIssue[];
 };
 
+export type SchemaDriftMonitor = {
+  id: number;
+  name: string;
+  description?: string | null;
+  dataSourceId: number;
+  dataSourceName?: string | null;
+  engine?: string | null;
+  schemaName: string;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+  report?: DriftReport;
+};
+
 export type Db2ZosLoadProfile = {
   id?: number | null;
   dataSourceId: number;
