@@ -14,6 +14,7 @@ import type {
 export type CreateBlueprintForm = {
   name: string;
   description: string;
+  scopeKind: 'RELATIONAL' | 'MAINFRAME';
   dataSourceId: string;
   schemaName: string;
 };
@@ -89,6 +90,7 @@ export type StructuredMaskingRule = {
 export const emptyBlueprintForm: CreateBlueprintForm = {
   name: '',
   description: '',
+  scopeKind: 'RELATIONAL',
   dataSourceId: '',
   schemaName: ''
 };

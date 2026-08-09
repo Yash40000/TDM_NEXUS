@@ -14,7 +14,10 @@ public class DataSetDefinitionEntity {
     @Id @GeneratedValue(strategy = GenerationType.IDENTITY) private Long id;
     @Column(nullable = false, unique = true)   private String name;
     @Column(columnDefinition = "text")         private String description;
-    @Column(name = "data_source_id", nullable = false) private Long dataSourceId;
+    @Column(name = "data_source_id")             private Long dataSourceId;
+    /** RELATIONAL | MAINFRAME | HYBRID. Existing definitions remain RELATIONAL. */
+    @Column(name = "scope_kind", nullable = false) private String scopeKind = "RELATIONAL";
+    @Transient private boolean scopeKindSpecified;
     @Column(name = "schema_name")              private String schemaName;
     @Column(name = "target_data_source_id")    private Long targetDataSourceId;
     @Column(name = "target_schema_name")       private String targetSchemaName;
@@ -50,6 +53,9 @@ public class DataSetDefinitionEntity {
     public void setDescription(String v) { description = v; }
     public Long getDataSourceId() { return dataSourceId; }
     public void setDataSourceId(Long v) { dataSourceId = v; }
+    public String getScopeKind() { return scopeKind; }
+    public void setScopeKind(String v) { scopeKind = v; scopeKindSpecified = true; }
+    public boolean isScopeKindSpecified() { return scopeKindSpecified; }
     public String getSchemaName() { return schemaName; }
     public void setSchemaName(String v) { schemaName = v; }
     public Long getTargetDataSourceId() { return targetDataSourceId; }

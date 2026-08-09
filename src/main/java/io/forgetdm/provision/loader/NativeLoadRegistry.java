@@ -1,6 +1,7 @@
 package io.forgetdm.provision.loader;
 
 import io.forgetdm.datasource.DataSourceEntity;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.nio.file.Files;
@@ -14,7 +15,20 @@ import java.util.Map;
 
 @Service
 public class NativeLoadRegistry {
-    private final List<NativeLoadExecutor> executors = List.of(
+    private final List<NativeLoadExecutor> executors;
+    private final Db2ZosLoadExecutor db2Zos;
+
+    public NativeLoadRegistry() { this(null); }
+
+    @Autowired
+    public NativeLoadRegistry(Db2ZosLoadExecutor db2Zos) {
+        this.db2Zos = db2Zos;
+        NativeLoadExecutor db2ZosExecutor = db2Zos == null
+                ? new ExternalNativeLoadExecutor("DB2ZOS", Db2ZosLoadExecutor.STRATEGY,
+                    "FORGETDM_DB2_ZOS_LOAD_ENABLED", "FORGETDM_DB2_ZOS_LOAD_BIN", "JDBC_BATCH",
+                    "Db2 z/OS LOAD requires a configured z/OSMF profile.")
+                : db2Zos;
+        this.executors = List.of(
             new PostgresCopyLoadExecutor(),
             new OracleSqlLoaderExecutor(),
             new ExternalNativeLoadExecutor("SQLSERVER", "SQLSERVER_BULK_COPY",
@@ -29,9 +43,7 @@ public class NativeLoadRegistry {
             new ExternalNativeLoadExecutor("DB2UDB", "DB2_LOAD",
                     "FORGETDM_DB2_LOAD_ENABLED", "FORGETDM_DB2_LOAD_BIN", "JDBC_MULTI_ROW",
                     "DB2 LOAD adapter."),
-            new ExternalNativeLoadExecutor("DB2ZOS", "DB2_LOAD",
-                    "FORGETDM_DB2_LOAD_ENABLED", "FORGETDM_DB2_LOAD_BIN", "JDBC_BATCH",
-                    "DB2 z/OS LOAD adapter."),
+            db2ZosExecutor,
             new ExternalNativeLoadExecutor("MYSQL", "MYSQL_LOAD_DATA",
                     "FORGETDM_MYSQL_LOAD_DATA_ENABLED", "FORGETDM_MYSQL_LOAD_DATA_BIN", "JDBC_MULTI_ROW",
                     "MySQL LOAD DATA adapter."),
@@ -42,6 +54,7 @@ public class NativeLoadRegistry {
                     "FORGETDM_SNOWFLAKE_COPY_ENABLED", "FORGETDM_SNOWSQL_BIN", "JDBC_BATCH",
                     "Snowflake stage COPY adapter."),
             new JdbcBatchLoadExecutor());
+    }
 
     public NativeLoadStrategy strategyFor(DataSourceEntity target) {
         return executorFor(target).describe(target);
@@ -84,6 +97,10 @@ public class NativeLoadRegistry {
                 "FORGETDM_SQLSERVER_BULK_COPY_ENABLED", "FORGETDM_SQLSERVER_BULK_COPY_BIN", "JDBC_MULTI_ROW", false));
         out.add(statusRow("DB2", "DB2_LOAD", "DB2 LOAD",
                 "FORGETDM_DB2_LOAD_ENABLED", "FORGETDM_DB2_LOAD_BIN", "JDBC_MULTI_ROW", false));
+        out.add(db2Zos == null
+                ? statusRow("DB2ZOS", Db2ZosLoadExecutor.STRATEGY, "Db2 for z/OS LOAD through z/OSMF/JES",
+                    "FORGETDM_DB2_ZOS_LOAD_ENABLED", "FORGETDM_DB2_ZOS_LOAD_BIN", "JDBC_BATCH", false)
+                : db2Zos.status());
         out.add(statusRow("SNOWFLAKE", "SNOWFLAKE_STAGE_COPY", "SnowSQL stage COPY",
                 "FORGETDM_SNOWFLAKE_COPY_ENABLED", "FORGETDM_SNOWSQL_BIN", "JDBC_BATCH", false));
         out.add(statusRow("MYSQL", "MYSQL_LOAD_DATA", "MySQL LOAD DATA LOCAL",

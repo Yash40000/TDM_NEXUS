@@ -114,8 +114,7 @@ public class DataSetService {
 
     public DataSetDefinitionEntity create(DataSetDefinitionEntity req) {
         String name = validateBlueprintName(req.getName());
-        if (req.getDataSourceId() == null)
-            throw ApiException.bad("dataSourceId is required");
+        req.setScopeKind(normalizeScopeKind(req.getScopeKind()));
         assertDefinitionReferences(req);
         defs.findByName(name).ifPresent(d -> {
             throw ApiException.bad("DataScope '" + name + "' already exists");
@@ -145,6 +144,9 @@ public class DataSetService {
             existing.setName(name);
         }
         if (req.getDescription() != null) existing.setDescription(req.getDescription());
+        if (req.isScopeKindSpecified() && req.getScopeKind() != null && !req.getScopeKind().isBlank()) {
+            existing.setScopeKind(normalizeScopeKind(req.getScopeKind()));
+        }
         if (req.getDataSourceId() != null) existing.setDataSourceId(req.getDataSourceId());
         if (req.getSchemaName() != null)  existing.setSchemaName(blankToNull(req.getSchemaName()));
         if (req.getTargetDataSourceId() != null) existing.setTargetDataSourceId(req.getTargetDataSourceId());
@@ -152,6 +154,14 @@ public class DataSetService {
         if (req.getPolicyId() != null) existing.setPolicyId(req.getPolicyId());
         if (req.getDriverTable() != null) existing.setDriverTable(req.getDriverTable());
         if (req.getDriverFilter() != null) existing.setDriverFilter(blankToNull(req.getDriverFilter()));
+        if ("MAINFRAME".equals(existing.getScopeKind())) {
+            existing.setDataSourceId(null);
+            existing.setSchemaName(null);
+            existing.setTargetDataSourceId(null);
+            existing.setTargetSchemaName(null);
+            existing.setDriverTable(null);
+            existing.setDriverFilter(null);
+        }
         existing.setGlobalQ1(req.isGlobalQ1());
         existing.setGlobalQ2(req.isGlobalQ2());
         assertDefinitionReferences(existing);
@@ -175,6 +185,16 @@ public class DataSetService {
         return saved;
     }
 
+    /** Internal asset-family transition that does not merge or reset unrelated blueprint fields. */
+    @Transactional
+    public DataSetDefinitionEntity updateScopeKind(Long id, String scopeKind) {
+        DataSetDefinitionEntity existing = get(id);
+        existing.setScopeKind(normalizeScopeKind(scopeKind));
+        assertDefinitionReferences(existing);
+        existing.setUpdatedAt(Instant.now());
+        return defs.save(existing);
+    }
+
     /**
      * Restore all configuration fields verbatim from a version snapshot (unlike update(), which
      * merges non-null fields only). Name is identity and is intentionally NOT restored.
@@ -182,7 +202,9 @@ public class DataSetService {
     @Transactional
     public DataSetDefinitionEntity restoreDefinition(Long id, DataSetDefinitionEntity s) {
         DataSetDefinitionEntity existing = get(id);
+        existing.setScopeKind(normalizeScopeKind(s.getScopeKind()));
         if (s.getDataSourceId() != null) existing.setDataSourceId(s.getDataSourceId());
+        else if ("MAINFRAME".equals(existing.getScopeKind())) existing.setDataSourceId(null);
         existing.setDescription(s.getDescription());
         existing.setSchemaName(s.getSchemaName());
         existing.setTargetDataSourceId(s.getTargetDataSourceId());
@@ -1009,8 +1031,16 @@ public class DataSetService {
     }
 
     private void assertDefinitionReferences(DataSetDefinitionEntity definition) {
-        if (definition.getDataSourceId() == null) throw ApiException.bad("dataSourceId is required");
-        dataSources.getSourceCapable(definition.getDataSourceId());
+        String kind = normalizeScopeKind(definition.getScopeKind());
+        definition.setScopeKind(kind);
+        if (!"MAINFRAME".equals(kind)) {
+            if (definition.getDataSourceId() == null) {
+                throw ApiException.bad("dataSourceId is required for a relational or hybrid DataScope");
+            }
+            dataSources.getSourceCapable(definition.getDataSourceId());
+        } else if (definition.getDataSourceId() != null) {
+            throw ApiException.bad("A MAINFRAME DataScope must not reference a relational dataSourceId");
+        }
         if (definition.getTargetDataSourceId() != null) {
             dataSources.getTargetCapable(definition.getTargetDataSourceId());
         }
@@ -1130,6 +1160,14 @@ public class DataSetService {
             throw ApiException.bad("DataScope blueprint name must be between " + BLUEPRINT_NAME_MIN_LENGTH + " and " + BLUEPRINT_NAME_MAX_LENGTH + " characters");
         }
         return name;
+    }
+
+    private static String normalizeScopeKind(String value) {
+        String kind = value == null || value.isBlank() ? "RELATIONAL" : value.trim().toUpperCase(Locale.ROOT);
+        if (!Set.of("RELATIONAL", "MAINFRAME", "HYBRID").contains(kind)) {
+            throw ApiException.bad("scopeKind must be RELATIONAL, MAINFRAME, or HYBRID");
+        }
+        return kind;
     }
 
     private static String blankToNull(String s) { return s == null || s.isBlank() ? null : s; }

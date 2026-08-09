@@ -11,12 +11,14 @@ import {
   Group,
   Loader,
   Modal,
+  NumberInput,
   Paper,
   PasswordInput,
   Select,
   SimpleGrid,
   ScrollArea,
   Stack,
+  Switch,
   Table,
   Text,
   Textarea,
@@ -39,6 +41,7 @@ import {
   IconRefresh,
   IconSearch,
   IconServer,
+  IconSettings,
   IconTrash,
   IconX
 } from '@tabler/icons-react';
@@ -62,8 +65,9 @@ import { useConfirm } from '@/components/confirm';
 import { usePermissions } from '@/lib/use-permissions';
 import { apiFetch, apiPost, apiPut } from '@/lib/api';
 import { keys } from '@/lib/keys';
-import type { DataSource, DataSourceSchema, NativeLoaderStatus } from '@/lib/types';
-import { dataSourceSchemasPath, useDataSources, useNativeLoaders } from './hooks';
+import type { DataSource, DataSourceSchema, Db2ZosLoadProfile, NativeLoaderStatus } from '@/lib/types';
+import { useMainframeConnections } from '@/features/mainframe/hooks';
+import { dataSourceSchemasPath, useDataSources, useDb2ZosLoadProfiles, useNativeLoaders } from './hooks';
 
 type Draft = {
   version: number | null;
@@ -188,6 +192,7 @@ export function DataSourcesPage() {
   const [draftDirty, setDraftDirty] = useState(false);
   const [connectionDrawerOpened, setConnectionDrawerOpened] = useState(false);
   const [nativeLoaderOpened, setNativeLoaderOpened] = useState(false);
+  const [db2ZosProfileOpened, setDb2ZosProfileOpened] = useState(false);
   const [enginePickerOpened, setEnginePickerOpened] = useState(false);
   const [enginePickerSearch, setEnginePickerSearch] = useState('');
 
@@ -815,7 +820,13 @@ export function DataSourcesPage() {
             {nativeLoaders.length ? (
               <div className="dsx-loader-grid dsx-loader-grid-fullscreen">
                 {nativeLoaders.map((loader, index) => (
-                  <NativeLoaderCard key={`${loaderName(loader)}-${index}`} loader={loader} />
+                  <NativeLoaderCard
+                    key={`${loaderName(loader)}-${index}`}
+                    loader={loader}
+                    onConfigure={String(loader.engine || '').toUpperCase() === 'DB2ZOS'
+                      ? () => setDb2ZosProfileOpened(true)
+                      : undefined}
+                  />
                 ))}
               </div>
             ) : (
@@ -831,6 +842,13 @@ export function DataSourcesPage() {
             )}
           </div>
         </Modal>
+
+        <Db2ZosProfileDrawer
+          opened={db2ZosProfileOpened}
+          onClose={() => setDb2ZosProfileOpened(false)}
+          dataSources={dataSources}
+          canManage={canManage}
+        />
 
         <Modal
           opened={canManage && enginePickerOpened}
@@ -1170,7 +1188,208 @@ function SchemaPreview({ state }: { state: SchemaState }) {
   );
 }
 
-function NativeLoaderCard({ loader }: { loader: NativeLoaderStatus }) {
+const EMPTY_DB2_ZOS_PROFILE: Db2ZosLoadProfile = {
+  dataSourceId: 0,
+  mainframeConnectionId: null,
+  subsystem: '',
+  workHlq: '',
+  procedureName: 'DSNUPROC',
+  jobClass: 'A',
+  messageClass: 'X',
+  jobAccounting: null,
+  workUnit: 'SYSDA',
+  loggingMode: 'RECOVERABLE',
+  maxReturnCode: 0,
+  pollSeconds: 5,
+  timeoutSeconds: 3600,
+  cleanupRemote: true
+};
+
+function Db2ZosProfileDrawer({
+  opened,
+  onClose,
+  dataSources,
+  canManage
+}: {
+  opened: boolean;
+  onClose: () => void;
+  dataSources: DataSource[];
+  canManage: boolean;
+}) {
+  const queryClient = useQueryClient();
+  const profilesQuery = useDb2ZosLoadProfiles();
+  const connectionsQuery = useMainframeConnections();
+  const targets = useMemo(
+    () => dataSources.filter((source) => ['DB2ZOS', 'DB2_ZOS', 'DB2-ZOS'].includes(String(source.kind || '').toUpperCase())),
+    [dataSources]
+  );
+  const targetOptions = targets.map((source) => ({ value: String(source.id), label: `${source.name} · ${source.environment || 'environment not set'}` }));
+  const connectionOptions = (connectionsQuery.data || [])
+    .filter((connection) => String(connection.type || '').toUpperCase() === 'ZOWE')
+    .map((connection) => ({ value: String(connection.id), label: `${connection.name} · ${connection.host || 'host not set'}` }));
+  const [targetId, setTargetId] = useState<number | null>(null);
+  const [draft, setDraft] = useState<Db2ZosLoadProfile>(EMPTY_DB2_ZOS_PROFILE);
+  const [dirty, setDirty] = useState(false);
+
+  useEffect(() => {
+    if (!opened || targetId || !targets.length) return;
+    setTargetId(targets[0].id);
+  }, [opened, targetId, targets]);
+
+  useEffect(() => {
+    if (!opened || !targetId || dirty) return;
+    const saved = (profilesQuery.data || []).find((profile) => profile.dataSourceId === targetId);
+    setDraft(saved ? { ...saved } : { ...EMPTY_DB2_ZOS_PROFILE, dataSourceId: targetId });
+  }, [dirty, opened, profilesQuery.data, targetId]);
+
+  const update = <K extends keyof Db2ZosLoadProfile>(key: K, value: Db2ZosLoadProfile[K]) => {
+    setDraft((current) => ({ ...current, [key]: value }));
+    setDirty(true);
+  };
+
+  const saveMutation = useMutation({
+    mutationFn: () => {
+      if (!targetId) throw new Error('Select a Db2 z/OS target');
+      return apiPut<Db2ZosLoadProfile>(`/api/datasources/${targetId}/db2-zos-loader-profile`, { ...draft, dataSourceId: targetId });
+    },
+    onSuccess: async (saved) => {
+      setDraft(saved);
+      setDirty(false);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: [...keys.dataSources.nativeLoaders, 'db2-zos-profiles'] }),
+        queryClient.invalidateQueries({ queryKey: keys.dataSources.nativeLoaders })
+      ]);
+      notifications.show({ color: 'green', title: 'Db2 z/OS LOAD profile saved', message: 'The target can now use z/OSMF/JES native loading.' });
+    },
+    onError: (error) => notifications.show({ color: 'red', title: 'Could not save profile', message: error instanceof Error ? error.message : String(error) })
+  });
+
+  const testMutation = useMutation({
+    mutationFn: () => {
+      if (!targetId) throw new Error('Select a Db2 z/OS target');
+      return apiPost<Record<string, unknown>>(`/api/datasources/${targetId}/db2-zos-loader-profile/test`, {});
+    },
+    onSuccess: (result) => notifications.show({
+      color: 'green',
+      title: 'z/OSMF JES is reachable',
+      message: String(result.message || 'The connection accepted the readiness request.')
+    }),
+    onError: (error) => notifications.show({ color: 'red', title: 'Readiness test failed', message: error instanceof Error ? error.message : String(error) })
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: () => {
+      if (!targetId) throw new Error('Select a Db2 z/OS target');
+      return apiFetch(`/api/datasources/${targetId}/db2-zos-loader-profile`, { method: 'DELETE' });
+    },
+    onSuccess: async () => {
+      setDraft({ ...EMPTY_DB2_ZOS_PROFILE, dataSourceId: targetId || 0 });
+      setDirty(false);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: [...keys.dataSources.nativeLoaders, 'db2-zos-profiles'] }),
+        queryClient.invalidateQueries({ queryKey: keys.dataSources.nativeLoaders })
+      ]);
+      notifications.show({ color: 'green', title: 'Profile removed', message: 'This target will use the portable JDBC fallback.' });
+    },
+    onError: (error) => notifications.show({ color: 'red', title: 'Could not remove profile', message: error instanceof Error ? error.message : String(error) })
+  });
+
+  const saved = !!(profilesQuery.data || []).find((profile) => profile.dataSourceId === targetId);
+  return (
+    <Drawer
+      opened={opened}
+      onClose={onClose}
+      position="right"
+      size="xl"
+      zIndex={700}
+      title="Db2 for z/OS native LOAD"
+      overlayProps={{ backgroundOpacity: 0.45, blur: 2 }}
+    >
+      <Stack gap="lg" pb="xl">
+        <div>
+          <Text fw={750} size="lg">Remote JES execution profile</Text>
+          <Text size="sm" c="dimmed">
+            ForgeTDM streams staged records to a temporary z/OS data set, submits DSNUTILB through z/OSMF,
+            waits for JES completion, and retains JCL, return codes, row metrics, and spool evidence.
+          </Text>
+        </div>
+        <QueryErrorBanner errors={[profilesQuery.error, connectionsQuery.error]} onRetry={() => Promise.all([profilesQuery.refetch(), connectionsQuery.refetch()])} />
+        <Select
+          label="Db2 z/OS target"
+          description="Each target owns its subsystem, host, logging, and JES policy."
+          data={targetOptions}
+          value={targetId ? String(targetId) : null}
+          placeholder={targetOptions.length ? 'Select target' : 'No DB2ZOS data sources configured'}
+          searchable
+          onChange={(value) => {
+            setDirty(false);
+            setTargetId(value ? Number(value) : null);
+          }}
+        />
+        <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="md">
+          <Select
+            label="z/OSMF connection"
+            description="Uses the existing Vault-backed ZOWE connection."
+            data={connectionOptions}
+            value={draft.mainframeConnectionId ? String(draft.mainframeConnectionId) : null}
+            placeholder={connectionOptions.length ? 'Select connection' : 'Create a ZOWE connection first'}
+            searchable
+            onChange={(value) => update('mainframeConnectionId', value ? Number(value) : null)}
+          />
+          <TextInput label="Db2 subsystem" placeholder="DB2P" value={draft.subsystem} maxLength={8} onChange={(event) => update('subsystem', event.currentTarget.value.toUpperCase())} />
+          <TextInput label="Work data-set HLQ" description="One to three qualifiers; generated names are unique per run." placeholder="FTDM.LOAD" value={draft.workHlq} maxLength={26} onChange={(event) => update('workHlq', event.currentTarget.value.toUpperCase())} />
+          <TextInput label="Utility procedure" placeholder="DSNUPROC" value={draft.procedureName} maxLength={8} onChange={(event) => update('procedureName', event.currentTarget.value.toUpperCase())} />
+          <TextInput label="JES job class" value={draft.jobClass} maxLength={1} onChange={(event) => update('jobClass', event.currentTarget.value.toUpperCase())} />
+          <TextInput label="JES message class" value={draft.messageClass} maxLength={1} onChange={(event) => update('messageClass', event.currentTarget.value.toUpperCase())} />
+          <TextInput label="JES accounting information" description="Optional; use the site-approved job-card value." placeholder="(ACCT)" value={draft.jobAccounting || ''} maxLength={64} onChange={(event) => update('jobAccounting', event.currentTarget.value.toUpperCase() || null)} />
+          <TextInput label="Work unit" placeholder="SYSDA" value={draft.workUnit} maxLength={8} onChange={(event) => update('workUnit', event.currentTarget.value.toUpperCase())} />
+          <Select
+            label="Logging policy"
+            data={[
+              { value: 'RECOVERABLE', label: 'Recoverable · LOG YES' },
+              { value: 'MINIMAL_LOGGING', label: 'Minimal logging · LOG NO NOCOPYPEND' }
+            ]}
+            value={draft.loggingMode}
+            onChange={(value) => update('loggingMode', value || 'RECOVERABLE')}
+          />
+          <NumberInput label="Maximum accepted return code" description="Use 0 for strict production acceptance; 4 only with an approved warning policy." min={0} max={4} value={draft.maxReturnCode} onChange={(value) => update('maxReturnCode', Number(value) || 0)} />
+          <NumberInput label="Poll interval (seconds)" min={2} max={60} value={draft.pollSeconds} onChange={(value) => update('pollSeconds', Number(value) || 5)} />
+          <NumberInput label="Job timeout (seconds)" min={60} max={86400} value={draft.timeoutSeconds} onChange={(value) => update('timeoutSeconds', Number(value) || 3600)} />
+        </SimpleGrid>
+        {draft.loggingMode === 'MINIMAL_LOGGING' ? (
+          <Paper withBorder p="md" className="dsx-loader-warning">
+            <Group gap="sm" wrap="nowrap" align="flex-start">
+              <IconAlertTriangle size={20} color="var(--mantine-color-yellow-6)" />
+              <Text size="sm"><b>Site approval required.</b> Minimal logging reduces utility log volume but changes recovery posture. ForgeTDM emits <span className="dsx-mono-line">LOG NO NOCOPYPEND</span>; backup and recovery remain a Db2 operations responsibility.</Text>
+            </Group>
+          </Paper>
+        ) : null}
+        <Switch
+          label="Clean temporary host data sets after a successful load"
+          description="Failed runs retain their data-set names and spool evidence for diagnosis."
+          checked={draft.cleanupRemote}
+          onChange={(event) => update('cleanupRemote', event.currentTarget.checked)}
+        />
+        <Divider />
+        <Group justify="space-between">
+          <Button color="red" variant="subtle" disabled={!saved || !canManage} loading={deleteMutation.isPending} onClick={() => deleteMutation.mutate()}>
+            Remove profile
+          </Button>
+          <Group gap="sm">
+            <Button variant="default" disabled={!saved || dirty} loading={testMutation.isPending} onClick={() => testMutation.mutate()}>
+              Test z/OSMF readiness
+            </Button>
+            <Button disabled={!canManage || !targetId || !draft.mainframeConnectionId} loading={saveMutation.isPending} onClick={() => saveMutation.mutate()}>
+              Save profile
+            </Button>
+          </Group>
+        </Group>
+      </Stack>
+    </Drawer>
+  );
+}
+
+function NativeLoaderCard({ loader, onConfigure }: { loader: NativeLoaderStatus; onConfigure?: () => void }) {
   const ready = loaderReady(loader);
   const name = loaderName(loader);
   const strategy = stringValue(loader.strategy || loader.label || (ready ? 'Native path available' : 'JDBC fallback'));
@@ -1212,6 +1431,11 @@ function NativeLoaderCard({ loader }: { loader: NativeLoaderStatus }) {
         <Text size="xs" c="dimmed" className="dsx-mono-line">
           <b>Evidence:</b> {evidenceDirectory}{evidenceRetentionDays > 0 ? ` / ${evidenceRetentionDays} days` : ' / retained'}
         </Text>
+      ) : null}
+      {onConfigure ? (
+        <Button mt="sm" variant="light" leftSection={<IconSettings size={15} />} onClick={onConfigure}>
+          Configure z/OS LOAD
+        </Button>
       ) : null}
     </div>
   );

@@ -10,6 +10,7 @@ import type {
   DataColumn,
   DataScopeVersion,
   DataSetDefinition,
+  DataScopeMainframeAsset,
   DataSource,
   DriftReport,
   MaskingPolicy,
@@ -155,6 +156,14 @@ export function useCustomPks(datasetId: number | null) {
     queryKey: keys.datascope.customPks(datasetId),
     enabled: !!datasetId,
     queryFn: () => apiFetch<CustomPk[]>(`/api/datasets/${datasetId}/custom-pks`)
+  });
+}
+
+export function useMainframeAssets(datasetId: number | null) {
+  return useQuery({
+    queryKey: keys.datascope.mainframeAssets(datasetId),
+    enabled: !!datasetId,
+    queryFn: () => apiFetch<DataScopeMainframeAsset[]>(`/api/datasets/${datasetId}/mainframe-assets`)
   });
 }
 

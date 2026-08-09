@@ -20,7 +20,11 @@ const BASE = '/api/cdc/datasources';
 /** Engines with a log-based CDC provider today. */
 export function isCdcCapable(ds: DataSource): boolean {
   const kind = (ds.kind || '').toLowerCase();
-  return kind.includes('postgres') || kind.includes('oracle');
+  const url = (ds.jdbcUrl || '').toLowerCase();
+  const isDb2Zos = kind.includes('db2zos') || kind.includes('db2_zos') || kind.includes('z/os');
+  const isDb2Luw = !isDb2Zos &&
+    (kind === 'db2' || kind.includes('db2udb') || kind.includes('db2luw') || url.startsWith('jdbc:db2:'));
+  return kind.includes('postgres') || kind.includes('oracle') || isDb2Luw;
 }
 
 export function useCdcDataSources() {

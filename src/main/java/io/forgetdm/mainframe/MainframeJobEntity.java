@@ -13,6 +13,7 @@ public class MainframeJobEntity {
     @Column(name = "source_connection_id") private Long sourceConnectionId;
     @Column(name = "target_connection_id") private Long targetConnectionId;
     @Column(name = "masking_seed") private String maskingSeed;
+    @Column(name = "policy_id") private Long policyId;
     @Column(columnDefinition = "text") private String message;
     @Column(name = "files_total") private int filesTotal;
     @Column(name = "files_done") private int filesDone;
@@ -23,6 +24,11 @@ public class MainframeJobEntity {
     @Column(name = "owner_username") private String ownerUsername;
     @Column(name = "owner_group_id") private Long ownerGroupId;
     @Column(name = "visibility") private String visibility = "GROUP";
+    @Column(name = "dataset_id") private Long datasetId;
+    @Column(name = "business_entity_id") private Long businessEntityId;
+    @Column(name = "execution_plan_id") private Long executionPlanId;
+    @Column(name = "run_group_id") private String runGroupId;
+    @Column(name = "manifest_json", columnDefinition = "text") private String manifestJson;
     @Column(name = "created_at") private Instant createdAt = Instant.now();
     @Column(name = "started_at") private Instant startedAt;
     @Column(name = "finished_at") private Instant finishedAt;
@@ -39,6 +45,8 @@ public class MainframeJobEntity {
     public void setTargetConnectionId(Long v) { targetConnectionId = v; }
     public String getMaskingSeed() { return maskingSeed; }
     public void setMaskingSeed(String v) { maskingSeed = v; }
+    public Long getPolicyId() { return policyId; }
+    public void setPolicyId(Long v) { policyId = v; }
     public String getMessage() { return message; }
     public void setMessage(String v) { message = v; }
     public int getFilesTotal() { return filesTotal; }
@@ -59,6 +67,16 @@ public class MainframeJobEntity {
     public void setOwnerGroupId(Long v) { ownerGroupId = v; }
     public String getVisibility() { return visibility; }
     public void setVisibility(String v) { visibility = v; }
+    public Long getDatasetId() { return datasetId; }
+    public void setDatasetId(Long v) { datasetId = v; }
+    public Long getBusinessEntityId() { return businessEntityId; }
+    public void setBusinessEntityId(Long v) { businessEntityId = v; }
+    public Long getExecutionPlanId() { return executionPlanId; }
+    public void setExecutionPlanId(Long v) { executionPlanId = v; }
+    public String getRunGroupId() { return runGroupId; }
+    public void setRunGroupId(String v) { runGroupId = v; }
+    public String getManifestJson() { return manifestJson; }
+    public void setManifestJson(String v) { manifestJson = v; }
     public Instant getCreatedAt() { return createdAt; }
     public void setCreatedAt(Instant v) { createdAt = v; }
     public Instant getStartedAt() { return startedAt; }

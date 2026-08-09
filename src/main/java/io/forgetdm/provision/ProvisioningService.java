@@ -8,11 +8,13 @@ import io.forgetdm.config.ForgeProps;
 import io.forgetdm.core.mask.MaskContext;
 import io.forgetdm.core.mask.MaskFunction;
 import io.forgetdm.core.mask.MaskingEngine;
+import io.forgetdm.core.mask.MaskingSemantics;
 import io.forgetdm.core.synth.Generators;
 import io.forgetdm.dataset.ColumnOverrideEntity;
 import io.forgetdm.dataset.DataSetDefinitionEntity;
 import io.forgetdm.dataset.DataSetService;
 import io.forgetdm.dataset.RelationshipTraversalRuleEntity;
+import io.forgetdm.dataset.SchemaDriftService;
 import io.forgetdm.dataset.TableProfileEntity;
 import io.forgetdm.dataset.UserDefinedRelationshipEntity;
 import io.forgetdm.datasource.ConnectionFactory;
@@ -92,6 +94,7 @@ public class ProvisioningService {
     private final io.forgetdm.security.OwnershipGuard ownership;
     private final io.forgetdm.security.GovernedReferenceGuard references;
     private final NativeLoadRegistry nativeLoaders;
+    private final SchemaDriftService schemaDrift;
     private final ObjectMapper json = new ObjectMapper();
     private final ConcurrentMap<Long, Future<?>> runningJobs = new ConcurrentHashMap<>();
     private final Set<Long> resumeRequested = ConcurrentHashMap.newKeySet();
@@ -226,10 +229,11 @@ public class ProvisioningService {
                                MaskingEngine engine, SubsetService subsets, DataSetService datasets,
                                AuditService audit, ForgeProps props, ExecutorService provisioningExecutor,
                                io.forgetdm.ri.RiRegistryService riRegistry, DbMaskPushdown dbPushdown,
-                               io.forgetdm.security.AccessControlService access,
-                               io.forgetdm.security.OwnershipGuard ownership,
-                               io.forgetdm.security.GovernedReferenceGuard references,
-                               NativeLoadRegistry nativeLoaders) {
+                                io.forgetdm.security.AccessControlService access,
+                                io.forgetdm.security.OwnershipGuard ownership,
+                                io.forgetdm.security.GovernedReferenceGuard references,
+                                NativeLoadRegistry nativeLoaders,
+                                SchemaDriftService schemaDrift) {
         this.jobs = jobs; this.chunks = chunks; this.rules = rules; this.dataSources = dataSources;
         this.connections = connections; this.engine = engine; this.subsets = subsets;
         this.datasets = datasets; this.audit = audit; this.props = props; this.executor = provisioningExecutor;
@@ -237,6 +241,7 @@ public class ProvisioningService {
         this.ownership = ownership;
         this.references = references;
         this.nativeLoaders = nativeLoaders;
+        this.schemaDrift = schemaDrift;
     }
 
     @PostConstruct
@@ -264,6 +269,9 @@ public class ProvisioningService {
             throw ApiException.bad("jobType must be MASK_COPY, SUBSET_MASK or SYNTHETIC_LOAD");
         validateGovernedReferences(job);
         validateDataSourceCapabilities(job);
+        if (job.getDatasetId() != null && Set.of("MASK_COPY", "SUBSET_MASK").contains(job.getJobType())) {
+            schemaDrift.assertProvisionAllowed(job.getDatasetId(), job.getSpecJson());
+        }
         String ownerUsername = ownership.defaultOwnerUsername();
         job.setCreatedBy(ownerUsername == null ? "system" : ownerUsername);
         job.setOwnerUserId(ownership.defaultOwnerUserId());
@@ -1503,9 +1511,7 @@ public class ProvisioningService {
         if (rule == null && ruleByCol != null)
             rule = ruleByCol.get(plan.targetColumn().toLowerCase(Locale.ROOT));
         String function = rule == null || rule.getFunction() == null ? "" : rule.getFunction().toUpperCase(Locale.ROOT);
-        if (function.equals("FIRST_NAME") || function.equals("LAST_NAME")) return 0;
-        if (function.equals("FULL_NAME") || function.equals("EMAIL") || function.equals("SCRIPT")) return 2;
-        return 1;
+        return MaskingSemantics.evaluationPriority(function);
     }
 
     /** Parallelism for the copy/subset load path. Env FORGETDM_COPY_PARALLELISM; default 1 (sequential, unchanged). */
@@ -3561,6 +3567,8 @@ public class ProvisioningService {
                     saltFor(rule, table, rule.getColumnName() != null ? rule.getColumnName() : sourceCol, keySaltTL.get()),
                     originalText, rule.getParam1(), rule.getParam2(), ctx);
         ctx.masked.put(targetCol.toLowerCase(Locale.ROOT), masked);
+        String semanticAlias = MaskingSemantics.contextAlias(rule.getFunction());
+        if (semanticAlias != null) ctx.masked.put(semanticAlias, masked);
         return masked;
     }
 
@@ -4850,7 +4858,8 @@ public class ProvisioningService {
     }
 
     static String saltFor(MaskingRuleEntity rule, String table, String col, Map<String, String> keySalt) {
-        if (condNotBlank(rule.getSemanticSalt())) return rule.getSemanticSalt().trim();
+        String canonicalSalt = MaskingSemantics.canonicalSalt(rule.getFunction(), rule.getSemanticSalt());
+        if (canonicalSalt != null) return canonicalSalt;
         return switch (rule.getFunction()) {
             // Semantic functions already use a fixed logical salt → identical output for the same value
             // anywhere, so a PK and its FKs stay consistent automatically.

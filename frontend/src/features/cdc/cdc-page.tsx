@@ -134,8 +134,8 @@ export function CdcPage() {
         <div>
           <Title order={2}>Change Data Capture</Title>
           <Text c="dimmed" size="sm">
-            Log-based CDC — capture only the rows that changed, straight from the transaction log
-            (PostgreSQL logical replication · Oracle LogMiner). No table rescan.
+            Log-based CDC - capture only changed rows from PostgreSQL logical replication, Oracle
+            LogMiner, or IBM Db2 SQL Replication. No business-table rescan.
           </Text>
         </div>
         <Select
@@ -157,7 +157,9 @@ export function CdcPage() {
         <Paper withBorder p="xl" radius="md">
           <Group gap="sm">
             <IconDatabaseImport size={20} />
-            <Text c="dimmed">Pick a PostgreSQL or Oracle source to inspect and drive its CDC capture.</Text>
+            <Text c="dimmed">
+              Pick a PostgreSQL, Oracle, or IBM Db2 LUW/UDB source to inspect and drive its CDC capture.
+            </Text>
           </Group>
         </Paper>
       ) : (
@@ -180,7 +182,7 @@ export function CdcPage() {
               </Group>
               {preflightQuery.data && (
                 <Text size="xs" c="dimmed">
-                  {preflightQuery.data.mechanism} · log level: <b>{preflightQuery.data.logLevel}</b> ·
+                  {preflightQuery.data.mechanism} · capture status: <b>{preflightQuery.data.logLevel}</b> ·
                   privileged: {String(preflightQuery.data.privileged)}
                 </Text>
               )}

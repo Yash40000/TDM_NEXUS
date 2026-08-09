@@ -10,6 +10,8 @@ import io.forgetdm.provision.ProvisionJobEntity;
 import io.forgetdm.provision.ProvisioningService;
 import io.forgetdm.provision.SyntheticGenService;
 import io.forgetdm.provision.loader.NativeLoadRegistry;
+import io.forgetdm.mainframe.DataScopeMainframeAssetService;
+import io.forgetdm.mainframe.DataScopeMainframeRunService;
 import io.forgetdm.security.AccessContext;
 import io.forgetdm.security.AccessPrincipal;
 import io.forgetdm.security.GovernedReferenceGuard;
@@ -57,7 +59,8 @@ class BusinessEntityEnterpriseServiceTest {
         capsules = mock(BusinessEntityCapsuleService.class);
         references = mock(GovernedReferenceGuard.class);
         service = new BusinessEntityEnterpriseService(jdbc, entities, dataSources, audit, provisioning, datasets, synthetic, loaders,
-                capsules, new io.forgetdm.config.ForgeProps(), references);
+                capsules, new io.forgetdm.config.ForgeProps(), references,
+                mock(DataScopeMainframeAssetService.class), mock(DataScopeMainframeRunService.class));
 
         BusinessEntityDefinitionEntity entity = new BusinessEntityDefinitionEntity();
         entity.setId(1L);

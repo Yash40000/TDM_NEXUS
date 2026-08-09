@@ -50,6 +50,7 @@ export type DataSetDefinition = {
   id: number;
   name: string;
   description?: string | null;
+  scopeKind?: 'RELATIONAL' | 'MAINFRAME' | 'HYBRID' | string;
   dataSourceId?: number | null;
   schemaName?: string | null;
   driverTable?: string | null;
@@ -110,10 +111,145 @@ export type PiiCoverage = {
 
 export type DriftReport = {
   status?: string;
-  missingTables?: unknown[];
-  missingColumns?: unknown[];
-  changedColumns?: unknown[];
-  issues?: Array<{ type?: string; table?: string; column?: string; artifact?: string }>;
+  datasetId?: number;
+  datasetName?: string;
+  baselineRequired?: boolean;
+  baseline?: {
+    id: number;
+    version: number;
+    fingerprint: string;
+    reason: string;
+    acceptedBy: string;
+    acceptedAt: string;
+  } | null;
+  latestRunId?: number | null;
+  checkedAt?: string | null;
+  checkedBy?: string | null;
+  blocking?: boolean;
+  blockingCount?: number;
+  inSync?: boolean;
+  sourceReachable?: boolean;
+  targetReachable?: boolean;
+  summary?: {
+    issueCount?: number;
+    blockingCount?: number;
+    baselineTables?: number;
+    currentTables?: number;
+    severityCounts?: Record<string, number>;
+    scopeCounts?: Record<string, number>;
+    changeCounts?: Record<string, number>;
+  };
+  schedule?: DriftSchedule;
+  missingTables?: DriftIssue[];
+  missingColumns?: DriftIssue[];
+  changedColumns?: DriftIssue[];
+  issues?: DriftIssue[];
+};
+
+export type Db2ZosLoadProfile = {
+  id?: number | null;
+  dataSourceId: number;
+  mainframeConnectionId: number | null;
+  subsystem: string;
+  workHlq: string;
+  procedureName: string;
+  jobClass: string;
+  messageClass: string;
+  jobAccounting: string | null;
+  workUnit: string;
+  loggingMode: 'RECOVERABLE' | 'MINIMAL_LOGGING' | string;
+  maxReturnCode: number;
+  pollSeconds: number;
+  timeoutSeconds: number;
+  cleanupRemote: boolean;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+};
+
+export type DataScopeMainframeAsset = {
+  id?: number | null;
+  datasetId?: number | null;
+  logicalRole: string;
+  sourceConnectionId?: number | null;
+  targetConnectionId?: number | null;
+  sourceNamePattern: string;
+  targetNameTemplate?: string | null;
+  copybookId?: number | null;
+  dsorg?: 'PS' | 'PDS_MEMBER' | 'GDG_GENERATION' | 'VSAM_EXPORT' | string;
+  recfm?: 'F' | 'FB' | 'V' | 'VB' | string;
+  lrecl?: number | null;
+  codePage?: string | null;
+  selectionMode?: 'ALL' | 'ENTITY_KEYS' | 'FILTER' | string;
+  keyFieldPaths?: string | null;
+  entityKeyFieldPath?: string | null;
+  filterExpression?: string | null;
+  enabled?: boolean;
+  ordinalNo?: number;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+};
+
+export type DataScopeMainframeFieldMapping = {
+  id?: number | null;
+  assetId?: number | null;
+  policyId?: number | null;
+  policyRuleId?: number | null;
+  fieldPath: string;
+  ordinalNo?: number;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+};
+
+export type ResolvedMainframeFile = {
+  assetId: number;
+  logicalRole: string;
+  sourceName: string;
+  targetName: string;
+  recfm: string;
+  lrecl?: number | null;
+  codePage?: string | null;
+  sizeBytes?: number | null;
+  dsorg?: string | null;
+  copybookId: number;
+  targetConnectionId?: number | null;
+};
+
+export type DriftIssue = {
+  type?: string;
+  severity?: string;
+  scope?: string;
+  dataSourceId?: number;
+  schema?: string;
+  table?: string;
+  column?: string;
+  artifact?: string;
+  detail?: string;
+  beforeValue?: string | null;
+  afterValue?: string | null;
+  affectedJobs?: string[];
+};
+
+export type DriftSchedule = {
+  enabled?: boolean;
+  cron?: string | null;
+  zone?: string;
+  nextRunAt?: string | null;
+  lastRunAt?: string | null;
+  configuredBy?: string | null;
+  updatedAt?: string | null;
+};
+
+export type DriftHistoryEntry = {
+  id: number;
+  baselineId?: number | null;
+  triggerType?: string;
+  status?: string;
+  fingerprint?: string;
+  issueCount?: number;
+  blockingCount?: number;
+  summary?: DriftReport['summary'];
+  checkedBy?: string;
+  checkedAt?: string;
 };
 
 export type SavedDataScopeJob = {

@@ -115,6 +115,7 @@ public class CdcService {
         if (!pf.ok()) {
             throw ApiException.bad("Source is not ready for log-based CDC: " + String.join(" ", pf.messages()));
         }
+        provider.validateScope(ds, schema, tables);
 
         String slot = slotName(dataSourceId);
         CdcProvider.SlotInfo slotInfo = provider.createSlot(ds, slot);
@@ -320,7 +321,7 @@ public class CdcService {
         return providers.stream().filter(p -> p.supports(ds)).findFirst()
                 .orElseThrow(() -> ApiException.bad(
                         "Log-based CDC is not yet supported for source '" + ds.getName()
-                                + "'. Supported today: PostgreSQL."));
+                                + "'. Supported today: PostgreSQL, Oracle, and IBM Db2 LUW/UDB."));
     }
 
     private DataSourceEntity requireVisibleDataSource(Long dataSourceId) {

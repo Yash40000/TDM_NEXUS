@@ -206,7 +206,8 @@ class MaskingCrossTableConsistencyTest {
                 mock(AccessControlService.class),
                 new OwnershipGuard(audit),
                 mock(GovernedReferenceGuard.class),
-                mock(io.forgetdm.provision.loader.NativeLoadRegistry.class));
+                mock(io.forgetdm.provision.loader.NativeLoadRegistry.class),
+                mock(io.forgetdm.dataset.SchemaDriftService.class));
     }
 
     private static ProvisioningService.KeyEdge edge(String parentTable, String parentColumn,

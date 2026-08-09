@@ -6,6 +6,8 @@ export type MainframeConnection = {
   port?: number | null;
   basePath?: string | null;
   username?: string | null;
+  authType?: 'BASIC' | string;
+  passwordSecretRef?: string | null;
   baseDir?: string | null;
   codePage?: string | null;
   trustAllCerts?: boolean;

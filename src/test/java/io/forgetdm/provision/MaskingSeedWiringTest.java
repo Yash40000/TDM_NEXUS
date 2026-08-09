@@ -117,7 +117,8 @@ class MaskingSeedWiringTest {
                 mock(AccessControlService.class),
                 new OwnershipGuard(audit),
                 mock(GovernedReferenceGuard.class),
-                mock(io.forgetdm.provision.loader.NativeLoadRegistry.class));
+                mock(io.forgetdm.provision.loader.NativeLoadRegistry.class),
+                mock(io.forgetdm.dataset.SchemaDriftService.class));
     }
 
     private static final class RecordingEngine extends MaskingEngine {

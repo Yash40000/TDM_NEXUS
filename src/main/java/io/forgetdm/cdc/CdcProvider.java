@@ -8,7 +8,7 @@ import java.util.Map;
 
 /**
  * Engine-specific transaction-log capture. One implementation per source family
- * (Postgres logical replication today; Oracle LogMiner / MySQL binlog to follow).
+ * (PostgreSQL logical replication, Oracle LogMiner, and IBM Db2 SQL Replication).
  */
 public interface CdcProvider {
 
@@ -24,8 +24,11 @@ public interface CdcProvider {
     /** Check the source is configured for log-based CDC before any slot is created. */
     Preflight preflight(DataSourceEntity ds);
 
+    /** Validate that an engine-specific capture definition covers the requested schema/tables. */
+    default void validateScope(DataSourceEntity ds, String schema, List<String> tables) { }
+
     /**
-     * Current transaction-log position (Postgres LSN / Oracle SCN) read cheaply, without creating a
+     * Current transaction-log position (Postgres LSN / Oracle SCN / Db2 commit sequence) read cheaply, without creating a
      * slot — used to pin a source's consistency point during a coordinated snapshot. Null if the
      * position can't be read.
      */
@@ -33,7 +36,7 @@ public interface CdcProvider {
 
     /**
      * How far the confirmed checkpoint lags the current log position — Postgres: WAL bytes;
-     * Oracle: SCN delta. Null if it can't be computed.
+     * Oracle: SCN delta; Db2: committed UOW count. Null if it can't be computed.
      */
     default Long lag(DataSourceEntity ds, String confirmedPosition) { return null; }
 

@@ -1,7 +1,7 @@
 'use client';
 
 import { useMemo, useState } from 'react';
-import { ActionIcon, Button, Group, Stack, Text, TextInput, Textarea, Tooltip } from '@mantine/core';
+import { ActionIcon, Button, Group, Select, Stack, Text, TextInput, Textarea, Tooltip } from '@mantine/core';
 import { NameInput } from '@/components/name-input';
 import { useDisclosure } from '@mantine/hooks';
 import { notifications } from '@mantine/notifications';
@@ -40,6 +40,7 @@ export function CreateBlueprintPanel({
   const [schemaBrowseOpened, schemaBrowse] = useDisclosure(false);
 
   const selectedSourceId = resolveDataSourceInput(form.dataSourceId, dataSources);
+  const needsDatabase = form.scopeKind === 'RELATIONAL';
   const schemasQuery = useSchemas(selectedSourceId);
 
   const sourceCandidates = useMemo(
@@ -52,9 +53,9 @@ export function CreateBlueprintPanel({
   );
 
   const sourceInputError =
-    form.dataSourceId.trim() && !selectedSourceId ? 'Unknown source DB. Type a valid id/name or open the catalog.' : null;
+    needsDatabase && form.dataSourceId.trim() && !selectedSourceId ? 'Unknown source DB. Type a valid id/name or open the catalog.' : null;
   const schemaInputError =
-    form.schemaName.trim() && schemasQuery.data?.length && !catalogHasName(schemasQuery.data, 'schema', form.schemaName)
+    needsDatabase && form.schemaName.trim() && schemasQuery.data?.length && !catalogHasName(schemasQuery.data, 'schema', form.schemaName)
       ? 'Schema not found in this source. Type a valid schema or open the catalog.'
       : null;
   const blueprintNameLength = form.name.trim().length;
@@ -72,12 +73,13 @@ export function CreateBlueprintPanel({
       if (nameLength < DATASCOPE_BLUEPRINT_NAME_MIN_LENGTH || nameLength > DATASCOPE_BLUEPRINT_NAME_MAX_LENGTH) {
         throw new Error(`Blueprint name must be ${DATASCOPE_BLUEPRINT_NAME_MIN_LENGTH}-${DATASCOPE_BLUEPRINT_NAME_MAX_LENGTH} characters.`);
       }
-      if (!dataSourceId) throw new Error('Type a valid source DB id/name or choose one from the catalog.');
+      if (payload.scopeKind === 'RELATIONAL' && !dataSourceId) throw new Error('Type a valid source DB id/name or choose one from the catalog.');
       return apiPost<DataSetDefinition>('/api/datasets', {
         name: payload.name.trim(),
         description: payload.description.trim() || null,
-        dataSourceId,
-        schemaName: payload.schemaName.trim() || null,
+        scopeKind: payload.scopeKind,
+        dataSourceId: payload.scopeKind === 'RELATIONAL' ? dataSourceId : null,
+        schemaName: payload.scopeKind === 'RELATIONAL' ? payload.schemaName.trim() || null : null,
         globalQ1: true,
         globalQ2: true
       });
@@ -110,7 +112,15 @@ export function CreateBlueprintPanel({
             maxLength={DATASCOPE_BLUEPRINT_NAME_MAX_LENGTH}
             error={blueprintNameError}
           />
-          <Group align="flex-end" wrap="nowrap">
+          <Select
+            label="Blueprint starts with"
+            description="Adding mainframe files to a relational blueprint promotes it to HYBRID automatically."
+            data={[{ value: 'RELATIONAL', label: 'Relational tables' }, { value: 'MAINFRAME', label: 'Mainframe files' }]}
+            value={form.scopeKind}
+            disabled={!canManage}
+            onChange={(value) => setForm({ ...form, scopeKind: value === 'MAINFRAME' ? 'MAINFRAME' : 'RELATIONAL', dataSourceId: '', schemaName: '' })}
+          />
+          {needsDatabase ? <Group align="flex-end" wrap="nowrap">
             <TextInput
               {...technicalInputProps}
               label="Source DB"
@@ -125,8 +135,8 @@ export function CreateBlueprintPanel({
             <Tooltip label="Browse source catalog" withArrow>
               <ActionIcon size={36} variant="light" aria-label="Browse source catalog" disabled={!canManage} onClick={sourceBrowse.open}><IconFolderOpen size={17} /></ActionIcon>
             </Tooltip>
-          </Group>
-          <Group align="flex-end" wrap="nowrap">
+          </Group> : null}
+          {needsDatabase ? <Group align="flex-end" wrap="nowrap">
             <TextInput
               {...technicalInputProps}
               label="Schema"
@@ -141,7 +151,7 @@ export function CreateBlueprintPanel({
             <Tooltip label="Browse schema catalog" withArrow>
               <ActionIcon size={36} variant="light" aria-label="Browse schema catalog" disabled={!canManage || !selectedSourceId} onClick={schemaBrowse.open}><IconFolderOpen size={17} /></ActionIcon>
             </Tooltip>
-          </Group>
+          </Group> : null}
           <Textarea
             label="Description"
             minRows={2}
@@ -153,7 +163,7 @@ export function CreateBlueprintPanel({
           <Button
             leftSection={<IconPlus size={16} />}
             loading={createBlueprint.isPending}
-            disabled={!canManage || !!blueprintNameError || blueprintNameLength < DATASCOPE_BLUEPRINT_NAME_MIN_LENGTH || !selectedSourceId || !!schemaInputError}
+            disabled={!canManage || !!blueprintNameError || blueprintNameLength < DATASCOPE_BLUEPRINT_NAME_MIN_LENGTH || (needsDatabase && !selectedSourceId) || !!schemaInputError}
             onClick={() => createBlueprint.mutate(form)}
           >
             Create blueprint

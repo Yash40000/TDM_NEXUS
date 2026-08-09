@@ -95,6 +95,7 @@ type ConnDraft = {
   basePath: string;
   username: string;
   password: string;
+  passwordSecretRef: string;
   trustAllCerts: boolean;
 };
 
@@ -137,6 +138,7 @@ const emptyConnDraft: ConnDraft = {
   basePath: '/zosmf',
   username: '',
   password: '',
+  passwordSecretRef: '',
   trustAllCerts: false
 };
 
@@ -499,6 +501,7 @@ export function MainframeFilesPage() {
       basePath: connection.basePath || '/zosmf',
       username: connection.username || '',
       password: '',
+      passwordSecretRef: connection.passwordSecretRef || '',
       trustAllCerts: Boolean(connection.trustAllCerts)
     });
     setConnectionDirty(false);
@@ -559,7 +562,9 @@ export function MainframeFilesPage() {
   const connectionReady = Boolean(
     connDraft.name.trim() &&
       connDraft.codePage.trim() &&
-      (connDraft.type === 'LOCAL' ? connDraft.baseDir.trim() : connDraft.host.trim())
+      (connDraft.type === 'LOCAL'
+        ? connDraft.baseDir.trim()
+        : connDraft.host.trim() && connDraft.username.trim() && (connDraft.passwordSecretRef.trim() || connDraft.password))
   );
   const copybookReady = Boolean(copybookDraft.name.trim() && copybookDraft.source.trim());
   const jobReady = Boolean(
@@ -640,15 +645,13 @@ export function MainframeFilesPage() {
                     <TextInput {...technicalInputProps} label="Port" value={connDraft.port} onChange={(event) => updateConnectionDraft({ port: safeInputValue(event) })} />
                     <TextInput {...technicalInputProps} label="z/OSMF base path" value={connDraft.basePath} onChange={(event) => updateConnectionDraft({ basePath: safeInputValue(event) })} />
                   </SimpleGrid>
-                  <SimpleGrid cols={{ base: 1, sm: 3 }} spacing="sm">
+                  <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
                     <TextInput {...technicalInputProps} label="Username" value={connDraft.username} onChange={(event) => updateConnectionDraft({ username: safeInputValue(event) })} />
-                    <PasswordInput
-                      label="Password"
-                      description={editingConnectionId ? 'Leave blank to keep the saved secret.' : undefined}
-                      value={connDraft.password}
-                      onChange={(event) => updateConnectionDraft({ password: safeInputValue(event) })}
-                    />
-                    <Checkbox mt={30} label="Trust self-signed cert" checked={connDraft.trustAllCerts} onChange={(event) => updateConnectionDraft({ trustAllCerts: boolInputChecked(event) })} />
+                    <TextInput {...technicalInputProps} label="Vault password field" description="Field in the configured Vault KV secret; required when inline credentials are disabled." value={connDraft.passwordSecretRef} onChange={(event) => updateConnectionDraft({ passwordSecretRef: safeInputValue(event), password: '' })} />
+                  </SimpleGrid>
+                  <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
+                    <PasswordInput label="Inline password (legacy/development only)" description="Deployment policy rejects this by default. A value clears the Vault field reference." value={connDraft.password} onChange={(event) => updateConnectionDraft({ password: safeInputValue(event), passwordSecretRef: '' })} />
+                    <Checkbox mt={30} label="Trust all certificates (explicit development override required)" checked={connDraft.trustAllCerts} onChange={(event) => updateConnectionDraft({ trustAllCerts: boolInputChecked(event) })} />
                   </SimpleGrid>
                 </Stack>
               )}
@@ -1232,6 +1235,8 @@ function connectionPayload(draft: ConnDraft) {
         basePath: draft.basePath || '/zosmf',
         username: draft.username,
         password: draft.password,
+        passwordSecretRef: draft.passwordSecretRef,
+        authType: 'BASIC',
         trustAllCerts: draft.trustAllCerts
       };
 }

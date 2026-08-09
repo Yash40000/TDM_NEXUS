@@ -90,7 +90,8 @@ class ProvisioningTenancyTest {
                 access,
                 ownership,
                 references,
-                mock(io.forgetdm.provision.loader.NativeLoadRegistry.class));
+                mock(io.forgetdm.provision.loader.NativeLoadRegistry.class),
+                mock(io.forgetdm.dataset.SchemaDriftService.class));
     }
 
     @Test

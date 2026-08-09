@@ -2,6 +2,8 @@ package io.forgetdm.dataset;
 
 import io.forgetdm.audit.AuditService;
 import io.forgetdm.common.ApiException;
+import io.forgetdm.mainframe.DataScopeMainframeAssetService;
+import io.forgetdm.mainframe.DataScopeMainframeFieldMappingService;
 import io.forgetdm.policy.MaskingPolicyRepository;
 import io.forgetdm.policy.MaskingRuleRepository;
 import org.junit.jupiter.api.BeforeEach;
@@ -29,7 +31,8 @@ class DataScopeVersionIsolationTest {
         when(versions.findById(701L)).thenReturn(Optional.of(alphaVersion));
         when(datasets.get(91L)).thenThrow(ApiException.forbidden("This DataScope blueprint belongs to another group"));
         service = new DataScopeVersionService(versions, datasets,
-                mock(MaskingPolicyRepository.class), mock(MaskingRuleRepository.class), mock(AuditService.class));
+                mock(MaskingPolicyRepository.class), mock(MaskingRuleRepository.class), mock(AuditService.class),
+                mock(DataScopeMainframeAssetService.class), mock(DataScopeMainframeFieldMappingService.class));
     }
 
     @Test

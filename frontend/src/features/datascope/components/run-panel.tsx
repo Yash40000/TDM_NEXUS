@@ -112,6 +112,7 @@ export function RunPanel({
   const { can } = usePermissions();
   const canManage = can('datascope.manage');
   const canProvisionRun = can('provision.run');
+  const canOverrideDrift = can('provision.approve');
   const canConfigure = canManage || canProvisionRun;
   const [form, setForm] = useState<ProvisionForm>(() => emptyProvisionForm(blueprint));
   const [previewRows, setPreviewRows] = useState('');
@@ -119,6 +120,8 @@ export function RunPanel({
   const [saveOpened, setSaveOpened] = useState(false);
   const [saveName, setSaveName] = useState('');
   const [saveDescription, setSaveDescription] = useState('');
+  const [driftOverrideOpened, setDriftOverrideOpened] = useState(false);
+  const [driftOverrideReason, setDriftOverrideReason] = useState('');
   const [busyAction, setBusyAction] = useState<'launch' | 'save' | null>(null);
   const [activeSection, setActiveSection] = useState<RunPanelSection>(initialSection);
   const selectedTarget = dataSources.find((source) => source.id === (blueprint.targetDataSourceId || blueprint.dataSourceId));
@@ -139,7 +142,7 @@ export function RunPanel({
   });
 
   /** Port of the classic console's payload builder, guardrails included. Returns null when aborted. */
-  const buildPayload = async () => {
+  const buildPayload = async (approvedDriftOverride?: string, forLaunch = false) => {
     const inPlace = form.loadAction === 'IN_PLACE';
     const sourceOverrides = profiles.some((p) => p.sourceDataSourceId || p.sourceSchemaName);
     if (!inPlace && !blueprint.driverTable && !sourceOverrides) {
@@ -228,7 +231,7 @@ export function RunPanel({
     const driftCount =
       driftIssues.length ||
       Number(drift?.missingTables?.length || 0) + Number(drift?.missingColumns?.length || 0) + Number(drift?.changedColumns?.length || 0);
-    if (driftCount) {
+    if (driftCount && forLaunch && !approvedDriftOverride?.trim()) {
       const shown = driftIssues
         .slice(0, 8)
         .map((i) => `• ${String(i.type || 'drift').replaceAll('_', ' ').toLowerCase()}: ${i.table || ''}${i.column ? '.' + i.column : ''}`)
@@ -256,6 +259,7 @@ export function RunPanel({
       loadAction: form.loadAction,
       targetPrep: form.targetPrep || (form.loadAction === 'REPLACE' ? 'DELETE' : 'NONE')
     };
+    if (approvedDriftOverride?.trim()) spec.driftOverrideReason = approvedDriftOverride.trim();
     const keyColumns = form.keyColumns.split(',').map((s) => s.trim()).filter(Boolean);
     if (keyColumns.length) spec.keyColumns = keyColumns;
     const batchSize = numberOrNull(form.batchSize) || 0;
@@ -309,11 +313,11 @@ export function RunPanel({
     };
   };
 
-  const launch = async () => {
+  const launch = async (approvedDriftOverride?: string) => {
     if (!canProvisionRun || busyAction) return;
     setBusyAction('launch');
     try {
-      const payload = await buildPayload();
+      const payload = await buildPayload(approvedDriftOverride, true);
       if (!payload) return;
       const job = await apiPost<{ id?: number; status?: string }>('/api/jobs', payload);
       notifications.show({
@@ -325,11 +329,33 @@ export function RunPanel({
             : `Job #${job.id ?? '?'} is running. Track it in the provision monitor below.`
       });
       await queryClient.invalidateQueries({ queryKey: keys.datascope.jobs });
+      setDriftOverrideOpened(false);
+      setDriftOverrideReason('');
     } catch (error) {
       notifications.show({ color: 'red', title: 'Could not launch provision', message: (error as Error).message });
     } finally {
       setBusyAction(null);
     }
+  };
+
+  const requestLaunch = () => {
+    const blockedByDrift = Boolean(drift?.baselineRequired || drift?.blocking);
+    if (!blockedByDrift) {
+      void launch();
+      return;
+    }
+    if (!canOverrideDrift) {
+      notifications.show({
+        color: 'red',
+        title: 'Schema review required',
+        message: drift?.baselineRequired
+          ? 'Capture an accepted schema baseline in Guardrails before provisioning.'
+          : 'Blocking schema drift must be corrected or accepted in Guardrails by an authorized reviewer.'
+      });
+      return;
+    }
+    setDriftOverrideReason('');
+    setDriftOverrideOpened(true);
   };
 
   const openSaveModal = () => {
@@ -689,7 +715,7 @@ export function RunPanel({
               leftSection={<IconPlayerPlay size={16} />}
               loading={busyAction === 'launch'}
               disabled={!canProvisionRun || busyAction === 'save'}
-              onClick={() => void launch()}
+              onClick={requestLaunch}
             >
               Launch provision
             </Button>
@@ -733,6 +759,38 @@ export function RunPanel({
             </Button>
             <Button loading={busyAction === 'save'} disabled={!canManage || !saveName.trim() || busyAction === 'launch'} onClick={() => void saveAsJob()}>
               Save
+            </Button>
+          </Group>
+        </Stack>
+      </Modal>
+
+      <Modal
+        opened={driftOverrideOpened}
+        onClose={() => { setDriftOverrideOpened(false); setDriftOverrideReason(''); }}
+        title="Authorize schema drift override"
+        size="md"
+      >
+        <Stack gap="sm">
+          <Alert color="red" icon={<IconAlertTriangle size={16} />}>
+            The pre-provision scan will run again. This one-time override is retained in the audit trail and does not change the accepted baseline.
+          </Alert>
+          <TextInput
+            label="Override reason"
+            description="Required reviewer evidence; minimum 8 characters."
+            value={driftOverrideReason}
+            onChange={(event) => setDriftOverrideReason(event.currentTarget.value)}
+            maxLength={1000}
+            data-autofocus
+          />
+          <Group justify="flex-end">
+            <Button variant="default" onClick={() => { setDriftOverrideOpened(false); setDriftOverrideReason(''); }}>Cancel</Button>
+            <Button
+              color="red"
+              loading={busyAction === 'launch'}
+              disabled={driftOverrideReason.trim().length < 8}
+              onClick={() => void launch(driftOverrideReason)}
+            >
+              Launch with override
             </Button>
           </Group>
         </Stack>

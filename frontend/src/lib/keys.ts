@@ -109,6 +109,9 @@ export const keys = {
     relationships: (id: number | null | undefined) => ['datascope', id, 'relationships'] as const,
     userRels: (id: number | null | undefined) => ['datascope', id, 'user-rels'] as const,
     customPks: (id: number | null | undefined) => ['datascope', id, 'custom-pks'] as const,
+    mainframeAssets: (id: number | null | undefined) => ['datascope', id, 'mainframe-assets'] as const,
+    mainframeFieldMappings: (assetId: number | null | undefined, policyId: number | null | undefined) =>
+      ['datascope', 'mainframe-asset', assetId, 'field-mappings', policyId] as const,
     versions: (id: number | null | undefined) => ['datascope', id, 'versions'] as const
   },
   synthetic: {

@@ -8,6 +8,9 @@ import io.forgetdm.dataset.DataSetDefinitionEntity;
 import io.forgetdm.dataset.DataSetDefinitionRepository;
 import io.forgetdm.datasource.DataSourceEntity;
 import io.forgetdm.datasource.DataSourceRepository;
+import io.forgetdm.mainframe.DataScopeMainframeAssetEntity;
+import io.forgetdm.mainframe.DataScopeMainframeAssetService;
+import io.forgetdm.mainframe.DataScopeMainframeRunService;
 import io.forgetdm.provision.ProvisionJobEntity;
 import io.forgetdm.provision.ProvisioningService;
 import io.forgetdm.provision.SyntheticGenService;
@@ -45,6 +48,8 @@ public class BusinessEntityEnterpriseService {
     private final BusinessEntityCapsuleService capsules;
     private final ForgeProps props;
     private final GovernedReferenceGuard references;
+    private final DataScopeMainframeAssetService mainframeAssets;
+    private final DataScopeMainframeRunService mainframeRuns;
     private final ObjectMapper json = new ObjectMapper().findAndRegisterModules();
 
     private record DataScopeFanOutSlice(String sliceKey,
@@ -65,7 +70,9 @@ public class BusinessEntityEnterpriseService {
                                            NativeLoadRegistry loaders,
                                            BusinessEntityCapsuleService capsules,
                                            ForgeProps props,
-                                           GovernedReferenceGuard references) {
+                                           GovernedReferenceGuard references,
+                                           DataScopeMainframeAssetService mainframeAssets,
+                                           DataScopeMainframeRunService mainframeRuns) {
         this.jdbc = jdbc;
         this.entities = entities;
         this.dataSources = dataSources;
@@ -77,6 +84,8 @@ public class BusinessEntityEnterpriseService {
         this.capsules = capsules;
         this.props = props;
         this.references = references;
+        this.mainframeAssets = mainframeAssets;
+        this.mainframeRuns = mainframeRuns;
     }
 
     public record IssuePackageRequest(String issueKey, String title, String severity, String sourceEnvironment,
@@ -340,7 +349,7 @@ public class BusinessEntityEnterpriseService {
         plan.put("lookalikeProfileId", request == null ? null : request.lookalikeProfileId());
         plan.put("members", detail.members().stream().map(this::memberPlan).toList());
         plan.put("applicationSlices", isDataScopeOperation(operation)
-                ? dataScopeFanOutPlan(detail, null, false).stream().map(this::slicePlan).toList()
+                ? applicationSlicePlans(detail)
                 : List.of());
         plan.put("executionOrder", detail.members().stream().map(BusinessEntityMemberEntity::getLogicalRole).toList());
         Map<String, Object> validation = new LinkedHashMap<>();
@@ -618,10 +627,53 @@ public class BusinessEntityEnterpriseService {
                                                     LaunchRequest request) {
         List<DataScopeFanOutSlice> slices = dataScopeFanOutPlan(detail, request, true);
         authorizeDataScopeSlices(slices, request);
-        if (slices.size() > 1) {
-            return launchDataScopeFanOut(detail, plan, request, slices);
+        List<Long> mainframeDatasetIds = attachedDatasetIds(detail).stream()
+                .filter(id -> {
+                    List<DataScopeMainframeAssetEntity> rows = mainframeAssets.enabled(id);
+                    return rows != null && !rows.isEmpty();
+                })
+                .toList();
+
+        if (mainframeDatasetIds.isEmpty()) {
+            if (slices.size() > 1) return launchDataScopeFanOut(detail, plan, request, slices);
+            if (slices.size() == 1) return launchDataScopeSlice(detail, plan, request, slices.get(0), null, 1, 1, "DATASCOPE");
+            throw ApiException.bad("This Business Entity has no executable relational or mainframe DataScope assets.");
         }
-        return launchDataScopeSlice(detail, plan, request, slices.get(0), null, 1, 1, "DATASCOPE");
+
+        String hybridRunId = "be-" + detail.entity().getId() + "-hybrid-" + Instant.now().toEpochMilli();
+        List<Map<String, Object>> childRuns = new ArrayList<>();
+        if (!slices.isEmpty()) {
+            childRuns.add(slices.size() > 1
+                    ? launchDataScopeFanOut(detail, plan, request, slices)
+                    : launchDataScopeSlice(detail, plan, request, slices.get(0), hybridRunId, 1,
+                            slices.size() + mainframeDatasetIds.size(), "DATASCOPE"));
+        }
+        for (Long datasetId : mainframeDatasetIds) {
+            DataScopeMainframeRunService.RunRequest mainframeRequest = new DataScopeMainframeRunService.RunRequest(
+                    safe((String) plan.get("name")) + " / mainframe DataScope " + datasetId,
+                    null,
+                    blankToDefault(request == null ? null : request.maskingSeed(),
+                            request == null || request.seed() == null ? null : String.valueOf(request.seed())),
+                    request == null ? null : request.policyId());
+            childRuns.add(mainframeRuns.launch(datasetId, mainframeRequest,
+                    detail.entity().getId(), num(plan.get("id"))));
+        }
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("engine", "DATASCOPE_HYBRID");
+        result.put("runId", hybridRunId);
+        result.put("status", aggregateHybridStatus(childRuns));
+        result.put("relationalSliceCount", slices.size());
+        result.put("mainframeDataScopeCount", mainframeDatasetIds.size());
+        result.put("runs", childRuns);
+        result.put("message", "Submitted relational and mainframe DataScope child runs as one Business Entity execution.");
+        recordExecutionRun(detail.entity().getId(), num(plan.get("id")), "DATASCOPE_HYBRID",
+                hybridRunId, String.valueOf(result.get("status")), request, result,
+                Map.of("relationalSlices", slices.size(), "mainframeDataScopes", mainframeDatasetIds.size()));
+        jdbc.update("UPDATE be_entity_execution_plans SET updated_at = ? WHERE id = ?", ts(Instant.now()), plan.get("id"));
+        audit.log(currentUsername(), "BUSINESS_ENTITY_HYBRID_PLAN_LAUNCH",
+                "plan=" + plan.get("id") + " run=" + hybridRunId + " children=" + childRuns.size());
+        return result;
     }
 
     private Map<String, Object> launchDataScopeFanOut(BusinessEntityService.BusinessEntityDetail detail,
@@ -843,6 +895,9 @@ public class BusinessEntityEnterpriseService {
             DataSetDefinitionEntity def = datasets.findById(datasetId)
                     .orElseThrow(() -> ApiException.notFound("DataScope blueprint " + datasetId + " not found"));
             entities.requireAuthorizedDataset(datasetId);
+            if (def.getDataSourceId() == null || "MAINFRAME".equalsIgnoreCase(def.getScopeKind())) {
+                continue;
+            }
             Long targetId = firstNonNull(request == null ? null : request.targetDataSourceId(), def.getTargetDataSourceId());
             if (targetId == null) {
                 if (!requireTarget) {
@@ -874,6 +929,55 @@ public class BusinessEntityEnterpriseService {
                     List.copyOf(entry.getValue())));
         }
         return slices;
+    }
+
+    private List<Map<String, Object>> applicationSlicePlans(BusinessEntityService.BusinessEntityDetail detail) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        out.addAll(dataScopeFanOutPlan(detail, null, false).stream().map(this::slicePlan).toList());
+        for (Long datasetId : attachedDatasetIds(detail)) {
+            List<DataScopeMainframeAssetEntity> rows = mainframeAssets.enabled(datasetId);
+            if (rows == null) continue;
+            for (DataScopeMainframeAssetEntity asset : rows) {
+                Map<String, Object> row = new LinkedHashMap<>();
+                row.put("sliceKey", "dataset-" + datasetId + "-mainframe-asset-" + asset.getId());
+                row.put("engine", "MAINFRAME");
+                row.put("datasetId", datasetId);
+                row.put("assetId", asset.getId());
+                row.put("label", asset.getLogicalRole());
+                row.put("sourceConnectionId", asset.getSourceConnectionId());
+                row.put("targetConnectionId", asset.getTargetConnectionId());
+                row.put("sourceNamePattern", asset.getSourceNamePattern());
+                row.put("copybookId", asset.getCopybookId());
+                row.put("recfm", asset.getRecfm());
+                row.put("lrecl", asset.getLrecl());
+                row.put("selectionMode", asset.getSelectionMode());
+                row.put("keyFieldPaths", asset.getKeyFieldPaths());
+                row.put("entityKeyFieldPath", asset.getEntityKeyFieldPath());
+                out.add(row);
+            }
+        }
+        return out;
+    }
+
+    private Set<Long> attachedDatasetIds(BusinessEntityService.BusinessEntityDetail detail) {
+        Set<Long> ids = new LinkedHashSet<>();
+        Long primary = detail.entity().getPrimaryDatasetId();
+        for (BusinessEntityMemberEntity member : detail.members()) {
+            Long datasetId = firstNonNull(member.getDatasetId(), primary);
+            if (datasetId != null) ids.add(datasetId);
+        }
+        if (primary != null) ids.add(primary);
+        return ids;
+    }
+
+    private String aggregateHybridStatus(List<Map<String, Object>> runs) {
+        boolean approval = false;
+        for (Map<String, Object> run : runs) {
+            String status = safe(String.valueOf(run.get("status"))).toUpperCase(Locale.ROOT);
+            if (Set.of("FAILED", "CANCELED", "REJECTED").contains(status)) return "FAILED";
+            if (status.contains("APPROVAL")) approval = true;
+        }
+        return approval ? "AWAITING_APPROVAL" : "SUBMITTED";
     }
 
     private void authorizeDataScopeSlices(List<DataScopeFanOutSlice> slices, LaunchRequest request) {

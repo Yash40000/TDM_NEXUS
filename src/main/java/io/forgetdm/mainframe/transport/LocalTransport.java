@@ -5,6 +5,7 @@ import io.forgetdm.mainframe.MainframeConnectionEntity;
 import org.springframework.stereotype.Component;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.*;
 import java.util.ArrayList;
 import java.util.List;
@@ -63,28 +64,65 @@ public class LocalTransport implements MainframeTransport {
     }
 
     @Override
-    public byte[] fetch(MainframeConnectionEntity conn, String name) {
+    public ReadHandle openRead(MainframeConnectionEntity conn, String name) {
+        Path file = resolve(conn, name);
+        if (!Files.isRegularFile(file)) throw ApiException.bad("File not found: " + name);
         try {
-            return Files.readAllBytes(resolve(conn, name));
+            ResourceVersion version = version(conn, name);
+            return new ReadHandle(Files.newInputStream(file, StandardOpenOption.READ), version, Files.size(file));
         } catch (IOException e) {
             throw ApiException.bad("Fetch failed for " + name + ": " + e.getMessage());
         }
     }
 
     @Override
-    public void put(MainframeConnectionEntity conn, String name, byte[] data, String recfm, Integer lrecl) {
-        Path f = resolve(conn, name);
+    public ResourceVersion version(MainframeConnectionEntity conn, String name) {
+        Path file = resolve(conn, name);
+        if (!Files.exists(file)) return ResourceVersion.missing();
         try {
-            Files.createDirectories(f.getParent());
-            Files.write(f, data, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+            String token = Files.size(file) + ":" + Files.getLastModifiedTime(file).toMillis();
+            return new ResourceVersion(true, token);
+        } catch (IOException e) {
+            throw ApiException.bad("Could not read version for " + name + ": " + e.getMessage());
+        }
+    }
+
+    @Override
+    public PublishReceipt publish(MainframeConnectionEntity conn, String name, Path stagedData,
+                                  String recfm, Integer lrecl, ResourceVersion expectedTarget) {
+        Path target = resolve(conn, name);
+        Path stagedTarget = target.resolveSibling(target.getFileName() + ".forgetdm-stage-" + java.util.UUID.randomUUID());
+        Path targetAttr = Path.of(target + ".attr");
+        Path stagedAttr = Path.of(stagedTarget + ".attr");
+        try {
+            Files.createDirectories(target.getParent());
+            assertVersion(conn, name, expectedTarget);
+            Files.copy(stagedData, stagedTarget, StandardCopyOption.REPLACE_EXISTING);
             Properties attr = new Properties();
             if (recfm != null) attr.setProperty("recfm", recfm);
             if (lrecl != null) attr.setProperty("lrecl", String.valueOf(lrecl));
-            try (var out = Files.newOutputStream(Path.of(f + ".attr"))) {
+            try (var out = Files.newOutputStream(stagedAttr, StandardOpenOption.CREATE_NEW)) {
                 attr.store(out, "ForgeTDM mainframe file attributes");
             }
+            if (Files.size(stagedTarget) != Files.size(stagedData)) {
+                throw new IOException("staged byte count does not match the generated image");
+            }
+            moveAtomically(stagedTarget, target);
+            moveAtomically(stagedAttr, targetAttr);
+            return new PublishReceipt(name, version(conn, name), stagedTarget.getFileName().toString());
         } catch (IOException e) {
-            throw ApiException.bad("Write failed for " + name + ": " + e.getMessage());
+            throw ApiException.bad("Atomic write failed for " + name + ": " + e.getMessage());
+        } finally {
+            try { Files.deleteIfExists(stagedTarget); } catch (IOException ignored) { }
+            try { Files.deleteIfExists(stagedAttr); } catch (IOException ignored) { }
+        }
+    }
+
+    private static void moveAtomically(Path source, Path target) throws IOException {
+        try {
+            Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException unsupported) {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
         }
     }
 

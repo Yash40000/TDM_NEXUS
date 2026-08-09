@@ -14,6 +14,7 @@ import {
   useBlueprints,
   useDataSources,
   useDrift,
+  useMainframeAssets,
   useOverrides,
   usePiiCoverage,
   usePolicies,
@@ -47,10 +48,14 @@ export function DataScopePage() {
     [blueprintsQuery.data, selectedId]
   );
 
-  const profilesQuery = useProfiles(selectedId);
-  const piiCoverageQuery = usePiiCoverage(selectedId);
-  const driftQuery = useDrift(selectedId);
-  const overridesQuery = useOverrides(selectedId);
+  // File-only scopes have no relational catalog. A null query key also prevents
+  // cached DB guardrail results from leaking into the mainframe-only workspace.
+  const relationalDatasetId = selectedBlueprint?.dataSourceId ? selectedId : null;
+  const profilesQuery = useProfiles(relationalDatasetId);
+  const piiCoverageQuery = usePiiCoverage(relationalDatasetId);
+  const driftQuery = useDrift(relationalDatasetId);
+  const overridesQuery = useOverrides(relationalDatasetId);
+  const mainframeAssetsQuery = useMainframeAssets(selectedId);
   const loading = blueprintsQuery.isLoading || dataSourcesQuery.isLoading || policiesQuery.isLoading;
 
   const selectBlueprint = async (id: number | null) => {
@@ -84,7 +89,7 @@ export function DataScopePage() {
                 <Title order={1} size="h2">DataScope</Title>
                 {selectedBlueprint ? <Badge variant="light">{selectedBlueprint.name}</Badge> : null}
               </Group>
-              <Text c="dimmed" size="sm">Design governed relational subsets, map targets, and provision reusable test data.</Text>
+              <Text c="dimmed" size="sm">Design governed relational subsets and copybook-driven mainframe file scopes.</Text>
             </div>
           </Group>
           <Group gap="xs" className="datascope-page-actions">
@@ -109,7 +114,8 @@ export function DataScopePage() {
             profilesQuery.error,
             piiCoverageQuery.error,
             driftQuery.error,
-            overridesQuery.error
+            overridesQuery.error,
+            mainframeAssetsQuery.error
           ]}
           onRetry={() => queryClient.invalidateQueries()}
           title="DataScope could not load all backend data"
@@ -127,11 +133,13 @@ export function DataScopePage() {
               dataSources={dataSourcesQuery.data || []}
               policies={policiesQuery.data || []}
               profiles={profilesQuery.data || []}
+              mainframeAssets={mainframeAssetsQuery.data || []}
               overrides={overridesQuery.data || []}
               piiCoverage={piiCoverageQuery.data}
               drift={driftQuery.data}
               savedJobs={savedJobsQuery.data || []}
               isProfilesLoading={profilesQuery.isFetching}
+              isMainframeAssetsLoading={mainframeAssetsQuery.isFetching}
               isGuardrailsLoading={piiCoverageQuery.isFetching || driftQuery.isFetching}
               onOpenLibrary={() => setLibraryOpened(true)}
               onOpenCreate={canManage ? () => setCreateOpened(true) : undefined}

@@ -102,6 +102,11 @@ forgetdm:
   provisioning:
     batch-size: 5000
     worker-threads: 4
+  mainframe:
+    # Production default: resolve z/OSMF passwords from Vault fields, never the configuration database.
+    allow-inline-credentials: ${FORGETDM_MAINFRAME_ALLOW_INLINE_CREDENTIALS:false}
+    # Development-only escape hatch for self-signed endpoints; hostname/certificate verification stays on otherwise.
+    allow-insecure-tls: ${FORGETDM_MAINFRAME_ALLOW_INSECURE_TLS:false}
   file-vault:
     # Empty uses the operating-system temp directory. Production should use an encrypted persistent volume.
     root: ${FORGETDM_FILE_VAULT_ROOT:}

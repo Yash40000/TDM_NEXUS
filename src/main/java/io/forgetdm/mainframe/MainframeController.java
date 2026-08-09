@@ -75,6 +75,9 @@ public class MainframeController {
             throw ApiException.bad("LOCAL connection needs a base directory");
         if (type.equals("ZOWE") && (c.getHost() == null || c.getHost().isBlank()))
             throw ApiException.bad("ZOWE connection needs a host");
+        c.setAuthType("BASIC");
+        c.setPasswordSecretRef(blankToNull(c.getPasswordSecretRef()));
+        if (c.getPasswordSecretRef() != null) c.setPassword(null);
         if (c.getCodePage() == null || c.getCodePage().isBlank()) c.setCodePage("Cp037");
         c.setId(null);
         stamp(c);
@@ -105,7 +108,15 @@ public class MainframeController {
         saved.setPort(update.getPort());
         saved.setBasePath(blankToNull(update.getBasePath()));
         saved.setUsername(blankToNull(update.getUsername()));
-        if (update.getPassword() != null && !update.getPassword().isBlank()) saved.setPassword(update.getPassword());
+        saved.setAuthType("BASIC");
+        if (update.getPasswordSecretRef() != null) {
+            saved.setPasswordSecretRef(blankToNull(update.getPasswordSecretRef()));
+            if (saved.getPasswordSecretRef() != null) saved.setPassword(null);
+        }
+        if (update.getPassword() != null && !update.getPassword().isBlank()) {
+            saved.setPassword(update.getPassword());
+            saved.setPasswordSecretRef(null);
+        }
         saved.setBaseDir(blankToNull(update.getBaseDir()));
         saved.setCodePage(update.getCodePage() == null || update.getCodePage().isBlank() ? "Cp037" : update.getCodePage().trim());
         saved.setTrustAllCerts(update.isTrustAllCerts());

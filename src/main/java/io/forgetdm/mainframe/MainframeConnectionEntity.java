@@ -15,8 +15,10 @@ public class MainframeConnectionEntity {
     private Integer port;
     @Column(name = "base_path") private String basePath;      // z/OSMF base path (default /zosmf)
     private String username;
+    @Column(name = "auth_type", nullable = false) private String authType = "BASIC";
     @JsonProperty(access = JsonProperty.Access.WRITE_ONLY)
     private String password;
+    @Column(name = "password_secret_ref") private String passwordSecretRef;
     @Column(name = "base_dir") private String baseDir;        // LOCAL landing-folder path
     @Column(name = "code_page", nullable = false) private String codePage = "Cp037";
     @Column(name = "trust_all_certs", nullable = false) private boolean trustAllCerts = false;
@@ -40,8 +42,12 @@ public class MainframeConnectionEntity {
     public void setBasePath(String v) { basePath = v; }
     public String getUsername() { return username; }
     public void setUsername(String v) { username = v; }
+    public String getAuthType() { return authType; }
+    public void setAuthType(String v) { authType = v; }
     public String getPassword() { return password; }
     public void setPassword(String v) { password = v; }
+    public String getPasswordSecretRef() { return passwordSecretRef; }
+    public void setPasswordSecretRef(String v) { passwordSecretRef = v; }
     public String getBaseDir() { return baseDir; }
     public void setBaseDir(String v) { baseDir = v; }
     public String getCodePage() { return codePage; }

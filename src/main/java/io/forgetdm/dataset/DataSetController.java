@@ -13,7 +13,12 @@ import java.util.Map;
 public class DataSetController {
 
     private final DataSetService svc;
-    public DataSetController(DataSetService svc) { this.svc = svc; }
+    private final SchemaDriftService schemaDrift;
+
+    public DataSetController(DataSetService svc, SchemaDriftService schemaDrift) {
+        this.svc = svc;
+        this.schemaDrift = schemaDrift;
+    }
 
     // ── DataScope definitions ────────────────────────────────────────────────
 
@@ -177,10 +182,47 @@ public class DataSetController {
         return svc.piiCoverage(id, policyId);
     }
 
-    /** Checks every table/column the blueprint references against live source metadata. */
+    /** Returns retained drift evidence. Opening DataScope does not scan an external database. */
     @GetMapping("/{id}/drift")
     public Map<String, Object> schemaDrift(@PathVariable Long id) {
-        return svc.schemaDrift(id);
+        return schemaDrift.current(id);
+    }
+
+    /** Explicitly scans source and target metadata against the accepted baseline. */
+    @PostMapping("/{id}/drift/check")
+    public Map<String, Object> checkSchemaDrift(@PathVariable Long id) {
+        return schemaDrift.check(id, "MANUAL");
+    }
+
+    /** Captures the current source and target structures as the first/new accepted baseline. */
+    @PostMapping("/{id}/drift/baseline")
+    public Map<String, Object> createSchemaDriftBaseline(
+            @PathVariable Long id, @RequestBody SchemaDriftService.BaselineRequest request) {
+        return schemaDrift.createBaseline(id, request);
+    }
+
+    /** Promotes an immutable retained scan to the next accepted baseline version. */
+    @PostMapping("/{id}/drift/accept")
+    public Map<String, Object> acceptSchemaDriftRun(
+            @PathVariable Long id, @RequestBody SchemaDriftService.AcceptRequest request) {
+        return schemaDrift.acceptRun(id, request);
+    }
+
+    @GetMapping("/{id}/drift/history")
+    public List<Map<String, Object>> schemaDriftHistory(
+            @PathVariable Long id, @RequestParam(defaultValue = "25") int limit) {
+        return schemaDrift.history(id, limit);
+    }
+
+    @GetMapping("/{id}/drift/schedule")
+    public Map<String, Object> schemaDriftSchedule(@PathVariable Long id) {
+        return schemaDrift.schedule(id);
+    }
+
+    @PutMapping("/{id}/drift/schedule")
+    public Map<String, Object> updateSchemaDriftSchedule(
+            @PathVariable Long id, @RequestBody SchemaDriftService.ScheduleRequest request) {
+        return schemaDrift.updateSchedule(id, request);
     }
 
     // ── Plan Preview ─────────────────────────────────────────────────────────

@@ -43,7 +43,7 @@ class NativeLoadRegistryTest {
 
         NativeLoadStrategy strategy = registry.strategyFor(ds);
 
-        assertEquals("DB2_LOAD", strategy.strategy());
+        assertEquals("DB2_ZOS_LOAD", strategy.strategy());
         assertEquals("DB2ZOS", strategy.engine());
         assertFalse(strategy.nativeAvailable());
         assertEquals("JDBC_BATCH", strategy.fallback());
@@ -59,7 +59,7 @@ class NativeLoadRegistryTest {
             NativeLoadStrategy strategy = registry.strategyFor(
                     source(kind, "jdbc:db2://zos.example.test:446/BANKLOC"));
 
-            assertEquals("DB2_LOAD", strategy.strategy(), kind);
+            assertEquals("DB2_ZOS_LOAD", strategy.strategy(), kind);
             assertEquals("DB2ZOS", strategy.engine(), kind);
             assertFalse(strategy.nativeAvailable(), kind);
             assertEquals("JDBC_BATCH", strategy.fallback(), kind);

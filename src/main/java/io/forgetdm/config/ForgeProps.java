@@ -15,6 +15,17 @@ public class ForgeProps {
     private Cdc cdc = new Cdc();
     private Staging staging = new Staging();
     private TestData testData = new TestData();
+    private Mainframe mainframe = new Mainframe();
+
+    /** Mainframe connection security defaults are fail-closed for production-safe deployments. */
+    public static class Mainframe {
+        private boolean allowInlineCredentials = false;
+        private boolean allowInsecureTls = false;
+        public boolean isAllowInlineCredentials() { return allowInlineCredentials; }
+        public void setAllowInlineCredentials(boolean v) { allowInlineCredentials = v; }
+        public boolean isAllowInsecureTls() { return allowInsecureTls; }
+        public void setAllowInsecureTls(boolean v) { allowInsecureTls = v; }
+    }
 
     /** Tester-first self-service: where provisioned test-data records land (a Postgres target). */
     public static class TestData {
@@ -195,4 +206,6 @@ public class ForgeProps {
     public void setStaging(Staging s) { staging = s; }
     public TestData getTestData() { return testData; }
     public void setTestData(TestData t) { testData = t; }
+    public Mainframe getMainframe() { return mainframe; }
+    public void setMainframe(Mainframe value) { mainframe = value; }
 }

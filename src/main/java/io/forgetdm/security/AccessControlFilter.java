@@ -131,6 +131,10 @@ public class AccessControlFilter extends OncePerRequestFilter {
         if (path.startsWith("/api/discovery")) return read ? "discovery.read" : "discovery.manage";
         if (path.startsWith("/api/policies")) return read || path.endsWith("/functions") || path.endsWith("/preview") ? "policy.read" : "policy.manage";
         if (path.startsWith("/api/ri")) return read ? "ri.read" : "ri.manage";
+        if (path.startsWith("/api/datasets") &&
+                (path.endsWith("/drift/baseline") || path.endsWith("/drift/accept"))) {
+            return "provision.approve";
+        }
         if (path.startsWith("/api/datasets")) return read ? "datascope.read" : "datascope.manage";
         if (path.startsWith("/api/datascope")) return read ? "datascope.read" : "datascope.manage";
         if (path.startsWith("/api/business-entities")) {

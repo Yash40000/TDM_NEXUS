@@ -5,6 +5,7 @@ import { Badge, Button, Card, Drawer, Group, Modal, Select, Stack, Text, Textare
 import {
   IconDatabase,
   IconEdit,
+  IconFileText,
   IconFolderOpen,
   IconHistory,
   IconLock,
@@ -26,6 +27,7 @@ import { keys } from '@/lib/keys';
 import { usePermissions } from '@/lib/use-permissions';
 import type {
   ColumnOverride,
+  DataScopeMainframeAsset,
   DataSetDefinition,
   DataSource,
   DriftReport,
@@ -46,20 +48,23 @@ import { GuardrailsPanel } from './guardrails-panel';
 import { RelationshipsPanel } from './relationships-panel';
 import { RunPanel, type RunPanelSection } from './run-panel';
 import { TableMapWorkspace } from './table-map-workspace';
+import { MainframeAssetsPanel } from './mainframe-assets-panel';
 import { VersionsPanel } from './versions-panel';
 
-type BlueprintWorkspaceView = 'profiles' | 'relationships' | 'guardrails' | 'provision' | null;
+type BlueprintWorkspaceView = 'profiles' | 'mainframe' | 'relationships' | 'guardrails' | 'provision' | null;
 
 export function SelectedBlueprintWorkspace({
   blueprint,
   dataSources,
   policies,
   profiles,
+  mainframeAssets,
   overrides,
   piiCoverage,
   drift,
   savedJobs,
   isProfilesLoading,
+  isMainframeAssetsLoading,
   isGuardrailsLoading,
   onOpenLibrary,
   onOpenCreate,
@@ -70,11 +75,13 @@ export function SelectedBlueprintWorkspace({
   dataSources: DataSource[];
   policies: MaskingPolicy[];
   profiles: TableProfile[];
+  mainframeAssets: DataScopeMainframeAsset[];
   overrides: ColumnOverride[];
   piiCoverage?: PiiCoverage;
   drift?: DriftReport;
   savedJobs: SavedDataScopeJob[];
   isProfilesLoading: boolean;
+  isMainframeAssetsLoading: boolean;
   isGuardrailsLoading: boolean;
   onOpenLibrary?: () => void;
   onOpenCreate?: () => void;
@@ -114,7 +121,11 @@ export function SelectedBlueprintWorkspace({
 
   const includedProfiles = profiles.filter(isProfileIncluded);
   const includedCount = includedProfiles.length;
-  const profileReady = includedCount > 0 && Boolean(blueprint.driverTable);
+  const hasRelationalScope = Boolean(blueprint.dataSourceId);
+  const hasMainframeScope = String(blueprint.scopeKind || 'RELATIONAL').toUpperCase() !== 'RELATIONAL';
+  const relationalReady = hasRelationalScope && includedCount > 0 && Boolean(blueprint.driverTable);
+  const mainframeReady = mainframeAssets.some((asset) => asset.enabled !== false);
+  const profileReady = relationalReady || mainframeReady;
   const piiGapCount = piiCoverageCount(piiCoverage, 'unmasked');
   const driftCount = drift?.issues?.length || (drift?.missingTables?.length || 0) + (drift?.missingColumns?.length || 0) + (drift?.changedColumns?.length || 0);
   const guardrailIssueCount = piiGapCount + driftCount;
@@ -163,7 +174,7 @@ export function SelectedBlueprintWorkspace({
       title: 'Delete blueprint',
       danger: true,
       okText: 'Delete',
-      message: `Delete "${blueprint.name}" and its table profiles, column maps, custom relationships, traversal rules, and versions? Saved jobs that reference it will fail. This cannot be undone.`
+      message: `Delete "${blueprint.name}" and its table profiles, mainframe file assets, column maps, custom relationships, traversal rules, and versions? Saved jobs that reference it will fail. This cannot be undone.`
     });
     if (!ok) return;
     setDeleting(true);
@@ -214,11 +225,12 @@ export function SelectedBlueprintWorkspace({
               <Title order={2} size="h3">{blueprint.name}</Title>
               <StatusPill value={profileReady ? 'READY' : 'DRAFT'} />
             </Group>
-            <Text c="dimmed" size="sm">{blueprint.description || 'Relational subset and provisioning definition.'}</Text>
+            <Text c="dimmed" size="sm">{blueprint.description || 'Governed relational and mainframe test-data definition.'}</Text>
           </div>
         </Group>
         <Group gap={6} className="datascope-blueprint-header-actions">
-          <Badge variant="light">{sourceName(blueprint.dataSourceId, dataSources)}</Badge>
+          <Badge variant="light">{blueprint.scopeKind || 'RELATIONAL'}</Badge>
+          {blueprint.dataSourceId ? <Badge variant="light">{sourceName(blueprint.dataSourceId, dataSources)}</Badge> : null}
           {blueprint.schemaName ? <Badge variant="outline">{blueprint.schemaName}</Badge> : null}
           <Button size="xs" variant="subtle" leftSection={<IconHistory size={14} />} onClick={() => openRunWorkspace('history')}>Run history</Button>
           <Button size="xs" variant="subtle" leftSection={<IconDatabase size={14} />} onClick={() => openRunWorkspace('saved')}>Saved jobs {savedJobs.length ? `(${savedJobs.length})` : ''}</Button>
@@ -240,10 +252,16 @@ export function SelectedBlueprintWorkspace({
         </Group>
 
         <div className="datascope-workflow-grid">
-          <button type="button" className="datascope-workflow-action" onClick={() => setWorkspaceView('profiles')}>
+          <button type="button" className="datascope-workflow-action" disabled={!hasRelationalScope} onClick={() => setWorkspaceView('profiles')}>
             <span className="datascope-workflow-icon" data-step="1"><IconTable size={18} /></span>
-            <span className="datascope-workflow-copy"><strong>Table profile &amp; map</strong><small>{includedCount ? `${includedCount} included table${includedCount === 1 ? '' : 's'} · driver ${blueprint.driverTable || 'not selected'}` : 'Choose source tables, mappings, filters, and driver'}</small></span>
-            <Badge size="xs" variant="light" color={profileReady ? 'green' : 'yellow'}>{profileReady ? 'Saved' : 'Configure'}</Badge>
+            <span className="datascope-workflow-copy"><strong>Table profile &amp; map</strong><small>{!hasRelationalScope ? 'File-only scope has no relational catalog' : includedCount ? `${includedCount} included table${includedCount === 1 ? '' : 's'} · driver ${blueprint.driverTable || 'not selected'}` : 'Choose source tables, mappings, filters, and driver'}</small></span>
+            <Badge size="xs" variant="light" color={!hasRelationalScope ? 'gray' : relationalReady ? 'green' : 'yellow'}>{!hasRelationalScope ? 'Not applicable' : relationalReady ? 'Saved' : 'Configure'}</Badge>
+            <span className="datascope-workflow-affordance">{hasRelationalScope ? <IconEdit size={13} /> : <IconLock size={13} />} {hasRelationalScope ? (canManage ? 'Edit' : 'View') : 'Locked'}</span>
+          </button>
+          <button type="button" className="datascope-workflow-action" onClick={() => setWorkspaceView('mainframe')}>
+            <span className="datascope-workflow-icon" data-step="2"><IconFileText size={18} /></span>
+            <span className="datascope-workflow-copy"><strong>Mainframe files</strong><small>{!hasMainframeScope ? 'Add a file asset to promote this scope to HYBRID' : mainframeAssets.length ? `${mainframeAssets.length} file asset${mainframeAssets.length === 1 ? '' : 's'} · ${mainframeAssets.filter((asset) => asset.keyFieldPaths).length} with file PK` : 'Attach files, copybooks, file keys, and targets'}</small></span>
+            <Badge size="xs" variant="light" color={mainframeReady ? 'green' : 'gray'}>{mainframeReady ? 'Configured' : hasMainframeScope ? 'Configure' : 'Optional'}</Badge>
             <span className="datascope-workflow-affordance"><IconEdit size={13} /> {canManage ? 'Edit' : 'View'}</span>
           </button>
           <button type="button" className="datascope-workflow-action" disabled={!includedCount} onClick={() => setWorkspaceView('relationships')}>
@@ -252,22 +270,22 @@ export function SelectedBlueprintWorkspace({
             <Badge size="xs" variant="light" color={includedCount ? 'blue' : 'gray'}>{includedCount ? 'Review' : 'Locked'}</Badge>
             <span className="datascope-workflow-affordance">{includedCount ? <IconEdit size={13} /> : <IconLock size={13} />}{includedCount ? (canManage ? ' Edit' : ' View') : ' Locked'}</span>
           </button>
-          <button type="button" className="datascope-workflow-action" disabled={!includedCount} onClick={() => setWorkspaceView('guardrails')}>
+          <button type="button" className="datascope-workflow-action" disabled={!hasRelationalScope || !includedCount} onClick={() => setWorkspaceView('guardrails')}>
             <span className="datascope-workflow-icon" data-step="3"><IconShieldCheck size={18} /></span>
-            <span className="datascope-workflow-copy"><strong>Guardrails</strong><small>{isGuardrailsLoading ? 'Checking PII coverage and schema drift' : guardrailIssueCount ? `${piiGapCount} PII gap${piiGapCount === 1 ? '' : 's'} · ${driftCount} drift issue${driftCount === 1 ? '' : 's'}` : 'PII coverage and schema drift are clear'}</small></span>
+            <span className="datascope-workflow-copy"><strong>Relational guardrails</strong><small>{!hasRelationalScope ? 'File field governance is configured under Mainframe files' : isGuardrailsLoading ? 'Checking PII coverage and schema drift' : guardrailIssueCount ? `${piiGapCount} PII gap${piiGapCount === 1 ? '' : 's'} · ${driftCount} drift issue${driftCount === 1 ? '' : 's'}` : 'PII coverage and schema drift are clear'}</small></span>
             <Badge size="xs" variant="light" color={!includedCount ? 'gray' : guardrailIssueCount ? 'yellow' : 'green'}>{!includedCount ? 'Locked' : guardrailIssueCount ? 'Review' : 'Clear'}</Badge>
             <span className="datascope-workflow-affordance">{includedCount ? <IconShieldCheck size={13} /> : <IconLock size={13} />}{includedCount ? ' Review' : ' Locked'}</span>
           </button>
-          <button type="button" className="datascope-workflow-action" disabled={!profileReady} onClick={() => openRunWorkspace('build')}>
+          <button type="button" className="datascope-workflow-action" disabled={!relationalReady} onClick={() => openRunWorkspace('build')}>
             <span className="datascope-workflow-icon" data-step="4"><IconPlayerPlay size={18} /></span>
-            <span className="datascope-workflow-copy"><strong>Preview &amp; provision</strong><small>{profileReady ? `${target} · preview closure, save job, or launch` : 'Save a driver and included tables first'}</small></span>
-            <Badge size="xs" variant="light" color={profileReady ? 'blue' : 'gray'}>{profileReady ? 'Ready' : 'Locked'}</Badge>
-            <span className="datascope-workflow-affordance">{profileReady ? <IconPlayerPlay size={13} /> : <IconLock size={13} />}{profileReady ? ' Open' : ' Locked'}</span>
+            <span className="datascope-workflow-copy"><strong>Relational preview &amp; provision</strong><small>{relationalReady ? `${target} · preview closure, save job, or launch` : 'Save a driver and included tables first'}</small></span>
+            <Badge size="xs" variant="light" color={relationalReady ? 'blue' : 'gray'}>{relationalReady ? 'Ready' : 'Locked'}</Badge>
+            <span className="datascope-workflow-affordance">{relationalReady ? <IconPlayerPlay size={13} /> : <IconLock size={13} />}{relationalReady ? ' Open' : ' Locked'}</span>
           </button>
         </div>
 
         <div className="datascope-workflow-summary" aria-label="Current DataScope blueprint summary">
-          <div><span>Source</span><strong>{sourceName(blueprint.dataSourceId, dataSources)}</strong><small>{blueprint.schemaName || 'Default schema'}</small></div>
+          <div><span>Sources</span><strong>{blueprint.dataSourceId ? sourceName(blueprint.dataSourceId, dataSources) : `${mainframeAssets.length} mainframe file${mainframeAssets.length === 1 ? '' : 's'}`}</strong><small>{blueprint.schemaName || (mainframeAssets.length ? 'Copybook-driven' : 'Not configured')}</small></div>
           <div><span>Subset driver</span><strong>{blueprint.driverTable || 'Not selected'}</strong><small>{blueprint.driverFilter || 'No row filter'}</small></div>
           <div><span>Destination</span><strong>{target}</strong><small>{blueprint.targetSchemaName || 'Target schema pending'}</small></div>
           <div><span>Protection</span><strong>{policy?.name || 'Per-table / unmasked'}</strong><small>{guardrailIssueCount ? `${guardrailIssueCount} issue${guardrailIssueCount === 1 ? '' : 's'} to review` : 'Guardrails clear'}</small></div>
@@ -291,8 +309,18 @@ export function SelectedBlueprintWorkspace({
         <RelationshipsPanel key={blueprint.id} blueprint={blueprint} profiles={profiles} onDirtyChange={handleDraftDirty} />
       </Modal>
 
-      <Modal opened={workspaceView === 'guardrails'} onClose={() => setWorkspaceView(null)} title="DataScope guardrail review" size="90vw" centered>
-        <GuardrailsPanel coverage={piiCoverage} drift={drift} loading={isGuardrailsLoading} />
+      <Modal opened={workspaceView === 'mainframe'} onClose={() => setWorkspaceView(null)} title="Mainframe file assets" fullScreen>
+        <MainframeAssetsPanel
+          datasetId={blueprint.id}
+          assets={mainframeAssets}
+          loading={isMainframeAssetsLoading}
+          policies={policies}
+          defaultPolicyId={blueprint.policyId || null}
+        />
+      </Modal>
+
+      <Modal opened={workspaceView === 'guardrails'} onClose={() => setWorkspaceView(null)} title="DataScope guardrail review" fullScreen>
+        <GuardrailsPanel datasetId={blueprint.id} coverage={piiCoverage} drift={drift} loading={isGuardrailsLoading} />
       </Modal>
 
       <Modal opened={workspaceView === 'provision'} onClose={() => setWorkspaceView(null)} title="Preview, provision, and operate" fullScreen>

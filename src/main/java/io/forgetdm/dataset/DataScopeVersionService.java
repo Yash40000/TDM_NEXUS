@@ -4,6 +4,9 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.forgetdm.audit.AuditService;
 import io.forgetdm.common.ApiException;
+import io.forgetdm.mainframe.DataScopeMainframeAssetEntity;
+import io.forgetdm.mainframe.DataScopeMainframeAssetService;
+import io.forgetdm.mainframe.DataScopeMainframeFieldMappingService;
 import io.forgetdm.policy.MaskingPolicyRepository;
 import io.forgetdm.policy.MaskingRuleEntity;
 import io.forgetdm.policy.MaskingRuleRepository;
@@ -39,6 +42,8 @@ public class DataScopeVersionService {
     private final MaskingPolicyRepository policies;
     private final MaskingRuleRepository policyRules;
     private final AuditService audit;
+    private final DataScopeMainframeAssetService mainframeAssets;
+    private final DataScopeMainframeFieldMappingService mainframeFieldMappings;
     // findAndRegisterModules: the snapshot contains Instant/LocalDateTime fields (definition.updatedAt,
     // userRels.createdAt) which a bare ObjectMapper cannot (de)serialize. Unknown properties are
     // tolerated so snapshots taken before an entity gained/lost a field remain restorable.
@@ -47,12 +52,15 @@ public class DataScopeVersionService {
 
     public DataScopeVersionService(DataSetVersionRepository versions, DataSetService datasets,
                                    MaskingPolicyRepository policies, MaskingRuleRepository policyRules,
-                                   AuditService audit) {
+                                   AuditService audit, DataScopeMainframeAssetService mainframeAssets,
+                                   DataScopeMainframeFieldMappingService mainframeFieldMappings) {
         this.versions = versions;
         this.datasets = datasets;
         this.policies = policies;
         this.policyRules = policyRules;
         this.audit = audit;
+        this.mainframeAssets = mainframeAssets;
+        this.mainframeFieldMappings = mainframeFieldMappings;
     }
 
     /** Assemble the full current blueprint as a snapshot object. */
@@ -66,6 +74,8 @@ public class DataScopeVersionService {
         snap.put("customPks", datasets.listCustomPks(datasetId));
         snap.put("userRels", datasets.listUserRels(datasetId));
         snap.put("traversalRules", datasets.listTraversalRules(datasetId));
+        snap.put("mainframeAssets", mainframeAssets.list(datasetId));
+        snap.put("mainframeFieldMappings", mainframeFieldMappings.snapshot(datasetId));
         snap.put("policies", frozenPolicies(def, profiles));
         return snap;
     }
@@ -89,6 +99,8 @@ public class DataScopeVersionService {
                 rule.put("function", r.getFunction());
                 rule.put("param1", r.getParam1());
                 rule.put("param2", r.getParam2());
+                rule.put("semanticSalt", r.getSemanticSalt());
+                rule.put("deterministic", r.isDeterministic());
                 rules.add(rule);
             }
             entry.put("rules", rules);
@@ -175,6 +187,12 @@ public class DataScopeVersionService {
                 n -> lower(n.path("parentTable").asText() + " -> " + n.path("childTable").asText()
                         + " [" + n.path("relSource").asText("DB") + "]"),
                 Set.of("id", "datasetId", "createdAt", "updatedAt", "relRefId")));
+        out.put("mainframeAssets", diffKeyed(from.path("mainframeAssets"), to.path("mainframeAssets"),
+                n -> lower(n.path("logicalRole").asText()), baseIgnore));
+        out.put("mainframeFieldMappings", diffKeyed(from.path("mainframeFieldMappings"),
+                to.path("mainframeFieldMappings"),
+                n -> lower(n.path("logicalRole").asText() + ":" + n.path("policyId").asText()
+                        + ":" + n.path("fieldPath").asText()), baseIgnore));
         out.put("policyRules", diffKeyed(flattenPolicyRules(from.path("policies")), flattenPolicyRules(to.path("policies")),
                 n -> lower(n.path("policy").asText() + ": " + n.path("table").asText() + "." + n.path("column").asText()),
                 Set.of("id")));
@@ -196,6 +214,8 @@ public class DataScopeVersionService {
                     m.put("function", r.path("function").asText(null));
                     m.put("param1", r.path("param1").asText(null));
                     m.put("param2", r.path("param2").asText(null));
+                    m.put("semanticSalt", r.path("semanticSalt").asText(null));
+                    m.put("deterministic", r.path("deterministic").asBoolean(true));
                     flat.add(m);
                 }
             }
@@ -293,6 +313,13 @@ public class DataScopeVersionService {
                 }
             }
             datasets.saveTraversalRules(datasetId, rules);
+            mainframeAssets.replace(datasetId, new ArrayList<>(List.of(
+                    json.treeToValue(snap.path("mainframeAssets"), DataScopeMainframeAssetEntity[].class))));
+            if (snap.path("mainframeFieldMappings").isArray()) {
+                mainframeFieldMappings.restore(datasetId, new ArrayList<>(List.of(
+                        json.treeToValue(snap.path("mainframeFieldMappings"),
+                                DataScopeMainframeFieldMappingService.Snapshot[].class))));
+            }
         } catch (ApiException e) {
             throw e;
         } catch (Exception e) {

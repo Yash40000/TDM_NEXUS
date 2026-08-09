@@ -44,8 +44,8 @@ public class ExternalNativeLoadExecutor implements NativeLoadExecutor {
                     getClass().getSimpleName(),
                     "JDBC_BATCH",
                     "JDBC_FALLBACK",
-                    "No built-in DB2 z/OS native loader is available. Keep JDBC_BATCH, or install and integrate the site's approved z/OS LOAD/JCL adapter.",
-                    "DB2 z/OS cannot use the DB2 LUW command-line LOAD adapter; ForgeTDM will use JDBC_BATCH.");
+                    "Configure the target's z/OSMF/JES LOAD profile. Until then, ForgeTDM uses JDBC_BATCH.",
+                    "Db2 z/OS uses a remote DSNUTILB job, never the Db2 LUW command-line LOAD adapter.");
         }
         boolean enabled = NativeLoadSupport.truthy(System.getenv(envFlag));
         String bin = System.getenv(binaryEnv);
@@ -62,8 +62,7 @@ public class ExternalNativeLoadExecutor implements NativeLoadExecutor {
     }
 
     private boolean isDb2Zos(DataSourceEntity target) {
-        return "DB2_LOAD".equals(strategy)
-                && "DB2ZOS".equals(NativeLoadRegistry.engineOf(target));
+        return "DB2ZOS".equals(NativeLoadRegistry.engineOf(target));
     }
 
     @Override

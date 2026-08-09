@@ -12,7 +12,7 @@ export interface CdcStatus {
   lastPolledAt: string | null;
   lastError: string | null;
   currentPosition: string | null;
-  /** Lag of the confirmed checkpoint behind current: Postgres WAL bytes / Oracle SCN delta. */
+  /** Lag behind current: Postgres WAL bytes / Oracle SCN delta / Db2 committed UOWs. */
   lag: number | null;
   lagUnit: string;
 }
