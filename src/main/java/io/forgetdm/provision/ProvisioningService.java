@@ -110,6 +110,24 @@ public class ProvisioningService {
     private interface ProgressSink { void add(long rowDelta); }
     private final ThreadLocal<ProgressSink> progressSinkTL = new ThreadLocal<>();
 
+    /**
+     * Trusted approval evidence produced by another governed workflow. This is intentionally an internal
+     * service contract, not an API payload: controllers cannot manufacture it to bypass maker-checker.
+     */
+    public record ApprovalEvidence(String source, String reference, String approvedBy, String basis) {
+        public ApprovalEvidence {
+            source = requiredEvidence(source, "Approval source");
+            reference = requiredEvidence(reference, "Approval reference");
+            approvedBy = requiredEvidence(approvedBy, "Approver");
+            basis = requiredEvidence(basis, "Approval basis");
+        }
+
+        private static String requiredEvidence(String value, String label) {
+            if (value == null || value.isBlank()) throw ApiException.bad(label + " is required");
+            return value.trim();
+        }
+    }
+
     /** Runtime counters are bounded and periodically snapshotted into the job record for UI and audit evidence. */
     private static final class ExecutionTelemetry {
         final long startedNanos = System.nanoTime();
@@ -265,6 +283,19 @@ public class ProvisioningService {
     }
 
     public ProvisionJobEntity submit(ProvisionJobEntity job) {
+        return submit(job, null);
+    }
+
+    /**
+     * Submit a job whose maker-checker decision was already completed by a trusted upstream workflow.
+     * All source, target, schema-drift and hard privacy governance checks still run below.
+     */
+    public ProvisionJobEntity submitWithApprovalEvidence(ProvisionJobEntity job, ApprovalEvidence evidence) {
+        if (evidence == null) throw ApiException.bad("Approval evidence is required");
+        return submit(job, evidence);
+    }
+
+    private ProvisionJobEntity submit(ProvisionJobEntity job, ApprovalEvidence evidence) {
         if (!Set.of("MASK_COPY", "SUBSET_MASK", "SYNTHETIC_LOAD").contains(job.getJobType()))
             throw ApiException.bad("jobType must be MASK_COPY, SUBSET_MASK or SYNTHETIC_LOAD");
         validateGovernedReferences(job);
@@ -279,7 +310,13 @@ public class ProvisioningService {
         job.setOwnerGroupId(ownership.defaultOwnerGroupId());
         job.setVisibility(ownership.defaultVisibility());
         enforceGovernance(job);   // hard block: unmasked PROD copy
-        if (approvalRequired(job)) {
+        if (evidence != null) {
+            job.setApprovalStatus("APPROVED");
+            job.setApprovedAt(Instant.now());
+            job.setApprovedBy(evidence.approvedBy());
+            job.setApprovalNote(evidence.basis() + " [" + evidence.source() + ":" + evidence.reference() + "]");
+            job.setMessage("Approved through " + evidence.source() + " " + evidence.reference());
+        } else if (approvalRequired(job)) {
             job.setStatus("AWAITING_APPROVAL");
             job.setApprovalStatus("PENDING_APPROVAL");
             job.setApprovalRequestedAt(Instant.now());
@@ -292,6 +329,20 @@ public class ProvisioningService {
         }
         job.setStatus("PENDING");
         ProvisionJobEntity saved = jobs.save(job);
+        if (evidence != null) {
+            String metadata;
+            try {
+                metadata = json.writeValueAsString(Map.of(
+                        "approvalSource", evidence.source(),
+                        "approvalReference", evidence.reference(),
+                        "approvedBy", evidence.approvedBy()));
+            } catch (Exception ignored) {
+                metadata = "{}";
+            }
+            audit.record(saved.getCreatedBy(), "PROVISION_PREAPPROVAL_ACCEPTED", "APPROVAL", "provision-job",
+                    String.valueOf(saved.getId()), saved.getName(), "SUCCESS",
+                    "Accepted trusted upstream approval evidence", metadata);
+        }
         audit.record(saved.getCreatedBy(), "PROVISION_JOB_QUEUED", "PROVISIONING", "provision-job",
                 String.valueOf(saved.getId()), saved.getName(), "SUCCESS", "Provisioning job queued",
                 "{\"jobType\":\"" + saved.getJobType() + "\"}");

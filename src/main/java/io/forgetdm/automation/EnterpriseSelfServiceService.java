@@ -9,6 +9,7 @@ import io.forgetdm.common.ApiException;
 import io.forgetdm.mapping.MappingExecutionService;
 import io.forgetdm.mapping.MappingRunEntity;
 import io.forgetdm.provision.DataScopeJobService;
+import io.forgetdm.provision.ProvisioningService;
 import io.forgetdm.provision.SyntheticGenService;
 import io.forgetdm.reservation.ReservationEntity;
 import io.forgetdm.reservation.ReservationService;
@@ -81,7 +82,9 @@ public class EnterpriseSelfServiceService {
             out.put("category", rs.getString("category")); out.put("tags", csv(rs.getString("tags")));
             out.put("ownerUsername", rs.getString("owner_username")); out.put("approvalMode", rs.getString("approval_mode"));
             out.put("questionnaire", parseMap(rs.getString("questionnaire_json")));
-            out.put("guardrails", parseMap(rs.getString("guardrails_json")));
+            Map<String, Object> guardrails = parseMap(rs.getString("guardrails_json"));
+            out.put("guardrails", guardrails);
+            out.put("capabilities", capabilityContract(rs.getString("product_type"), guardrails));
             out.put("allowedEnvironments", csv(rs.getString("allowed_environments")));
             out.put("deliveryInstructions", rs.getString("delivery_instructions"));
             out.put("updatedAt", instant(rs.getTimestamp("updated_at")));
@@ -162,20 +165,25 @@ public class EnterpriseSelfServiceService {
         validateOrder(request, product);
         String approvalMode = String.valueOf(product.get("approvalMode"));
         boolean adminBypass = actor.hasPermission("admin.all");
-        String status = adminBypass || "NONE".equals(approvalMode) ? "APPROVED" : "PENDING_APPROVAL";
+        boolean preApproved = adminBypass || "NONE".equals(approvalMode);
+        String status = preApproved ? "APPROVED" : "PENDING_APPROVAL";
+        Long decisionById = adminBypass ? actor.userId() : null;
+        String decisionBy = adminBypass ? actor.username() : preApproved ? "PRODUCT_POLICY" : null;
+        String decisionNote = adminBypass ? "Administrator bypass policy" : preApproved ? "Pre-approved catalog product policy" : null;
         String id = UUID.randomUUID().toString(); Instant now = Instant.now();
-        jdbc.update("INSERT INTO self_service_orders(id,product_id,product_type,artifact_id,product_label,requested_by_id,requested_by,purpose,test_type,environment,parameters_json,requested_volume,requested_variety,delivery_mode,reservation_requested,reservation_hours,schedule_at,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        jdbc.update("INSERT INTO self_service_orders(id,product_id,product_type,artifact_id,product_label,requested_by_id,requested_by,purpose,test_type,environment,parameters_json,requested_volume,requested_variety,delivery_mode,reservation_requested,reservation_hours,schedule_at,status,decision_by_id,decision_by,decision_note,decided_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 id, product.get("id"), product.get("productType"), product.get("artifactId"), product.get("label"),
                 actor.userId(), actor.username(), purpose, clean(request.testType()), clean(request.environment()),
                 toJson(request.parameters() == null ? Map.of() : request.parameters()), request.requestedVolume(), clean(request.requestedVariety()),
                 clean(request.deliveryMode()), Boolean.TRUE.equals(request.reservationRequested()), request.reservationHours(),
-                request.scheduleAt() == null ? null : ts(request.scheduleAt()), status, ts(now), ts(now));
+                request.scheduleAt() == null ? null : ts(request.scheduleAt()), status,
+                decisionById, decisionBy, decisionNote, preApproved ? ts(now) : null, ts(now), ts(now));
         event(id, "REQUESTED", actor.username(), purpose, Map.of(
                 "status", status,
                 "approvalMode", adminBypass ? "ADMIN_BYPASS" : approvalMode));
-        if (adminBypass) {
-            event(id, "APPROVED", "SYSTEM", "Administrator request: approval bypassed by policy",
-                    Map.of("approvalMode", "ADMIN_BYPASS"));
+        if (preApproved) {
+            event(id, "APPROVED", decisionBy, decisionNote,
+                    Map.of("approvalMode", adminBypass ? "ADMIN_BYPASS" : "PRODUCT_POLICY"));
         }
         audit.record(actor.username(), "SELF_SERVICE_ORDER_REQUESTED", "SELF_SERVICE",
                 "self-service-order", id, String.valueOf(product.get("label")), "SUCCESS",
@@ -238,7 +246,12 @@ public class EnterpriseSelfServiceService {
         Map<String, Object> product = product(String.valueOf(order.get("product_id")));
         if (!Boolean.TRUE.equals(product.get("enabled"))) throw ApiException.bad("This catalog product has been disabled");
         Map<String, Object> parameters = parseMap((String) order.get("parameters_json"));
-        Execution execution = execute(String.valueOf(order.get("product_type")), String.valueOf(order.get("artifact_id")), parameters, order);
+        if (order.get("requested_volume") != null) parameters.put("_requestedVolume", order.get("requested_volume"));
+        ProvisioningService.ApprovalEvidence approvalEvidence = new ProvisioningService.ApprovalEvidence(
+                "SELF_SERVICE_ORDER", id,
+                firstText(str(order.get("decision_by")), str(order.get("requested_by")), "PRODUCT_POLICY"),
+                firstText(str(order.get("decision_note")), "Approved self-service request"));
+        Execution execution = execute(String.valueOf(order.get("product_type")), String.valueOf(order.get("artifact_id")), parameters, order, approvalEvidence);
         Instant now = Instant.now();
         jdbc.update("UPDATE self_service_orders SET status='SUBMITTED',run_type=?,run_ref=?,result_json=?,fulfilled_at=?,updated_at=? WHERE id=? AND status='APPROVED'",
                 execution.type(), execution.reference(), toJson(execution.result()), ts(now), ts(now), id);
@@ -339,9 +352,10 @@ public class EnterpriseSelfServiceService {
                 "scope", actor.hasPermission("provision.approve") || actor.hasPermission("admin.all") ? "TEAM" : "PERSONAL");
     }
 
-    private Execution execute(String type, String artifactId, Map<String, Object> p, Map<String, Object> order) {
+    private Execution execute(String type, String artifactId, Map<String, Object> p, Map<String, Object> order,
+                              ProvisioningService.ApprovalEvidence approvalEvidence) {
         return switch (type) {
-            case "DATASCOPE" -> execution("DATASCOPE", dataScope.runSelfService(artifactId, p));
+            case "DATASCOPE" -> execution("DATASCOPE", dataScope.runSelfService(artifactId, p, approvalEvidence));
             case "SYNTHETIC" -> execution("SYNTHETIC", synthetic.runSelfServiceSavedJob(artifactId));
             case "MAPPING" -> {
                 ObjectNode request = json.valueToTree(p);
@@ -612,6 +626,19 @@ public class EnterpriseSelfServiceService {
         if (!allowed.isEmpty() && clean(request.environment()) != null && allowed.stream().noneMatch(e -> e.equalsIgnoreCase(request.environment())))
             throw ApiException.bad("Environment is outside this product's published guardrails");
         Map<String, Object> guardrails = (Map<String, Object>) product.getOrDefault("guardrails", Map.of());
+        Map<String, Object> capabilities = capabilityContract(String.valueOf(product.get("productType")), guardrails);
+        if (request.requestedVolume() != null && !Boolean.TRUE.equals(capabilities.get("supportsVolume")))
+            throw ApiException.bad("Requested volume is fixed by this product and cannot be changed");
+        if (clean(request.requestedVariety()) != null && !Boolean.TRUE.equals(capabilities.get("supportsVariety")))
+            throw ApiException.bad("Data variation is fixed by this product and cannot be changed");
+        if (Boolean.TRUE.equals(request.reservationRequested()) && !Boolean.TRUE.equals(capabilities.get("supportsReservation")))
+            throw ApiException.bad("This product does not create a reservable data allocation");
+        if (request.scheduleAt() != null && !Boolean.TRUE.equals(capabilities.get("supportsLaunchWindow")))
+            throw ApiException.bad("This product does not support a delayed launch window");
+        List<String> deliveryModes = (List<String>) capabilities.getOrDefault("deliveryModes", List.of());
+        if (clean(request.deliveryMode()) != null && deliveryModes.stream().noneMatch(mode -> mode.equalsIgnoreCase(request.deliveryMode())))
+            throw ApiException.bad("Delivery mode is not supported by this product");
+        validateQuestionnaire(request.parameters(), product);
         long maxVolume = number(guardrails.get("maxVolume"), 0);
         if (request.requestedVolume() != null && request.requestedVolume() < 1) throw ApiException.bad("Requested volume must be positive");
         if (maxVolume > 0 && request.requestedVolume() != null && request.requestedVolume() > maxVolume)
@@ -620,6 +647,83 @@ public class EnterpriseSelfServiceService {
         if (Boolean.TRUE.equals(request.reservationRequested()) && (request.reservationHours() == null || request.reservationHours() < 1 || request.reservationHours() > maxReservation))
             throw ApiException.bad("Reservation duration must be between 1 and " + maxReservation + " hours");
         if (request.scheduleAt() != null && request.scheduleAt().isBefore(Instant.now())) throw ApiException.bad("Scheduled time must be in the future");
+    }
+
+    @SuppressWarnings("unchecked")
+    private void validateQuestionnaire(Map<String, Object> parameters, Map<String, Object> product) {
+        Map<String, Object> submitted = parameters == null ? Map.of() : parameters;
+        Map<String, Object> questionnaire = (Map<String, Object>) product.getOrDefault("questionnaire", Map.of());
+        List<Map<String, Object>> fields = questionnaire.get("fields") instanceof List<?> list
+                ? list.stream().filter(Map.class::isInstance).map(item -> (Map<String, Object>) item).toList()
+                : List.of();
+        Set<String> allowed = new LinkedHashSet<>(defaultParameterKeys(String.valueOf(product.get("productType"))));
+        for (Map<String, Object> field : fields) {
+            String key = clean(str(field.get("key")));
+            if (key == null) continue;
+            allowed.add(key);
+            if (Boolean.TRUE.equals(field.get("required"))) {
+                Object value = submitted.get(key);
+                if (value == null || (value instanceof String text && text.isBlank()))
+                    throw ApiException.bad(firstText(clean(str(field.get("label"))), key) + " is required");
+            }
+        }
+        for (String key : submitted.keySet()) {
+            if (key == null || key.startsWith("_scenario")) continue;
+            if (!allowed.contains(key)) throw ApiException.bad("Unsupported request field: " + key);
+        }
+    }
+
+    private static Set<String> defaultParameterKeys(String type) {
+        return switch (type) {
+            case "DATASCOPE" -> Set.of("selectionNote", "filter", "criteria", "targetSchema", "schema", "seed", "maskingSeed");
+            case "MAPPING" -> Set.of("seed");
+            case "RESERVATION" -> Set.of("dataSourceId", "table", "criteria", "count", "ttlHours");
+            case "VDB_PROVISION" -> Set.of("name", "targetDataSourceId", "pointInTime", "environmentId");
+            case "VDB_REFRESH", "VDB_ROLLBACK" -> Set.of("snapshotId");
+            default -> Set.of();
+        };
+    }
+
+    private static Map<String, Object> capabilityContract(String type, Map<String, Object> guardrails) {
+        String normalized = upper(type);
+        boolean dataScope = "DATASCOPE".equals(normalized);
+        boolean vdbProvision = "VDB_PROVISION".equals(normalized);
+        boolean vdbRefresh = "VDB_REFRESH".equals(normalized);
+        boolean vdbRollback = "VDB_ROLLBACK".equals(normalized);
+        List<String> deliveryModes = vdbProvision || vdbRefresh || vdbRollback
+                ? List.of("VIRTUAL_DATABASE")
+                : "RESERVATION".equals(normalized) ? List.of("RESERVATION")
+                : List.of("DATABASE");
+        List<String> systems = stringList(first(guardrails.get("systems"), guardrails.get("applications")));
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("supportsVolume", dataScope);
+        out.put("supportsVariety", false);
+        out.put("supportsReservation", false);
+        out.put("supportsLaunchWindow", true);
+        out.put("supportsPointInTime", vdbProvision);
+        out.put("supportsRewind", vdbRollback);
+        out.put("supportsRefresh", vdbRefresh);
+        out.put("deliveryModes", deliveryModes);
+        out.put("systems", systems);
+        out.put("lockedControls", List.of("Source access", "Data relationships", "Masking and generation rules", "Physical target"));
+        out.put("outcome", switch (normalized) {
+            case "DATASCOPE" -> "Referentially intact masked data subset";
+            case "SYNTHETIC" -> "Reusable synthetic design with its approved row and receiver plan";
+            case "MAPPING" -> "Governed transformation and delivery run";
+            case "RESERVATION" -> "Exclusive logical reservation from an approved data pool";
+            case "VDB_PROVISION" -> "Reserved virtual database at an approved point in time";
+            case "VDB_REFRESH" -> "Virtual database refreshed to an approved snapshot";
+            case "VDB_ROLLBACK" -> "Virtual database rewound to a known-good snapshot";
+            default -> "Governed test data delivery";
+        });
+        return out;
+    }
+
+    private static List<String> stringList(Object value) {
+        if (value instanceof Collection<?> collection)
+            return collection.stream().map(String::valueOf).map(String::trim).filter(item -> !item.isBlank()).toList();
+        if (value == null || String.valueOf(value).isBlank()) return List.of();
+        return Arrays.stream(String.valueOf(value).split(",")).map(String::trim).filter(item -> !item.isBlank()).toList();
     }
 
     private void validateArtifact(String type, String id) {
@@ -660,7 +764,10 @@ public class EnterpriseSelfServiceService {
             out.put("id", rs.getString("id")); out.put("productType", rs.getString("product_type")); out.put("artifactId", rs.getString("artifact_id"));
             out.put("label", rs.getString("label")); out.put("description", rs.getString("description")); out.put("category", rs.getString("category"));
             out.put("enabled", rs.getBoolean("enabled")); out.put("approvalMode", rs.getString("approval_mode"));
-            out.put("questionnaire", parseMap(rs.getString("questionnaire_json"))); out.put("guardrails", parseMap(rs.getString("guardrails_json")));
+            out.put("questionnaire", parseMap(rs.getString("questionnaire_json")));
+            Map<String, Object> guardrails = parseMap(rs.getString("guardrails_json"));
+            out.put("guardrails", guardrails);
+            out.put("capabilities", capabilityContract(rs.getString("product_type"), guardrails));
             out.put("allowedEnvironments", csv(rs.getString("allowed_environments"))); out.put("deliveryInstructions", rs.getString("delivery_instructions"));
             return out;
         }, id);

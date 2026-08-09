@@ -3,8 +3,8 @@
 import { useMemo, useState } from 'react';
 import {
   Alert, Badge, Button, Code, CopyButton, Group, Loader, Modal, MultiSelect, NumberInput,
-  Paper, Progress, ScrollArea, Select, SimpleGrid, Stack, Switch, Tabs, Text, Textarea,
-  TextInput, Timeline, Title
+  Paper, Progress, ScrollArea, Select, SimpleGrid, Stack, Stepper, Switch, Tabs, Text, Textarea,
+  TextInput, ThemeIcon, Timeline, Title
 } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import {
@@ -23,7 +23,13 @@ type Product = {
   id: string; productType: string; artifactId: string; artifactVersion?: number | null; label: string;
   description?: string | null; category?: string | null; tags?: string[]; ownerUsername?: string;
   approvalMode: string; questionnaire?: { fields?: QuestionField[] }; guardrails?: Record<string, unknown>;
+  capabilities?: ProductCapabilities;
   allowedEnvironments?: string[]; deliveryInstructions?: string | null; enabled?: boolean; updatedAt?: string;
+};
+type ProductCapabilities = {
+  supportsVolume?: boolean; supportsVariety?: boolean; supportsReservation?: boolean; supportsLaunchWindow?: boolean;
+  supportsPointInTime?: boolean; supportsRewind?: boolean; supportsRefresh?: boolean; deliveryModes?: string[];
+  systems?: string[]; lockedControls?: string[]; outcome?: string;
 };
 type QuestionField = { key: string; label: string; type?: 'TEXT' | 'NUMBER' | 'SELECT' | 'BOOLEAN'; required?: boolean; options?: string[]; placeholder?: string };
 type OrderEvent = { eventType: string; actor: string; message?: string; createdAt?: string };
@@ -48,12 +54,11 @@ type ExecutionView = {
 };
 
 const TEST_TYPES = ['UNIT', 'FUNCTIONAL', 'INTEGRATION', 'API', 'REGRESSION', 'PERFORMANCE', 'NEGATIVE', 'TRAINING'];
-const DELIVERY_MODES = ['DATABASE', 'DOWNLOAD', 'API', 'VIRTUAL_DATABASE'];
 const DEFAULT_ENVIRONMENTS = ['DEV', 'QA', 'UAT', 'PERFORMANCE', 'TRAINING'];
 
 export function SelfServicePage() {
   const queryClient = useQueryClient();
-  const { can, ready } = usePermissions();
+  const { can, isAdmin, ready } = usePermissions();
   const canRead = can('provision.read');
   const canRequest = can('provision.run');
   const canApprove = can('provision.approve');
@@ -104,7 +109,13 @@ export function SelfServicePage() {
   const openRequest = (product: Product) => {
     if (!canRequest) return;
     const parameters = Object.fromEntries(fieldsFor(product).map((field) => [field.key, field.type === 'BOOLEAN' ? false : '']));
-    setRequestDraft({ ...emptyRequest(), environment: product.allowedEnvironments?.[0] || 'QA', parameters });
+    const capabilities = capabilitiesFor(product);
+    setRequestDraft({
+      ...emptyRequest(),
+      environment: product.allowedEnvironments?.[0] || 'QA',
+      deliveryMode: capabilities.deliveryModes[0] || 'DATABASE',
+      parameters
+    });
     setRequestProduct(product);
   };
 
@@ -115,10 +126,14 @@ export function SelfServicePage() {
       const created = await apiPost<Order>('/api/self-service/v2/orders', {
         productId: requestProduct.id, purpose: requestDraft.purpose.trim(), testType: requestDraft.testType,
         environment: requestDraft.environment, parameters: requestDraft.parameters,
-        requestedVolume: requestDraft.volume || null, requestedVariety: requestDraft.variety || null,
-        deliveryMode: requestDraft.deliveryMode, reservationRequested: requestDraft.reserve,
-        reservationHours: requestDraft.reserve ? requestDraft.reservationHours : null,
-        scheduleAt: requestDraft.scheduleAt ? new Date(requestDraft.scheduleAt).toISOString() : null
+        requestedVolume: capabilitiesFor(requestProduct).supportsVolume ? requestDraft.volume || null : null,
+        requestedVariety: capabilitiesFor(requestProduct).supportsVariety ? requestDraft.variety || null : null,
+        deliveryMode: requestDraft.deliveryMode,
+        reservationRequested: capabilitiesFor(requestProduct).supportsReservation && requestDraft.reserve,
+        reservationHours: capabilitiesFor(requestProduct).supportsReservation && requestDraft.reserve ? requestDraft.reservationHours : null,
+        scheduleAt: capabilitiesFor(requestProduct).supportsLaunchWindow && requestDraft.scheduleAt
+          ? new Date(requestDraft.scheduleAt).toISOString()
+          : null
       });
       notifications.show({
         color: 'green',
@@ -184,7 +199,9 @@ export function SelfServicePage() {
         description: publishDraft.description.trim(), category: publishDraft.category.trim(), tags: publishDraft.tags.trim(),
         enabled: true, approvalMode: publishDraft.approvalMode,
         questionnaire: { fields: questionnaireFor(candidate.productType) },
-        guardrails: { maxVolume: publishDraft.maxVolume || null, maxReservationHours: publishDraft.maxReservationHours, allowScheduling: true },
+        guardrails: candidate.productType === 'DATASCOPE'
+          ? { maxVolume: publishDraft.maxVolume || null, allowScheduling: true }
+          : { allowScheduling: true },
         allowedEnvironments: publishDraft.environments, deliveryInstructions: publishDraft.instructions.trim()
       });
       setPublishOpened(false); setPublishDraft(emptyPublish()); await refresh();
@@ -223,7 +240,7 @@ export function SelfServicePage() {
 
           {canRead ? <Tabs.Panel value="catalog" pt="md">
             <Group mb="md" align="flex-end"><TextInput label="Search products" placeholder="Customer, cards, regression, reservation..." leftSection={<IconSearch size={15} />} value={search} onChange={(event) => setSearch(event.currentTarget.value)} style={{ flex: 1 }} /><Select label="Product type" clearable value={typeFilter} onChange={setTypeFilter} data={productTypes} w={220} /></Group>
-            {catalogQuery.isLoading ? <Loader size="sm" /> : catalog.length ? <SimpleGrid cols={{ base: 1, md: 2, xl: 3 }}>{catalog.map((product) => <ProductCard key={product.id} product={product} canRequest={canRequest} onRequest={() => openRequest(product)} />)}</SimpleGrid> : <Alert color="blue">No products match this search. Catalog managers can publish approved DataScope, synthetic, mapping, reservation, or virtual-data products.</Alert>}
+            {catalogQuery.isLoading ? <Loader size="sm" /> : catalog.length ? <SimpleGrid cols={{ base: 1, md: 2, xl: 3 }}>{catalog.map((product) => <ProductCard key={product.id} product={product} canRequest={canRequest} isAdmin={isAdmin} onRequest={() => openRequest(product)} />)}</SimpleGrid> : <Alert color="blue">No products match this search. Catalog managers can publish approved DataScope, synthetic, mapping, reservation, or virtual-data products.</Alert>}
           </Tabs.Panel> : null}
 
           {canRead ? <Tabs.Panel value="requests" pt="md"><OrderList orders={orders.filter((order) => order.requestedBy === myUsername)} username={myUsername} canApprove={false} canRun={canRequest} busy={busy} onAction={setAction} onFulfill={fulfill} onDetail={openDetail} onRunner={openRunner} onLive={setLiveOrder} /></Tabs.Panel> : null}
@@ -232,7 +249,7 @@ export function SelfServicePage() {
         </Tabs>
       </Stack>
 
-      <RequestModal product={canRequest ? requestProduct : null} draft={requestDraft} setDraft={setRequestDraft} busy={busy === 'request'} onClose={() => setRequestProduct(null)} onSubmit={submitRequest} />
+      <RequestModal key={requestProduct?.id || 'closed'} product={canRequest ? requestProduct : null} draft={requestDraft} setDraft={setRequestDraft} busy={busy === 'request'} isAdmin={isAdmin} onClose={() => setRequestProduct(null)} onSubmit={submitRequest} />
       <ActionModal action={action && (action.kind === 'cancel' ? canRequest : canApprove) ? action : null} setAction={setAction} busy={busy?.startsWith('action:') || false} onSubmit={decide} />
       <DetailModal order={detail} comment={comment} setComment={setComment} canComment={canRequest} onComment={addComment} onClose={() => setDetail(null)} />
       <LiveExecutionModal order={liveOrder} execution={executionQuery.data} loading={executionQuery.isLoading} error={executionQuery.error} onRetry={() => void executionQuery.refetch()} onClose={() => setLiveOrder(null)} />
@@ -254,8 +271,9 @@ function MetricsStrip({ metrics }: { metrics?: Metrics }) {
   return <SimpleGrid cols={{ base: 2, lg: 4 }}>{cards.map(([label, value, note]) => <Paper key={String(label)} className="forge-card selfx-metric" p="sm"><Text size="xs" c="dimmed" fw={750}>{label}</Text><Text size="xl" fw={850}>{value}</Text><Text size="xs" c="dimmed">{note}</Text></Paper>)}</SimpleGrid>;
 }
 
-function ProductCard({ product, canRequest, onRequest }: { product: Product; canRequest: boolean; onRequest: () => void }) {
-  return <Paper className="forge-card selfx-product" p="md"><Stack gap="sm"><Group justify="space-between" align="flex-start"><div className="selfx-product-icon">{productIcon(product.productType)}</div><Badge variant="light" color={typeColor(product.productType)}>{typeLabel(product.productType)}</Badge></Group><div><Text fw={850}>{product.label}</Text><Text size="sm" c="dimmed" lineClamp={3}>{product.description || 'Governed reusable test data product'}</Text></div><Group gap={5}>{(product.tags || []).slice(0, 4).map((tag) => <Badge key={tag} size="xs" variant="outline" color="gray">{tag}</Badge>)}</Group><div className="selfx-product-meta"><span>{product.category || 'General'}</span><span>{product.approvalMode === 'NONE' ? 'Instant' : 'Approval required'}</span></div><Group justify="space-between"><Text size="xs" c="dimmed">{(product.allowedEnvironments || []).join(', ') || 'Published environments'}</Text>{canRequest ? <Button size="xs" leftSection={<IconSend size={14} />} onClick={onRequest}>Request</Button> : null}</Group></Stack></Paper>;
+function ProductCard({ product, canRequest, isAdmin, onRequest }: { product: Product; canRequest: boolean; isAdmin: boolean; onRequest: () => void }) {
+  const capabilities = capabilitiesFor(product);
+  return <Paper className="forge-card selfx-product" p="md"><Stack gap="sm"><Group justify="space-between" align="flex-start"><div className="selfx-product-icon">{productIcon(product.productType)}</div><Badge variant="light" color={typeColor(product.productType)}>{typeLabel(product.productType)}</Badge></Group><div><Text fw={850}>{product.label}</Text><Text size="sm" c="dimmed" lineClamp={2}>{product.description || 'Governed reusable test data product'}</Text></div><Text size="sm" fw={700}>{capabilities.outcome}</Text><Group gap={5}>{(capabilities.systems.length ? capabilities.systems : product.tags || []).slice(0, 4).map((tag) => <Badge key={tag} size="xs" variant="outline" color="gray">{tag}</Badge>)}</Group><div className="selfx-product-meta"><span>{product.category || 'General'}</span><span>{isAdmin || product.approvalMode === 'NONE' ? 'Ready immediately' : 'Maker-checker'}</span></div><Group justify="space-between"><Text size="xs" c="dimmed">{(product.allowedEnvironments || []).join(', ') || 'Published environments'}</Text>{canRequest ? <Button size="xs" leftSection={<IconSend size={14} />} onClick={onRequest}>Start request</Button> : null}</Group></Stack></Paper>;
 }
 
 function OrderList({ orders, username, canApprove, canRun, busy, onAction, onFulfill, onDetail, onRunner, onLive }: { orders: Order[]; username: string; canApprove: boolean; canRun: boolean; busy: string | null; onAction: (value: { order: Order; kind: 'approve' | 'reject' | 'cancel'; note: string }) => void; onFulfill: (order: Order) => void; onDetail: (order: Order) => void; onRunner: (order: Order) => void; onLive: (order: Order) => void }) {
@@ -264,11 +282,95 @@ function OrderList({ orders, username, canApprove, canRun, busy, onAction, onFul
 }
 
 type RequestDraft = ReturnType<typeof emptyRequest>;
-function RequestModal({ product, draft, setDraft, busy, onClose, onSubmit }: { product: Product | null; draft: RequestDraft; setDraft: (value: RequestDraft) => void; busy: boolean; onClose: () => void; onSubmit: () => void }) {
+function RequestModal({ product, draft, setDraft, busy, isAdmin, onClose, onSubmit }: { product: Product | null; draft: RequestDraft; setDraft: (value: RequestDraft) => void; busy: boolean; isAdmin: boolean; onClose: () => void; onSubmit: () => void }) {
+  const [step, setStep] = useState(0);
   if (!product) return null;
   const fields = fieldsFor(product);
+  const capabilities = capabilitiesFor(product);
   const missing = fields.some((field) => field.required && String(draft.parameters[field.key] ?? '').trim() === '');
-  return <Modal opened onClose={onClose} title={product.label} size="xl"><Stack gap="md"><Alert color="blue" icon={<IconShieldCheck size={17} />}>The product owner locked source, masking, relationship, and delivery guardrails. Only the safe fields below can be changed.</Alert><SimpleGrid cols={{ base: 1, sm: 2 }}><Textarea label="Test objective / business purpose" description="Required audit evidence; do not paste production values." minRows={3} value={draft.purpose} onChange={(event) => setDraft({ ...draft, purpose: event.currentTarget.value })} /><Stack gap="sm"><Select label="Test type" data={TEST_TYPES} value={draft.testType} onChange={(value) => setDraft({ ...draft, testType: value || 'FUNCTIONAL' })} /><Select label="Target environment" data={product.allowedEnvironments?.length ? product.allowedEnvironments : DEFAULT_ENVIRONMENTS} value={draft.environment} onChange={(value) => setDraft({ ...draft, environment: value || '' })} /></Stack></SimpleGrid><SimpleGrid cols={{ base: 1, sm: 3 }}><NumberInput label="Requested volume" min={1} value={draft.volume} onChange={(value) => setDraft({ ...draft, volume: typeof value === 'number' ? value : '' })} placeholder="Template default" /><TextInput label="Required variation / edge cases" value={draft.variety} onChange={(event) => setDraft({ ...draft, variety: event.currentTarget.value })} placeholder="Boundary, negative, rare states" /><Select label="Delivery mode" data={DELIVERY_MODES} value={draft.deliveryMode} onChange={(value) => setDraft({ ...draft, deliveryMode: value || 'DATABASE' })} /></SimpleGrid>{fields.length ? <Paper withBorder p="md"><Text fw={800} mb="sm">Product questionnaire</Text><SimpleGrid cols={{ base: 1, sm: 2 }}>{fields.map((field) => <QuestionInput key={field.key} field={field} value={draft.parameters[field.key]} onChange={(value) => setDraft({ ...draft, parameters: { ...draft.parameters, [field.key]: value } })} />)}</SimpleGrid></Paper> : null}<SimpleGrid cols={{ base: 1, sm: 3 }}><Switch label="Reserve delivered data" checked={draft.reserve} onChange={(event) => setDraft({ ...draft, reserve: event.currentTarget.checked })} /><NumberInput label="Reservation hours" min={1} max={Number(product.guardrails?.maxReservationHours || 168)} disabled={!draft.reserve} value={draft.reservationHours} onChange={(value) => setDraft({ ...draft, reservationHours: typeof value === 'number' ? value : 24 })} /><TextInput type="datetime-local" label="Launch no earlier than" leftSection={<IconCalendar size={14} />} value={draft.scheduleAt} onChange={(event) => setDraft({ ...draft, scheduleAt: event.currentTarget.value })} /></SimpleGrid>{product.deliveryInstructions ? <Alert color="gray" title="Delivery notes">{product.deliveryInstructions}</Alert> : null}<Group justify="flex-end"><Button variant="default" onClick={onClose}>Cancel</Button><Button loading={busy} disabled={!draft.purpose.trim() || missing} onClick={onSubmit}>{product.approvalMode === 'NONE' ? 'Create request' : 'Submit for approval'}</Button></Group></Stack></Modal>;
+  const scenarioReady = draft.purpose.trim().length >= 8 && Boolean(draft.testType);
+  const deliveryReady = Boolean(draft.environment) && Boolean(draft.deliveryMode)
+    && (!capabilities.supportsVolume || draft.volume === '' || Number(draft.volume) > 0);
+  const canContinue = step === 0 ? scenarioReady : step === 1 ? !missing : step === 2 ? deliveryReady : true;
+  const approvalLabel = isAdmin ? 'Administrator policy: no approval wait' : product.approvalMode === 'NONE' ? 'Pre-approved product policy' : 'Maker-checker approval';
+
+  return <Modal opened onClose={onClose} fullScreen title="Business-scenario request" classNames={{ body: 'selfx-wizard-body' }}>
+    <div className="selfx-wizard-shell">
+      <div className="selfx-wizard-head">
+        <Group justify="space-between" align="flex-start">
+          <div><Text className="forge-eyebrow">{typeLabel(product.productType)}</Text><Title order={2}>{product.label}</Title><Text c="dimmed">Describe the test need; the catalog product owns the technical implementation.</Text></div>
+          <Badge size="lg" variant="light" color={isAdmin || product.approvalMode === 'NONE' ? 'green' : 'blue'}>{approvalLabel}</Badge>
+        </Group>
+        <Stepper active={step} onStepClick={(next) => next < step && setStep(next)} allowNextStepsSelect={false} mt="lg">
+          <Stepper.Step label="Scenario" description="What the tester needs" />
+          <Stepper.Step label="Conditions" description="Allowed business inputs" />
+          <Stepper.Step label="Delivery" description="Where and when" />
+          <Stepper.Step label="Review" description="Exact execution flow" />
+        </Stepper>
+      </div>
+
+      <div className="selfx-wizard-content">
+        <section className="selfx-wizard-main">
+          {step === 0 ? <Stack gap="lg">
+            <div><Title order={3}>Define the business scenario</Title><Text c="dimmed">State the outcome and test behavior, without production values or technical connection details.</Text></div>
+            <Textarea label="Test objective / business purpose" description="Minimum 8 characters; retained as audit evidence." minRows={6} value={draft.purpose} onChange={(event) => setDraft({ ...draft, purpose: event.currentTarget.value })} placeholder="Validate card replacement while the customer, account, limits, and payment history remain consistent across the selected systems." />
+            <Select label="Test type" data={TEST_TYPES} value={draft.testType} onChange={(value) => setDraft({ ...draft, testType: value || 'FUNCTIONAL' })} maw={420} />
+          </Stack> : null}
+
+          {step === 1 ? <Stack gap="lg">
+            <div><Title order={3}>Set permitted business conditions</Title><Text c="dimmed">Only inputs published by the product owner are available. They are validated again by the backend.</Text></div>
+            {fields.length ? <SimpleGrid cols={{ base: 1, md: 2 }}>{fields.map((field) => <QuestionInput key={field.key} field={field} value={draft.parameters[field.key]} onChange={(value) => setDraft({ ...draft, parameters: { ...draft.parameters, [field.key]: value } })} />)}</SimpleGrid> : <Alert color="blue" title="No variable conditions">This product runs its approved design as published. Source selection, masking, relationships, row design, and receiver settings remain locked.</Alert>}
+            {capabilities.supportsVariety ? <TextInput label="Required variation / edge cases" value={draft.variety} onChange={(event) => setDraft({ ...draft, variety: event.currentTarget.value })} placeholder="Boundary, negative, rare states" /> : null}
+          </Stack> : null}
+
+          {step === 2 ? <Stack gap="lg">
+            <div><Title order={3}>Choose the delivery contract</Title><Text c="dimmed">The product exposes only delivery controls its execution engine supports.</Text></div>
+            <SimpleGrid cols={{ base: 1, md: 2 }}>
+              <Select label="Target environment" data={product.allowedEnvironments?.length ? product.allowedEnvironments : DEFAULT_ENVIRONMENTS} value={draft.environment} onChange={(value) => setDraft({ ...draft, environment: value || '' })} />
+              <Select label="Delivery mode" data={capabilities.deliveryModes.map((mode) => ({ value: mode, label: typeLabel(mode) }))} value={draft.deliveryMode} onChange={(value) => setDraft({ ...draft, deliveryMode: value || capabilities.deliveryModes[0] })} disabled={capabilities.deliveryModes.length === 1} />
+              {capabilities.supportsVolume ? <NumberInput label="Maximum driver rows" description="Optional subset cap; relationships may add dependent rows." min={1} max={Number(product.guardrails?.maxVolume || Number.MAX_SAFE_INTEGER)} value={draft.volume} onChange={(value) => setDraft({ ...draft, volume: typeof value === 'number' ? value : '' })} placeholder="Product default" /> : null}
+              {capabilities.supportsLaunchWindow ? <TextInput type="datetime-local" label="Do not launch before" description="This is a launch guard, not a recurring schedule." leftSection={<IconCalendar size={14} />} value={draft.scheduleAt} onChange={(event) => setDraft({ ...draft, scheduleAt: event.currentTarget.value })} /> : null}
+            </SimpleGrid>
+            {capabilities.supportsReservation ? <Group><Switch label="Reserve delivered data" checked={draft.reserve} onChange={(event) => setDraft({ ...draft, reserve: event.currentTarget.checked })} /><NumberInput label="Reservation hours" min={1} max={Number(product.guardrails?.maxReservationHours || 168)} disabled={!draft.reserve} value={draft.reservationHours} onChange={(value) => setDraft({ ...draft, reservationHours: typeof value === 'number' ? value : 24 })} /></Group> : null}
+            {product.deliveryInstructions ? <Alert color="gray" title="Delivery notes">{product.deliveryInstructions}</Alert> : null}
+          </Stack> : null}
+
+          {step === 3 ? <Stack gap="lg">
+            <div><Title order={3}>Review the executable request</Title><Text c="dimmed">This is the flow ForgeTDM will submit. No hidden source, policy, or target choices are added here.</Text></div>
+            <div className="selfx-review-flow">
+              <ReviewStep number={1} title="Resolve product" detail={product.label} />
+              <ReviewStep number={2} title="Apply conditions" detail={fields.length ? `${fields.length} published input${fields.length === 1 ? '' : 's'}` : 'Approved design unchanged'} />
+              <ReviewStep number={3} title="Protect and deliver" detail={`${capabilities.outcome} to ${draft.environment}`} />
+              <ReviewStep number={4} title="Govern execution" detail={approvalLabel} />
+            </div>
+            <SimpleGrid cols={{ base: 1, md: 2 }}>
+              <Paper className="forge-card" p="md"><Text size="xs" fw={800} c="dimmed">TEST OBJECTIVE</Text><Text mt={6}>{draft.purpose}</Text><Group gap="xs" mt="sm"><Badge variant="light">{draft.testType}</Badge><Badge variant="light">{draft.environment}</Badge><Badge variant="light">{typeLabel(draft.deliveryMode)}</Badge></Group></Paper>
+              <Paper className="forge-card" p="md"><Text size="xs" fw={800} c="dimmed">LOCKED BY PRODUCT OWNER</Text><Stack gap={7} mt="sm">{capabilities.lockedControls.map((control) => <Group key={control} gap="xs"><IconShieldCheck size={15} color="var(--forge-green)" /><Text size="sm">{control}</Text></Group>)}</Stack></Paper>
+            </SimpleGrid>
+          </Stack> : null}
+        </section>
+
+        <aside className="selfx-wizard-aside">
+          <Text size="xs" fw={850} c="dimmed">DELIVERED OUTCOME</Text><Text fw={850} mt={5}>{capabilities.outcome}</Text>
+          <Text size="xs" fw={850} c="dimmed" mt="lg">SYSTEMS IN SCOPE</Text><Group gap={6} mt={7}>{(capabilities.systems.length ? capabilities.systems : ['Defined by product']).map((system) => <Badge key={system} variant="light" color="gray">{system}</Badge>)}</Group>
+          <Text size="xs" fw={850} c="dimmed" mt="lg">AVAILABLE CONTROLS</Text><Stack gap={7} mt={7}><CapabilityLine enabled={capabilities.supportsVolume} label="Volume cap" /><CapabilityLine enabled={fields.length > 0} label="Business conditions" /><CapabilityLine enabled={capabilities.supportsPointInTime} label="Point in time" /><CapabilityLine enabled={capabilities.supportsRefresh} label="Refresh" /><CapabilityLine enabled={capabilities.supportsRewind} label="Rewind" /></Stack>
+        </aside>
+      </div>
+
+      <Group className="selfx-wizard-actions" justify="space-between">
+        <Button variant="subtle" color="gray" onClick={onClose}>Discard request</Button>
+        <Group><Button variant="default" disabled={step === 0} onClick={() => setStep((value) => Math.max(0, value - 1))}>Back</Button>{step < 3 ? <Button disabled={!canContinue} onClick={() => setStep((value) => Math.min(3, value + 1))}>Continue</Button> : <Button loading={busy} disabled={!scenarioReady || missing || !deliveryReady} onClick={onSubmit}>{isAdmin || product.approvalMode === 'NONE' ? 'Create approved request' : 'Submit for approval'}</Button>}</Group>
+      </Group>
+    </div>
+  </Modal>;
+}
+
+function ReviewStep({ number, title, detail }: { number: number; title: string; detail: string }) {
+  return <div><ThemeIcon radius="xl" size={30} variant="light">{number}</ThemeIcon><span><Text fw={800}>{title}</Text><Text size="xs" c="dimmed">{detail}</Text></span></div>;
+}
+
+function CapabilityLine({ enabled, label }: { enabled: boolean; label: string }) {
+  return <Group gap="xs"><ThemeIcon size={22} radius="xl" color={enabled ? 'green' : 'gray'} variant="light">{enabled ? <IconCheck size={13} /> : <IconX size={13} />}</ThemeIcon><Text size="sm" c={enabled ? undefined : 'dimmed'}>{label}</Text></Group>;
 }
 
 function QuestionInput({ field, value, onChange }: { field: QuestionField; value: unknown; onChange: (value: unknown) => void }) {
@@ -356,11 +458,30 @@ function Command({ label, value }: { label: string; value: string }) { return <d
 type PublishDraft = ReturnType<typeof emptyPublish>;
 function PublishModal({ opened, onClose, candidates, draft, setDraft, busy, onSubmit }: { opened: boolean; onClose: () => void; candidates: Candidate[]; draft: PublishDraft; setDraft: (value: PublishDraft) => void; busy: boolean; onSubmit: () => void }) {
   const candidate = candidates.find((item) => candidateKey(item) === draft.candidateKey);
-  return <Modal opened={opened} onClose={onClose} title="Publish governed data product" size="xl"><Stack><Alert color="blue">Publication exposes a safe questionnaire, not the underlying credentials, masking policy, generator design, or mapping internals.</Alert><Select label="Approved artifact" searchable data={candidates.map((item) => ({ value: candidateKey(item), label: `${typeLabel(item.productType)} · ${item.name}` }))} value={draft.candidateKey} onChange={(value) => setDraft({ ...draft, candidateKey: value || '', label: candidates.find((item) => candidateKey(item) === value)?.name || draft.label, description: candidates.find((item) => candidateKey(item) === value)?.description || draft.description })} /><SimpleGrid cols={{ base: 1, sm: 2 }}><TextInput label="Catalog name" value={draft.label} onChange={(event) => setDraft({ ...draft, label: event.currentTarget.value })} /><TextInput label="Category" value={draft.category} onChange={(event) => setDraft({ ...draft, category: event.currentTarget.value })} placeholder="Payments, Customer 360, Core banking" /></SimpleGrid><Textarea label="Tester-facing description" value={draft.description} onChange={(event) => setDraft({ ...draft, description: event.currentTarget.value })} minRows={3} /><TextInput label="Search tags" value={draft.tags} onChange={(event) => setDraft({ ...draft, tags: event.currentTarget.value })} placeholder="regression, cards, negative, masked" /><SimpleGrid cols={{ base: 1, sm: 3 }}><Select label="Approval" data={[{ value: 'REQUIRED', label: 'Always require' }, { value: 'OPTIONAL', label: 'Product policy' }, { value: 'NONE', label: 'Pre-approved instant' }]} value={draft.approvalMode} onChange={(value) => setDraft({ ...draft, approvalMode: value || 'REQUIRED' })} /><NumberInput label="Maximum volume" min={1} value={draft.maxVolume} onChange={(value) => setDraft({ ...draft, maxVolume: typeof value === 'number' ? value : '' })} placeholder="Template maximum" /><NumberInput label="Maximum reservation hours" min={1} max={720} value={draft.maxReservationHours} onChange={(value) => setDraft({ ...draft, maxReservationHours: typeof value === 'number' ? value : 168 })} /></SimpleGrid><MultiSelect label="Allowed environments" data={DEFAULT_ENVIRONMENTS} value={draft.environments} onChange={(value) => setDraft({ ...draft, environments: value })} /><Textarea label="Delivery and usage instructions" value={draft.instructions} onChange={(event) => setDraft({ ...draft, instructions: event.currentTarget.value })} minRows={3} placeholder="Where data appears, cleanup responsibility, expected duration, and contact." />{candidate ? <Text size="xs" c="dimmed">The published questionnaire will be tailored for {typeLabel(candidate.productType)}.</Text> : null}<Group justify="flex-end"><Button variant="default" onClick={onClose}>Cancel</Button><Button loading={busy} disabled={!candidate || !draft.label.trim()} onClick={onSubmit}>Publish product</Button></Group></Stack></Modal>;
+  return <Modal opened={opened} onClose={onClose} title="Publish governed data product" size="xl"><Stack><Alert color="blue">Publication exposes a safe questionnaire, not the underlying credentials, masking policy, generator design, or mapping internals.</Alert><Select label="Approved artifact" searchable data={candidates.map((item) => ({ value: candidateKey(item), label: `${typeLabel(item.productType)} · ${item.name}` }))} value={draft.candidateKey} onChange={(value) => setDraft({ ...draft, candidateKey: value || '', label: candidates.find((item) => candidateKey(item) === value)?.name || draft.label, description: candidates.find((item) => candidateKey(item) === value)?.description || draft.description })} /><SimpleGrid cols={{ base: 1, sm: 2 }}><TextInput label="Catalog name" value={draft.label} onChange={(event) => setDraft({ ...draft, label: event.currentTarget.value })} /><TextInput label="Category" value={draft.category} onChange={(event) => setDraft({ ...draft, category: event.currentTarget.value })} placeholder="Payments, Customer 360, Core banking" /></SimpleGrid><Textarea label="Tester-facing description" value={draft.description} onChange={(event) => setDraft({ ...draft, description: event.currentTarget.value })} minRows={3} /><TextInput label="Search tags" value={draft.tags} onChange={(event) => setDraft({ ...draft, tags: event.currentTarget.value })} placeholder="regression, cards, negative, masked" /><SimpleGrid cols={{ base: 1, sm: 2 }}><Select label="Approval" data={[{ value: 'REQUIRED', label: 'Always require' }, { value: 'OPTIONAL', label: 'Product policy' }, { value: 'NONE', label: 'Pre-approved instant' }]} value={draft.approvalMode} onChange={(value) => setDraft({ ...draft, approvalMode: value || 'REQUIRED' })} />{candidate?.productType === 'DATASCOPE' ? <NumberInput label="Maximum driver rows" description="Optional tester-controlled subset cap." min={1} value={draft.maxVolume} onChange={(value) => setDraft({ ...draft, maxVolume: typeof value === 'number' ? value : '' })} placeholder="Template maximum" /> : <Alert color="gray">Volume and delivery behavior remain locked to this artifact's approved design.</Alert>}</SimpleGrid><MultiSelect label="Allowed environments" data={DEFAULT_ENVIRONMENTS} value={draft.environments} onChange={(value) => setDraft({ ...draft, environments: value })} /><Textarea label="Delivery and usage instructions" value={draft.instructions} onChange={(event) => setDraft({ ...draft, instructions: event.currentTarget.value })} minRows={3} placeholder="Where data appears, cleanup responsibility, expected duration, and contact." />{candidate ? <Text size="xs" c="dimmed">The published questionnaire will be tailored for {typeLabel(candidate.productType)}.</Text> : null}<Group justify="flex-end"><Button variant="default" onClick={onClose}>Cancel</Button><Button loading={busy} disabled={!candidate || !draft.label.trim()} onClick={onSubmit}>Publish product</Button></Group></Stack></Modal>;
 }
 
 function CatalogManagement({ products, onToggle, onPublish }: { products: Product[]; onToggle: (product: Product, enabled: boolean) => void; onPublish: () => void }) {
   return <Stack><Group justify="space-between"><div><Text fw={850}>Published products</Text><Text size="sm" c="dimmed">Disable access immediately without changing the underlying approved artifact.</Text></div><Button leftSection={<IconAdjustments size={15} />} onClick={onPublish}>Publish</Button></Group>{products.map((product) => <Paper key={product.id} className="forge-card" p="sm"><Group justify="space-between"><div><Group gap="xs"><Text fw={750}>{product.label}</Text><Badge variant="light">{typeLabel(product.productType)}</Badge></Group><Text size="xs" c="dimmed">{product.category || 'General'} · artifact {product.artifactId} · owner {product.ownerUsername}</Text></div><Switch label={product.enabled ? 'Available' : 'Disabled'} checked={Boolean(product.enabled)} onChange={(event) => void onToggle(product, event.currentTarget.checked)} /></Group></Paper>)}</Stack>;
+}
+
+function capabilitiesFor(product: Product): Required<ProductCapabilities> {
+  const server = product.capabilities || {};
+  const virtual = product.productType.startsWith('VDB_');
+  const fallbackDelivery = virtual ? ['VIRTUAL_DATABASE'] : product.productType === 'RESERVATION' ? ['RESERVATION'] : ['DATABASE'];
+  return {
+    supportsVolume: Boolean(server.supportsVolume ?? product.productType === 'DATASCOPE'),
+    supportsVariety: Boolean(server.supportsVariety),
+    supportsReservation: Boolean(server.supportsReservation),
+    supportsLaunchWindow: Boolean(server.supportsLaunchWindow ?? true),
+    supportsPointInTime: Boolean(server.supportsPointInTime ?? product.productType === 'VDB_PROVISION'),
+    supportsRewind: Boolean(server.supportsRewind ?? product.productType === 'VDB_ROLLBACK'),
+    supportsRefresh: Boolean(server.supportsRefresh ?? product.productType === 'VDB_REFRESH'),
+    deliveryModes: server.deliveryModes?.length ? server.deliveryModes : fallbackDelivery,
+    systems: server.systems || [],
+    lockedControls: server.lockedControls?.length ? server.lockedControls : ['Source access', 'Data relationships', 'Masking and generation rules', 'Physical target'],
+    outcome: server.outcome || 'Governed test data delivery'
+  };
 }
 
 function fieldsFor(product: Product): QuestionField[] { return product.questionnaire?.fields?.length ? product.questionnaire.fields : questionnaireFor(product.productType); }
@@ -368,12 +489,12 @@ function questionnaireFor(type: string): QuestionField[] {
   if (type === 'RESERVATION') return [{ key: 'dataSourceId', label: 'Data source ID', type: 'NUMBER', required: true }, { key: 'table', label: 'Table', required: true }, { key: 'criteria', label: 'Business selection criteria', placeholder: "status = 'ACTIVE'" }, { key: 'count', label: 'Records to reserve', type: 'NUMBER', required: true }, { key: 'ttlHours', label: 'Reservation hours', type: 'NUMBER', required: true }];
   if (type === 'VDB_PROVISION') return [{ key: 'name', label: 'Virtual database name', required: true }, { key: 'targetDataSourceId', label: 'Optional target connection ID', type: 'NUMBER' }, { key: 'pointInTime', label: 'Optional point in time' }, { key: 'environmentId', label: 'Environment ID', type: 'NUMBER' }];
   if (type === 'VDB_REFRESH' || type === 'VDB_ROLLBACK') return [{ key: 'snapshotId', label: 'Approved snapshot ID', type: 'NUMBER', required: true }];
-  if (type === 'SYNTHETIC') return [{ key: 'seed', label: 'Reproducible seed', placeholder: 'Leave blank for product default' }, { key: 'testVariant', label: 'Test-data variant', type: 'SELECT', options: ['HAPPY_PATH', 'BOUNDARY', 'NEGATIVE', 'PERFORMANCE'] }];
+  if (type === 'SYNTHETIC') return [];
   if (type === 'MAPPING') return [{ key: 'seed', label: 'Deterministic masking seed', placeholder: 'Request-specific default' }];
-  return [{ key: 'selectionNote', label: 'Business selection note', placeholder: 'Scenario or entity attributes needed' }];
+  return [{ key: 'seed', label: 'Deterministic masking seed', placeholder: 'Leave blank for the published default' }];
 }
 function emptyRequest() { return { purpose: '', testType: 'FUNCTIONAL', environment: 'QA', parameters: {} as Record<string, unknown>, volume: '' as number | '', variety: '', deliveryMode: 'DATABASE', reserve: false, reservationHours: 24, scheduleAt: '' }; }
-function emptyPublish() { return { candidateKey: '', label: '', description: '', category: 'Test data', tags: '', approvalMode: 'REQUIRED', maxVolume: '' as number | '', maxReservationHours: 168, environments: ['QA', 'UAT'], instructions: '' }; }
+function emptyPublish() { return { candidateKey: '', label: '', description: '', category: 'Test data', tags: '', approvalMode: 'REQUIRED', maxVolume: '' as number | '', environments: ['QA', 'UAT'], instructions: '' }; }
 function candidateKey(candidate: Candidate) { return `${candidate.productType}:${candidate.artifactId}`; }
 function productIcon(type: string) { if (type === 'SYNTHETIC') return <IconSparkles size={19} />; if (type.startsWith('VDB')) return <IconDownload size={19} />; if (type === 'MAPPING') return <IconCode size={19} />; return <IconDatabase size={19} />; }
 function typeLabel(type: string) { return type.replaceAll('_', ' ').toLowerCase().replace(/(^|\s)\S/g, (letter) => letter.toUpperCase()); }

@@ -161,13 +161,19 @@ public class DataScopeJobService {
      * load, and {@code seed}/{@code maskingSeed} makes it reproducible. Unknown/blank params are ignored.
      */
     public Map<String, Object> runSelfService(String id, Map<String, Object> overrides) {
+        return runSelfService(id, overrides, null);
+    }
+
+    /** Execute a published template with approval evidence from a governed self-service order. */
+    public Map<String, Object> runSelfService(String id, Map<String, Object> overrides,
+                                              ProvisioningService.ApprovalEvidence approvalEvidence) {
         List<Map<String, Object>> rows = jdbc.query(
                 "SELECT id, name, self_service_enabled FROM datascope_saved_jobs WHERE id = ?",
                 (rs, n) -> Map.of("id", rs.getString("id"), "name", rs.getString("name"),
                         "enabled", rs.getBoolean("self_service_enabled")), id);
         if (rows.isEmpty()) throw ApiException.notFound("Self-service template " + id + " not found");
         if (!Boolean.TRUE.equals(rows.get(0).get("enabled"))) throw ApiException.bad("This template is not published for self-service");
-        return runInternal(id, rows.get(0), "self-service", overrides);
+        return runInternal(id, rows.get(0), "self-service", overrides, approvalEvidence);
     }
 
     private Map<String, Object> runInternal(String id, Map<String, Object> saved, String trigger) {
@@ -176,9 +182,17 @@ public class DataScopeJobService {
 
     /** Rebuild the provisioning job from the saved spec (with any overrides) and submit it through the normal gates. */
     private Map<String, Object> runInternal(String id, Map<String, Object> saved, String trigger, Map<String, Object> overrides) {
+        return runInternal(id, saved, trigger, overrides, null);
+    }
+
+    private Map<String, Object> runInternal(String id, Map<String, Object> saved, String trigger,
+                                            Map<String, Object> overrides,
+                                            ProvisioningService.ApprovalEvidence approvalEvidence) {
         JsonNode spec = readSpec(id);
         ProvisionJobEntity job = buildJob(spec, String.valueOf(saved.get("name")), overrides);
-        ProvisionJobEntity submitted = provisioning.submit(job);
+        ProvisionJobEntity submitted = approvalEvidence == null
+                ? provisioning.submit(job)
+                : provisioning.submitWithApprovalEvidence(job, approvalEvidence);
         jdbc.update("UPDATE datascope_saved_jobs SET last_run_job_id = ?, updated_at = ? WHERE id = ?",
                 submitted.getId(), Timestamp.from(Instant.now()), id);
         audit.record(currentActor(), "DATASCOPE_JOB_RUN", "PROVISION", "DATASCOPE_SAVED_JOB",
@@ -234,11 +248,24 @@ public class DataScopeJobService {
                 node.put("maskingSeed", seed);
                 node.put("seed", seed);
             }
+            Long requestedVolume = positiveLong(overrides.get("_requestedVolume"));
+            if (requestedVolume != null) node.put("maxDriverRows", requestedVolume);
             return json.writeValueAsString(node);
         } catch (ApiException e) {
             throw e;
         } catch (Exception e) {
             throw ApiException.bad("Could not apply self-service parameters: " + e.getMessage());
+        }
+    }
+
+    private static Long positiveLong(Object value) {
+        if (value == null || String.valueOf(value).isBlank()) return null;
+        try {
+            long parsed = Long.parseLong(String.valueOf(value));
+            if (parsed < 1) throw ApiException.bad("Requested volume must be positive");
+            return parsed;
+        } catch (NumberFormatException e) {
+            throw ApiException.bad("Requested volume must be a whole number");
         }
     }
 

@@ -2,8 +2,10 @@ package io.forgetdm.automation;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.forgetdm.audit.AuditService;
+import io.forgetdm.common.ApiException;
 import io.forgetdm.mapping.MappingExecutionService;
 import io.forgetdm.provision.DataScopeJobService;
+import io.forgetdm.provision.ProvisioningService;
 import io.forgetdm.provision.SyntheticGenService;
 import io.forgetdm.reservation.ReservationService;
 import io.forgetdm.security.AccessContext;
@@ -18,11 +20,13 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.anyMap;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 
 class EnterpriseSelfServiceServiceTest {
@@ -33,7 +37,8 @@ class EnterpriseSelfServiceServiceTest {
         jdbc.update("INSERT INTO forge_users(id,username) VALUES (10,'tester'),(20,'approver'),(30,'architect')");
         jdbc.update("INSERT INTO datascope_saved_jobs(id,name,description,owner_user_id,owner_username,self_service_enabled,self_service_label,updated_at) VALUES ('template-1','Customer QA','Masked customer slice',30,'architect',FALSE,NULL,CURRENT_TIMESTAMP)");
         DataScopeJobService jobs = mock(DataScopeJobService.class);
-        when(jobs.runSelfService(eq("template-1"), anyMap())).thenReturn(Map.of("runId", 91L, "status", "QUEUED"));
+        when(jobs.runSelfService(eq("template-1"), anyMap(), any(ProvisioningService.ApprovalEvidence.class)))
+                .thenReturn(Map.of("runId", 91L, "status", "QUEUED"));
         AuditService audit = mock(AuditService.class);
         EnterpriseSelfServiceService service = new EnterpriseSelfServiceService(jdbc, new ObjectMapper(), jobs,
                 mock(SyntheticGenService.class), mock(MappingExecutionService.class), mock(ReservationService.class),
@@ -50,7 +55,7 @@ class EnterpriseSelfServiceServiceTest {
         String productId = String.valueOf(product.get("id"));
         Map<String, Object> order = AccessContext.callAs(tester, null, () -> service.request(
                 new EnterpriseSelfServiceService.OrderRequest(productId, "Sprint regression", "REGRESSION", "QA",
-                        Map.of("selectionNote", "Active retail customer"), 500L, "Boundary balances", "DATABASE", false, null, null)));
+                        Map.of("selectionNote", "Active retail customer"), 500L, null, "DATABASE", false, null, null)));
         String orderId = String.valueOf(order.get("id"));
         AccessContext.callAs(approver, null, () -> service.decide(orderId, true, new EnterpriseSelfServiceService.Decision("Approved for sprint 52")));
         Map<String, Object> fulfilled = AccessContext.callAs(tester, null, () -> service.fulfill(orderId));
@@ -59,7 +64,11 @@ class EnterpriseSelfServiceServiceTest {
         assertEquals("91", String.valueOf(fulfilled.get("runRef")));
         assertEquals(3, ((List<?>) fulfilled.get("events")).size());
         verify(jobs).runSelfService(eq("template-1"), argThat(parameters ->
-                "Active retail customer".equals(parameters.get("selectionNote"))));
+                        "Active retail customer".equals(parameters.get("selectionNote"))
+                                && "500".equals(String.valueOf(parameters.get("_requestedVolume")))),
+                argThat(evidence -> "SELF_SERVICE_ORDER".equals(evidence.source())
+                        && orderId.equals(evidence.reference())
+                        && "approver".equals(evidence.approvedBy())));
         verify(audit).record(eq("architect"), eq("SELF_SERVICE_PRODUCT_PUBLISHED"), eq("SELF_SERVICE"),
                 eq("self-service-product"), eq(productId), eq("Customer 360 QA"), eq("SUCCESS"),
                 eq("Published self-service product"), argThat(metadata ->
@@ -89,8 +98,11 @@ class EnterpriseSelfServiceServiceTest {
         schema(jdbc);
         jdbc.update("INSERT INTO forge_users(id,username) VALUES (20,'admin'),(30,'architect')");
         jdbc.update("INSERT INTO datascope_saved_jobs(id,name,description,owner_user_id,owner_username,self_service_enabled,self_service_label,updated_at) VALUES ('template-1','Customer QA','Masked customer slice',30,'architect',FALSE,NULL,CURRENT_TIMESTAMP)");
+        DataScopeJobService jobs = mock(DataScopeJobService.class);
+        when(jobs.runSelfService(eq("template-1"), anyMap(), any(ProvisioningService.ApprovalEvidence.class)))
+                .thenReturn(Map.of("runId", 92L, "status", "QUEUED"));
         EnterpriseSelfServiceService service = new EnterpriseSelfServiceService(jdbc, new ObjectMapper(),
-                mock(DataScopeJobService.class), mock(SyntheticGenService.class), mock(MappingExecutionService.class),
+                jobs, mock(SyntheticGenService.class), mock(MappingExecutionService.class),
                 mock(ReservationService.class), mock(VirtualizationService.class),
                 mock(IntegrationWebhookService.class), mock(AuditService.class));
         AccessPrincipal architect = new AccessPrincipal(30L, "architect", "Architect", Set.of("TDM_ARCHITECT"),
@@ -113,6 +125,79 @@ class EnterpriseSelfServiceServiceTest {
         assertEquals(2, events.size());
         assertEquals("REQUESTED", ((Map<?, ?>) events.get(0)).get("eventType"));
         assertEquals("APPROVED", ((Map<?, ?>) events.get(1)).get("eventType"));
+        assertEquals("admin", order.get("decisionBy"));
+
+        String orderId = String.valueOf(order.get("id"));
+        Map<String, Object> fulfilled = AccessContext.callAs(admin, null, () -> service.fulfill(orderId));
+        assertEquals("SUBMITTED", fulfilled.get("status"));
+        verify(jobs).runSelfService(eq("template-1"), anyMap(), argThat(evidence ->
+                "SELF_SERVICE_ORDER".equals(evidence.source())
+                        && orderId.equals(evidence.reference())
+                        && "admin".equals(evidence.approvedBy())));
+    }
+
+    @Test
+    void preApprovedCatalogPolicyCarriesItsDecisionIntoProvisioning() {
+        JdbcTemplate jdbc = new JdbcTemplate(new DriverManagerDataSource("jdbc:h2:mem:self_service_policy_" + System.nanoTime() + ";MODE=PostgreSQL;DB_CLOSE_DELAY=-1", "sa", ""));
+        schema(jdbc);
+        jdbc.update("INSERT INTO forge_users(id,username) VALUES (10,'tester'),(30,'architect')");
+        jdbc.update("INSERT INTO datascope_saved_jobs(id,name,description,owner_user_id,owner_username,self_service_enabled,self_service_label,updated_at) VALUES ('template-1','Customer QA','Masked customer slice',30,'architect',FALSE,NULL,CURRENT_TIMESTAMP)");
+        DataScopeJobService jobs = mock(DataScopeJobService.class);
+        when(jobs.runSelfService(eq("template-1"), anyMap(), any(ProvisioningService.ApprovalEvidence.class)))
+                .thenReturn(Map.of("runId", 93L, "status", "QUEUED"));
+        EnterpriseSelfServiceService service = new EnterpriseSelfServiceService(jdbc, new ObjectMapper(), jobs,
+                mock(SyntheticGenService.class), mock(MappingExecutionService.class), mock(ReservationService.class),
+                mock(VirtualizationService.class), mock(IntegrationWebhookService.class), mock(AuditService.class));
+        AccessPrincipal architect = new AccessPrincipal(30L, "architect", "Architect", Set.of("TDM_ARCHITECT"),
+                Set.of("datascope.manage", "provision.read", "provision.run"));
+        AccessPrincipal tester = new AccessPrincipal(10L, "tester", "Tester", Set.of("TESTER"),
+                Set.of("provision.read", "provision.run"));
+
+        Map<String, Object> product = AccessContext.callAs(architect, null, () -> service.publish(
+                new EnterpriseSelfServiceService.ProductRequest("DATASCOPE", "template-1", 1, "Instant Customer QA",
+                        "Pre-approved customer regression data", "Customer", "instant,masked", true, "NONE",
+                        new ObjectMapper().createObjectNode(), new ObjectMapper().createObjectNode(),
+                        List.of("QA"), "Use in QA.")));
+        Map<String, Object> order = AccessContext.callAs(tester, null, () -> service.request(
+                new EnterpriseSelfServiceService.OrderRequest(String.valueOf(product.get("id")),
+                        "Customer regression coverage", "REGRESSION", "QA", Map.of(), 25L,
+                        null, "DATABASE", false, null, null)));
+
+        assertEquals("APPROVED", order.get("status"));
+        assertEquals("PRODUCT_POLICY", order.get("decisionBy"));
+        String orderId = String.valueOf(order.get("id"));
+        AccessContext.callAs(tester, null, () -> service.fulfill(orderId));
+        verify(jobs).runSelfService(eq("template-1"), anyMap(), argThat(evidence ->
+                orderId.equals(evidence.reference())
+                        && "PRODUCT_POLICY".equals(evidence.approvedBy())
+                        && evidence.basis().contains("catalog product")));
+    }
+
+    @Test
+    void fixedSyntheticProductRejectsUnsupportedVolumeOverride() {
+        JdbcTemplate jdbc = new JdbcTemplate(new DriverManagerDataSource("jdbc:h2:mem:self_service_contract_" + System.nanoTime() + ";MODE=PostgreSQL;DB_CLOSE_DELAY=-1", "sa", ""));
+        schema(jdbc);
+        jdbc.update("INSERT INTO forge_users(id,username) VALUES (10,'tester'),(30,'architect')");
+        jdbc.update("INSERT INTO synthetic_saved_jobs(id,name,description,approval_status,updated_at) VALUES ('synthetic-1','Payments regression','Approved receiver plan','APPROVED',CURRENT_TIMESTAMP)");
+        EnterpriseSelfServiceService service = new EnterpriseSelfServiceService(jdbc, new ObjectMapper(),
+                mock(DataScopeJobService.class), mock(SyntheticGenService.class), mock(MappingExecutionService.class),
+                mock(ReservationService.class), mock(VirtualizationService.class),
+                mock(IntegrationWebhookService.class), mock(AuditService.class));
+        AccessPrincipal architect = new AccessPrincipal(30L, "architect", "Architect", Set.of("TDM_ARCHITECT"),
+                Set.of("datascope.manage", "provision.read", "provision.run"));
+        AccessPrincipal tester = new AccessPrincipal(10L, "tester", "Tester", Set.of("TESTER"),
+                Set.of("provision.read", "provision.run"));
+        Map<String, Object> product = AccessContext.callAs(architect, null, () -> service.publish(
+                new EnterpriseSelfServiceService.ProductRequest("SYNTHETIC", "synthetic-1", 1, "Payments regression",
+                        "Fixed approved synthetic receiver plan", "Payments", "synthetic", true, "NONE",
+                        new ObjectMapper().createObjectNode(), new ObjectMapper().createObjectNode(),
+                        List.of("QA"), "Use the approved design.")));
+
+        ApiException error = assertThrows(ApiException.class, () -> AccessContext.callAs(tester, null, () -> service.request(
+                new EnterpriseSelfServiceService.OrderRequest(String.valueOf(product.get("id")),
+                        "Payments regression coverage", "REGRESSION", "QA", Map.of(), 100L,
+                        null, "DATABASE", false, null, null))));
+        assertEquals("Requested volume is fixed by this product and cannot be changed", error.getMessage());
     }
 
     @Test
