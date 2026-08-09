@@ -8238,6 +8238,7 @@ a {
 .datascope-workflow-summary small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .datascope-workflow-summary strong { font-size: 12.5px; }
 .datascope-workflow-summary small { color: var(--forge-muted); font-size: 10.5px; }
+.datascope-mainframe-extension { margin-top: 7px; }
 .datascope-blueprint-links { display: grid; gap: 5px; }
 .datascope-blueprint-link {
   display: grid;

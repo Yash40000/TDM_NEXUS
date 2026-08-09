@@ -114,7 +114,9 @@ export function CreateBlueprintPanel({
           />
           <Select
             label="Blueprint starts with"
-            description="Adding mainframe files to a relational blueprint promotes it to HYBRID automatically."
+            description={needsDatabase
+              ? 'Continue with relational table profiling. Mainframe files are optional and are never required for this scope.'
+              : 'Continue with copybook-driven file assets. Relational tables are not required for this scope.'}
             data={[{ value: 'RELATIONAL', label: 'Relational tables' }, { value: 'MAINFRAME', label: 'Mainframe files' }]}
             value={form.scopeKind}
             disabled={!canManage}

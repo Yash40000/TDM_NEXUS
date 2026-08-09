@@ -83,6 +83,8 @@ export function SchemaDriftPage() {
   }, [monitorsQuery.data, selectedId]);
 
   const selected = (monitorsQuery.data || []).find((monitor) => monitor.id === selectedId) || null;
+  const selectedReport = monitorQuery.data || selected?.report;
+  const issueCount = selectedReport?.summary?.issueCount ?? selectedReport?.issues?.length ?? 0;
   const query = search.trim().toLowerCase();
   const filteredMonitors = useMemo(
     () => (monitorsQuery.data || []).filter((monitor) => !query || [
@@ -96,7 +98,7 @@ export function SchemaDriftPage() {
   );
   const sourceOptions = (sourcesQuery.data || [])
     .filter((source) => ['SOURCE', 'BOTH'].includes(String(source.role || '').toUpperCase()))
-    .map((source) => ({ value: String(source.id), label: `${source.name} · ${source.kind}` }));
+    .map((source) => ({ value: String(source.id), label: `${source.name} / ${source.kind}` }));
   const schemaOptions = (schemasQuery.data || [])
     .map((schema) => String(schema.schema || schema.name || '').trim())
     .filter(Boolean)
@@ -180,15 +182,18 @@ export function SchemaDriftPage() {
   };
 
   return (
-    <main className={classes.page}>
+    <main className={`forge-page ${classes.page}`}>
       <header className={classes.pageHeader}>
-        <div>
-          <Group gap="xs" mb={4}>
-            <IconArrowsDiff size={24} color="var(--mantine-primary-color-filled)" />
-            <Title order={1}>Schema Drift</Title>
-          </Group>
-          <Text c="dimmed">Monitor structural changes across every table in a selected database schema.</Text>
-        </div>
+        <Group gap="sm" wrap="nowrap" align="flex-start">
+          <span className={classes.pageMark}><IconArrowsDiff size={21} /></span>
+          <div>
+            <Group gap="sm" align="center">
+              <Title order={1} size="h2">Schema Drift</Title>
+              <span className={classes.lifecycle}>Baseline / Compare / Govern</span>
+            </Group>
+            <Text c="dimmed" size="sm">Detect structural changes before they break masking, subsetting, or delivery.</Text>
+          </div>
+        </Group>
         <Group gap="xs">
           <Tooltip label="Refresh retained state">
             <ActionIcon variant="light" size="lg" aria-label="Refresh schema monitors" onClick={() => void refresh()}>
@@ -200,7 +205,7 @@ export function SchemaDriftPage() {
       </header>
 
       <div className={classes.workspace}>
-        <Paper withBorder className={classes.rail}>
+        <Paper className={`forge-card ${classes.rail}`} p={0}>
           <Stack gap="sm" p="sm">
             <Group justify="space-between">
               <Text fw={800}>Monitored schemas</Text>
@@ -243,7 +248,7 @@ export function SchemaDriftPage() {
         <section className={classes.main}>
           {selected ? (
             <Stack gap="md">
-              <Paper withBorder p="md">
+              <Paper className={`forge-card ${classes.selectedHeader}`} p="md">
                 <div className={classes.monitorHeader}>
                   <div>
                     <Group gap="xs">
@@ -252,7 +257,7 @@ export function SchemaDriftPage() {
                       <StatusPill value={monitorQuery.data?.status || selected.report?.status} />
                     </Group>
                     <Text size="sm" c="dimmed" mt={4}>
-                      {selected.dataSourceName} · {selected.engine} · {selected.schemaName}
+                      {selected.dataSourceName} / {selected.engine} / {selected.schemaName}
                     </Text>
                     {selected.description ? <Text size="sm" mt={6}>{selected.description}</Text> : null}
                   </div>
@@ -276,9 +281,15 @@ export function SchemaDriftPage() {
                     ) : null}
                   </Group>
                 </div>
+                <div className={classes.monitorFacts}>
+                  <div><span>Baseline</span><strong>{selectedReport?.baseline ? `v${selectedReport.baseline.version}` : 'Required'}</strong></div>
+                  <div><span>Changes</span><strong>{issueCount}</strong></div>
+                  <div><span>Blocking</span><strong className={selectedReport?.blockingCount ? classes.blocking : undefined}>{selectedReport?.blockingCount || 0}</strong></div>
+                  <div><span>Last checked</span><strong>{shortDate(selectedReport?.checkedAt)}</strong></div>
+                </div>
               </Paper>
 
-              {monitorQuery.isLoading ? <Paper withBorder p="xl"><Group justify="center"><Loader size="sm" /><Text c="dimmed">Loading retained evidence...</Text></Group></Paper> : null}
+              {monitorQuery.isLoading ? <Paper className="forge-card" p="xl"><Group justify="center"><Loader size="sm" /><Text c="dimmed">Loading retained evidence...</Text></Group></Paper> : null}
               {monitorQuery.isError ? <Alert color="red" title="Could not load schema monitor">{monitorQuery.error.message}</Alert> : null}
               {monitorQuery.data ? (
                 <SchemaDriftWorkspace
@@ -291,7 +302,7 @@ export function SchemaDriftPage() {
               ) : null}
             </Stack>
           ) : (
-            <Paper withBorder className={classes.empty}>
+            <Paper className={`forge-card ${classes.empty}`}>
               <Stack align="center" gap="xs" maw={430}>
                 <IconArrowsDiff size={42} color="var(--mantine-color-dimmed)" />
                 <Title order={2} size="h3">Monitor a database schema</Title>
@@ -388,4 +399,11 @@ function csvCell(value: unknown) {
 
 function fileName(value: string) {
   return value.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'schema-monitor';
+}
+
+function shortDate(value?: string | null) {
+  if (!value) return 'Not checked';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 }

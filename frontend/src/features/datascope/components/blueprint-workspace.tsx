@@ -121,11 +121,19 @@ export function SelectedBlueprintWorkspace({
 
   const includedProfiles = profiles.filter(isProfileIncluded);
   const includedCount = includedProfiles.length;
-  const hasRelationalScope = Boolean(blueprint.dataSourceId);
-  const hasMainframeScope = String(blueprint.scopeKind || 'RELATIONAL').toUpperCase() !== 'RELATIONAL';
-  const relationalReady = hasRelationalScope && includedCount > 0 && Boolean(blueprint.driverTable);
+  const scopeKind = String(blueprint.scopeKind || 'RELATIONAL').toUpperCase();
+  const hasRelationalScope = scopeKind !== 'MAINFRAME';
+  const hasMainframeScope = scopeKind !== 'RELATIONAL';
+  const relationalReady = hasRelationalScope
+    && Boolean(blueprint.dataSourceId)
+    && includedCount > 0
+    && Boolean(blueprint.driverTable);
   const mainframeReady = mainframeAssets.some((asset) => asset.enabled !== false);
-  const profileReady = relationalReady || mainframeReady;
+  const profileReady = scopeKind === 'HYBRID'
+    ? relationalReady && mainframeReady
+    : scopeKind === 'MAINFRAME'
+      ? mainframeReady
+      : relationalReady;
   const piiGapCount = piiCoverageCount(piiCoverage, 'unmasked');
   const driftCount = drift?.issues?.length || (drift?.missingTables?.length || 0) + (drift?.missingColumns?.length || 0) + (drift?.changedColumns?.length || 0);
   const guardrailIssueCount = piiGapCount + driftCount;
@@ -225,7 +233,7 @@ export function SelectedBlueprintWorkspace({
               <Title order={2} size="h3">{blueprint.name}</Title>
               <StatusPill value={profileReady ? 'READY' : 'DRAFT'} />
             </Group>
-            <Text c="dimmed" size="sm">{blueprint.description || 'Governed relational and mainframe test-data definition.'}</Text>
+            <Text c="dimmed" size="sm">{blueprint.description || (scopeKind === 'MAINFRAME' ? 'Governed copybook-driven mainframe file definition.' : scopeKind === 'HYBRID' ? 'Governed relational and mainframe test-data definition.' : 'Governed relational subset and provisioning definition.')}</Text>
           </div>
         </Group>
         <Group gap={6} className="datascope-blueprint-header-actions">
@@ -252,37 +260,50 @@ export function SelectedBlueprintWorkspace({
         </Group>
 
         <div className="datascope-workflow-grid">
-          <button type="button" className="datascope-workflow-action" disabled={!hasRelationalScope} onClick={() => setWorkspaceView('profiles')}>
+          {hasRelationalScope ? <button type="button" className="datascope-workflow-action" onClick={() => setWorkspaceView('profiles')}>
             <span className="datascope-workflow-icon" data-step="1"><IconTable size={18} /></span>
-            <span className="datascope-workflow-copy"><strong>Table profile &amp; map</strong><small>{!hasRelationalScope ? 'File-only scope has no relational catalog' : includedCount ? `${includedCount} included table${includedCount === 1 ? '' : 's'} · driver ${blueprint.driverTable || 'not selected'}` : 'Choose source tables, mappings, filters, and driver'}</small></span>
-            <Badge size="xs" variant="light" color={!hasRelationalScope ? 'gray' : relationalReady ? 'green' : 'yellow'}>{!hasRelationalScope ? 'Not applicable' : relationalReady ? 'Saved' : 'Configure'}</Badge>
-            <span className="datascope-workflow-affordance">{hasRelationalScope ? <IconEdit size={13} /> : <IconLock size={13} />} {hasRelationalScope ? (canManage ? 'Edit' : 'View') : 'Locked'}</span>
-          </button>
-          <button type="button" className="datascope-workflow-action" onClick={() => setWorkspaceView('mainframe')}>
-            <span className="datascope-workflow-icon" data-step="2"><IconFileText size={18} /></span>
-            <span className="datascope-workflow-copy"><strong>Mainframe files</strong><small>{!hasMainframeScope ? 'Add a file asset to promote this scope to HYBRID' : mainframeAssets.length ? `${mainframeAssets.length} file asset${mainframeAssets.length === 1 ? '' : 's'} · ${mainframeAssets.filter((asset) => asset.keyFieldPaths).length} with file PK` : 'Attach files, copybooks, file keys, and targets'}</small></span>
-            <Badge size="xs" variant="light" color={mainframeReady ? 'green' : 'gray'}>{mainframeReady ? 'Configured' : hasMainframeScope ? 'Configure' : 'Optional'}</Badge>
+            <span className="datascope-workflow-copy"><strong>Table profile &amp; map</strong><small>{includedCount ? `${includedCount} included table${includedCount === 1 ? '' : 's'} · driver ${blueprint.driverTable || 'not selected'}` : 'Choose source tables, mappings, filters, and driver'}</small></span>
+            <Badge size="xs" variant="light" color={relationalReady ? 'green' : 'yellow'}>{relationalReady ? 'Saved' : 'Configure'}</Badge>
             <span className="datascope-workflow-affordance"><IconEdit size={13} /> {canManage ? 'Edit' : 'View'}</span>
-          </button>
-          <button type="button" className="datascope-workflow-action" disabled={!includedCount} onClick={() => setWorkspaceView('relationships')}>
+          </button> : null}
+          {hasMainframeScope ? <button type="button" className="datascope-workflow-action" onClick={() => setWorkspaceView('mainframe')}>
+            <span className="datascope-workflow-icon" data-step={hasRelationalScope ? '2' : '1'}><IconFileText size={18} /></span>
+            <span className="datascope-workflow-copy"><strong>Mainframe files</strong><small>{mainframeAssets.length ? `${mainframeAssets.length} file asset${mainframeAssets.length === 1 ? '' : 's'} · ${mainframeAssets.filter((asset) => asset.keyFieldPaths).length} with file PK` : 'Attach files, copybooks, file keys, and targets'}</small></span>
+            <Badge size="xs" variant="light" color={mainframeReady ? 'green' : 'yellow'}>{mainframeReady ? 'Configured' : 'Configure'}</Badge>
+            <span className="datascope-workflow-affordance"><IconEdit size={13} /> {canManage ? 'Edit' : 'View'}</span>
+          </button> : null}
+          {hasRelationalScope ? <button type="button" className="datascope-workflow-action" disabled={!includedCount} onClick={() => setWorkspaceView('relationships')}>
             <span className="datascope-workflow-icon" data-step="2"><IconRoute size={18} /></span>
             <span className="datascope-workflow-copy"><strong>Relationships</strong><small>{includedCount ? `FK traversal, custom keys · parents ${blueprint.globalQ1 === false ? 'off' : 'on'} · children ${blueprint.globalQ2 === false ? 'off' : 'on'}` : 'Add profile tables first'}</small></span>
             <Badge size="xs" variant="light" color={includedCount ? 'blue' : 'gray'}>{includedCount ? 'Review' : 'Locked'}</Badge>
             <span className="datascope-workflow-affordance">{includedCount ? <IconEdit size={13} /> : <IconLock size={13} />}{includedCount ? (canManage ? ' Edit' : ' View') : ' Locked'}</span>
-          </button>
-          <button type="button" className="datascope-workflow-action" disabled={!hasRelationalScope || !includedCount} onClick={() => setWorkspaceView('guardrails')}>
+          </button> : null}
+          {hasRelationalScope ? <button type="button" className="datascope-workflow-action" disabled={!includedCount} onClick={() => setWorkspaceView('guardrails')}>
             <span className="datascope-workflow-icon" data-step="3"><IconShieldCheck size={18} /></span>
-            <span className="datascope-workflow-copy"><strong>Relational guardrails</strong><small>{!hasRelationalScope ? 'File field governance is configured under Mainframe files' : isGuardrailsLoading ? 'Checking PII coverage and schema drift' : guardrailIssueCount ? `${piiGapCount} PII gap${piiGapCount === 1 ? '' : 's'} · ${driftCount} drift issue${driftCount === 1 ? '' : 's'}` : 'PII coverage and schema drift are clear'}</small></span>
+            <span className="datascope-workflow-copy"><strong>Relational guardrails</strong><small>{isGuardrailsLoading ? 'Checking PII coverage and schema drift' : guardrailIssueCount ? `${piiGapCount} PII gap${piiGapCount === 1 ? '' : 's'} · ${driftCount} drift issue${driftCount === 1 ? '' : 's'}` : 'PII coverage and schema drift are clear'}</small></span>
             <Badge size="xs" variant="light" color={!includedCount ? 'gray' : guardrailIssueCount ? 'yellow' : 'green'}>{!includedCount ? 'Locked' : guardrailIssueCount ? 'Review' : 'Clear'}</Badge>
             <span className="datascope-workflow-affordance">{includedCount ? <IconShieldCheck size={13} /> : <IconLock size={13} />}{includedCount ? ' Review' : ' Locked'}</span>
-          </button>
-          <button type="button" className="datascope-workflow-action" disabled={!relationalReady} onClick={() => openRunWorkspace('build')}>
+          </button> : null}
+          {hasRelationalScope ? <button type="button" className="datascope-workflow-action" disabled={!relationalReady} onClick={() => openRunWorkspace('build')}>
             <span className="datascope-workflow-icon" data-step="4"><IconPlayerPlay size={18} /></span>
             <span className="datascope-workflow-copy"><strong>Relational preview &amp; provision</strong><small>{relationalReady ? `${target} · preview closure, save job, or launch` : 'Save a driver and included tables first'}</small></span>
             <Badge size="xs" variant="light" color={relationalReady ? 'blue' : 'gray'}>{relationalReady ? 'Ready' : 'Locked'}</Badge>
             <span className="datascope-workflow-affordance">{relationalReady ? <IconPlayerPlay size={13} /> : <IconLock size={13} />}{relationalReady ? ' Open' : ' Locked'}</span>
-          </button>
+          </button> : null}
         </div>
+
+        {scopeKind === 'RELATIONAL' && canManage ? (
+          <Button
+            className="datascope-mainframe-extension"
+            size="compact-xs"
+            variant="subtle"
+            color="gray"
+            leftSection={<IconFileText size={14} />}
+            onClick={() => setWorkspaceView('mainframe')}
+          >
+            Add an optional mainframe file scope
+          </Button>
+        ) : null}
 
         <div className="datascope-workflow-summary" aria-label="Current DataScope blueprint summary">
           <div><span>Sources</span><strong>{blueprint.dataSourceId ? sourceName(blueprint.dataSourceId, dataSources) : `${mainframeAssets.length} mainframe file${mainframeAssets.length === 1 ? '' : 's'}`}</strong><small>{blueprint.schemaName || (mainframeAssets.length ? 'Copybook-driven' : 'Not configured')}</small></div>
