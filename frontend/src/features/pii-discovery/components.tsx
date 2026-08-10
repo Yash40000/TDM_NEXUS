@@ -54,8 +54,139 @@ import {
   shortParamLabel,
   statusTone
 } from './utils';
-import { defaultMaskParamsForMap } from '@/features/masking/utils';
+import {
+  defaultMaskParamsForMap,
+  functionCategory,
+  functionSummary,
+  maskParamLabel
+} from '@/features/masking/utils';
 import { isLookupOptionsFunction, LookupOptionsBuilder } from '@/features/masking/components';
+
+function MaskingFunctionPicker({
+  functions,
+  dataType,
+  piiType,
+  value,
+  onChange
+}: {
+  functions: string[];
+  dataType?: string | null;
+  piiType?: string | null;
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  const [opened, setOpened] = useState(false);
+  const [search, setSearch] = useState('');
+  const [category, setCategory] = useState('ALL');
+  const options = useMemo(
+    () => compatibleFunctions(functions, dataType, value),
+    [dataType, functions, value]
+  );
+  const names = useMemo(() => options.map((option) => option.value), [options]);
+  const categories = useMemo(
+    () => ['ALL', ...Array.from(new Set(names.map(functionCategory))).sort()],
+    [names]
+  );
+  const visibleFunctions = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    return names.filter((name) => {
+      const inCategory = category === 'ALL' || functionCategory(name) === category;
+      const matches = !query || `${name} ${functionCategory(name)} ${functionSummary(name)}`.toLowerCase().includes(query);
+      return inCategory && matches;
+    });
+  }, [category, names, search]);
+
+  const selectFunction = (name: string) => {
+    onChange(name);
+    setOpened(false);
+  };
+
+  return <>
+    <Stack gap={5}>
+      <Text size="sm" fw={500}>Masking function</Text>
+      <Group gap="xs" wrap="nowrap" align="flex-start">
+        <Select
+          aria-label="Masking function"
+          data={options}
+          value={value || null}
+          searchable
+          onChange={(next) => { if (next) onChange(next); }}
+          style={{ flex: 1 }}
+        />
+        <Button
+          variant="light"
+          leftSection={<IconShieldSearch size={16} />}
+          onClick={() => setOpened(true)}
+        >
+          Browse library
+        </Button>
+      </Group>
+      {value ? <Text size="xs" c="dimmed">{functionSummary(value)}</Text> : null}
+    </Stack>
+
+    <Modal
+      opened={opened}
+      onClose={() => setOpened(false)}
+      title="Choose from the masking library"
+      size="xl"
+      centered
+      zIndex={520}
+      styles={{ content: { maxHeight: '88vh' }, body: { overflowY: 'auto' } }}
+    >
+      <Group gap="sm" align="end" wrap="nowrap" className="masking-catalog-filters">
+        <TextInput
+          label="Search functions"
+          leftSection={<IconSearch size={15} />}
+          placeholder="Name, category, or behavior"
+          value={search}
+          onChange={(event) => setSearch(event.currentTarget?.value || '')}
+          style={{ flex: 1 }}
+        />
+        <Select
+          label="Category"
+          data={categories.map((item) => ({ value: item, label: item === 'ALL' ? 'All categories' : item }))}
+          value={category}
+          onChange={(next) => setCategory(next || 'ALL')}
+          allowDeselect={false}
+          w={190}
+        />
+        <Badge variant="light" mb={9}>{visibleFunctions.length} compatible</Badge>
+      </Group>
+      <Text size="xs" c="dimmed" mt="sm">
+        Compatible with {dataType || 'this column type'}{piiType ? ` and the ${piiType} classification` : ''}.
+      </Text>
+      <div className="masking-function-grid">
+        {visibleFunctions.map((name) => {
+          const active = name === value;
+          return <button
+            key={name}
+            type="button"
+            className={`masking-function-card ${active ? 'is-active' : ''}`}
+            onClick={() => selectFunction(name)}
+          >
+            <Group justify="space-between" align="flex-start" gap="sm" wrap="nowrap">
+              <div>
+                <Text fw={780}>{name}</Text>
+                <Text size="xs" c="dimmed">{functionSummary(name)}</Text>
+              </div>
+              <ThemeIcon variant="light" color={active ? 'blue' : 'gray'} size={30}>
+                <IconShieldSearch size={16} />
+              </ThemeIcon>
+            </Group>
+            <Group gap={6} mt={8}>
+              <Badge variant="light" color="gray">{functionCategory(name)}</Badge>
+              {maskParamLabel(name, 1) ? <Badge variant="light">param1</Badge> : null}
+              {maskParamLabel(name, 2) ? <Badge variant="light">param2</Badge> : null}
+              {!maskParamLabel(name, 1) && !maskParamLabel(name, 2) ? <Badge variant="light" color="gray">no params</Badge> : null}
+              <span className="masking-function-try">{active ? 'Selected' : 'Select'}</span>
+            </Group>
+          </button>;
+        })}
+        {!visibleFunctions.length ? <Text c="dimmed" size="sm">No compatible functions match this search.</Text> : null}
+      </div>
+    </Modal>
+  </>;
+}
 
 export function MetricCard({
   label,
@@ -746,13 +877,12 @@ export function FindingsWorkspaceTable({
           <Text size="sm" fw={700}>{editing.structuredSelector}</Text>
           <Badge mt={6} color="blue" variant="light">{editing.piiType}</Badge>
         </div> : null}
-        <Select
-          label="Masking function"
-          data={compatibleFunctions(functions, editing.row.dataType, editing.fn)}
+        <MaskingFunctionPicker
+          functions={functions}
+          dataType={editing.row.dataType}
+          piiType={editing.piiType}
           value={editing.fn}
-          searchable
           onChange={(value) => {
-            if (!value) return;
             const params = defaultMaskParamsForMap(value, editing.piiType);
             setEditing((current) => current ? { ...current, fn: value, param1: params.param1 || '', param2: params.param2 || '' } : current);
           }}
@@ -947,13 +1077,12 @@ export function ColumnReviewWorkspace({
             setEditing((current) => current ? { ...current, draft: { ...current.draft, piiType, suggestedFunction, suggestedParam1: params.param1 || '', suggestedParam2: params.param2 || '' } } : current);
           }}
         />
-        <Select
-          label="Masking function"
-          data={compatibleFunctions(functions, editing.row.dataType, editing.draft.suggestedFunction)}
+        <MaskingFunctionPicker
+          functions={functions}
+          dataType={editing.row.dataType}
+          piiType={editing.draft.piiType}
           value={editing.draft.suggestedFunction}
-          searchable
           onChange={(value) => {
-            if (!value) return;
             const params = defaultMaskParamsForMap(value, editing.draft.piiType);
             setEditing((current) => current ? { ...current, draft: { ...current.draft, suggestedFunction: value, suggestedParam1: params.param1 || '', suggestedParam2: params.param2 || '' } } : current);
           }}

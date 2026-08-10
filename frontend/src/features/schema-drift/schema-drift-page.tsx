@@ -30,7 +30,8 @@ import {
   IconFileTypeCsv,
   IconPlus,
   IconRefresh,
-  IconTrash
+  IconTrash,
+  IconX
 } from '@tabler/icons-react';
 
 import { StatusPill } from '@/components/status-pill';
@@ -50,6 +51,7 @@ export function SchemaDriftPage() {
   const { can } = usePermissions();
   const canManage = can('datascope.manage');
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [search, setSearch] = useState('');
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -73,18 +75,13 @@ export function SchemaDriftPage() {
 
   useEffect(() => {
     const monitors = monitorsQuery.data || [];
-    if (!monitors.length) {
+    if (selectedId !== null && !monitors.some((monitor) => monitor.id === selectedId)) {
       setSelectedId(null);
-      return;
-    }
-    if (selectedId === null || !monitors.some((monitor) => monitor.id === selectedId)) {
-      setSelectedId(monitors[0].id);
+      setWorkspaceOpen(false);
     }
   }, [monitorsQuery.data, selectedId]);
 
   const selected = (monitorsQuery.data || []).find((monitor) => monitor.id === selectedId) || null;
-  const selectedReport = monitorQuery.data || selected?.report;
-  const issueCount = selectedReport?.summary?.issueCount ?? selectedReport?.issues?.length ?? 0;
   const query = search.trim().toLowerCase();
   const filteredMonitors = useMemo(
     () => (monitorsQuery.data || []).filter((monitor) => !query || [
@@ -128,6 +125,7 @@ export function SchemaDriftPage() {
       });
       await queryClient.invalidateQueries({ queryKey: keys.schemaDrift.monitors });
       setSelectedId(created.id);
+      setWorkspaceOpen(true);
       setCreateOpen(false);
       resetCreate();
       notifications.show({
@@ -149,6 +147,7 @@ export function SchemaDriftPage() {
       await apiFetch<void>(`/api/schema-drift/monitors/${selected.id}`, { method: 'DELETE' });
       queryClient.removeQueries({ queryKey: keys.schemaDrift.monitor(selected.id) });
       setSelectedId(null);
+      setWorkspaceOpen(false);
       await queryClient.invalidateQueries({ queryKey: keys.schemaDrift.monitors });
       setDeleteOpen(false);
       notifications.show({ color: 'green', title: 'Monitor deleted', message: 'Its retained baselines and scan evidence were removed.' });
@@ -181,6 +180,11 @@ export function SchemaDriftPage() {
     URL.revokeObjectURL(url);
   };
 
+  const openMonitor = (id: number) => {
+    setSelectedId(id);
+    setWorkspaceOpen(true);
+  };
+
   return (
     <main className={`forge-page ${classes.page}`}>
       <header className={classes.pageHeader}>
@@ -204,115 +208,96 @@ export function SchemaDriftPage() {
         </Group>
       </header>
 
-      <div className={classes.workspace}>
-        <Paper className={`forge-card ${classes.rail}`} p={0}>
-          <Stack gap="sm" p="sm">
-            <Group justify="space-between">
+      <Paper className={`forge-card ${classes.inventory}`} p={0}>
+        <div className={classes.inventoryToolbar}>
+          <div>
+            <Group gap="xs">
               <Text fw={800}>Monitored schemas</Text>
               <Badge variant="light">{monitorsQuery.data?.length || 0}</Badge>
             </Group>
-            <TextInput
-              placeholder="Find source or schema"
-              value={search}
-              onChange={(event) => setSearch(event.currentTarget.value)}
-              spellCheck={false}
-              autoCorrect="off"
-            />
-          </Stack>
-          <Divider />
-          <div className={classes.monitorList}>
-            {monitorsQuery.isLoading ? <Group justify="center" py="xl"><Loader size="sm" /></Group> : null}
-            {filteredMonitors.map((monitor) => (
-              <UnstyledButton
-                key={monitor.id}
-                className={`${classes.monitorButton} ${monitor.id === selectedId ? classes.monitorButtonActive : ''}`}
-                onClick={() => setSelectedId(monitor.id)}
-              >
-                <Group justify="space-between" wrap="nowrap" mb={3}>
-                  <Text fw={750} size="sm" truncate>{monitor.name}</Text>
-                  <StatusPill value={monitor.report?.status} />
-                </Group>
-                <Text size="xs" c="dimmed" truncate>{monitor.dataSourceName}</Text>
-                <Group gap={6} mt={5}>
-                  <Badge size="xs" variant="outline">{monitor.schemaName}</Badge>
-                  <Text size="xs" c="dimmed">{monitor.report?.blockingCount || 0} blocking</Text>
-                </Group>
-              </UnstyledButton>
-            ))}
-            {!monitorsQuery.isLoading && !filteredMonitors.length ? (
-              <Text size="sm" c="dimmed" ta="center" p="lg">{query ? 'No monitors match this filter.' : 'No schemas are monitored yet.'}</Text>
-            ) : null}
+            <Text size="sm" c="dimmed">Open a schema only when you need its comparison, schedule, history, or governance actions.</Text>
           </div>
-        </Paper>
-
-        <section className={classes.main}>
-          {selected ? (
-            <Stack gap="md">
-              <Paper className={`forge-card ${classes.selectedHeader}`} p="md">
-                <div className={classes.monitorHeader}>
-                  <div>
-                    <Group gap="xs">
-                      <IconDatabase size={20} />
-                      <Title order={2} size="h3">{selected.name}</Title>
-                      <StatusPill value={monitorQuery.data?.status || selected.report?.status} />
-                    </Group>
-                    <Text size="sm" c="dimmed" mt={4}>
-                      {selected.dataSourceName} / {selected.engine} / {selected.schemaName}
-                    </Text>
-                    {selected.description ? <Text size="sm" mt={6}>{selected.description}</Text> : null}
-                  </div>
-                  <Group gap="xs">
-                    <Tooltip label="Download JSON evidence">
-                      <ActionIcon variant="default" aria-label="Download JSON evidence" onClick={() => exportEvidence('json')} disabled={!monitorQuery.data}>
-                        <IconFileCode size={18} />
-                      </ActionIcon>
-                    </Tooltip>
-                    <Tooltip label="Download issue CSV">
-                      <ActionIcon variant="default" aria-label="Download issue CSV" onClick={() => exportEvidence('csv')} disabled={!monitorQuery.data}>
-                        <IconFileTypeCsv size={18} />
-                      </ActionIcon>
-                    </Tooltip>
-                    {canManage ? (
-                      <Tooltip label="Delete monitor">
-                        <ActionIcon color="red" variant="subtle" aria-label="Delete monitor" onClick={() => setDeleteOpen(true)}>
-                          <IconTrash size={18} />
-                        </ActionIcon>
-                      </Tooltip>
-                    ) : null}
-                  </Group>
-                </div>
-                <div className={classes.monitorFacts}>
-                  <div><span>Baseline</span><strong>{selectedReport?.baseline ? `v${selectedReport.baseline.version}` : 'Required'}</strong></div>
-                  <div><span>Changes</span><strong>{issueCount}</strong></div>
-                  <div><span>Blocking</span><strong className={selectedReport?.blockingCount ? classes.blocking : undefined}>{selectedReport?.blockingCount || 0}</strong></div>
-                  <div><span>Last checked</span><strong>{shortDate(selectedReport?.checkedAt)}</strong></div>
-                </div>
-              </Paper>
-
-              {monitorQuery.isLoading ? <Paper className="forge-card" p="xl"><Group justify="center"><Loader size="sm" /><Text c="dimmed">Loading retained evidence...</Text></Group></Paper> : null}
-              {monitorQuery.isError ? <Alert color="red" title="Could not load schema monitor">{monitorQuery.error.message}</Alert> : null}
-              {monitorQuery.data ? (
-                <SchemaDriftWorkspace
-                  datasetId={selected.id}
-                  drift={monitorQuery.data}
-                  endpointBase={`/api/schema-drift/monitors/${selected.id}`}
-                  heading="Structural evidence"
-                  description="All live tables, columns, keys, relationships, indexes, defaults, and supported CHECK constraints are compared with the accepted schema baseline."
-                />
-              ) : null}
-            </Stack>
-          ) : (
-            <Paper className={`forge-card ${classes.empty}`}>
+          <TextInput
+            placeholder="Find monitor, source, engine, or schema"
+            value={search}
+            onChange={(event) => setSearch(event.currentTarget.value)}
+            spellCheck={false}
+            autoCorrect="off"
+            className={classes.inventorySearch}
+          />
+        </div>
+        <div className={classes.inventoryHead} aria-hidden="true">
+          <span>Monitor</span><span>Connection</span><span>Schema</span><span>Baseline</span><span>Changes</span><span>Status</span><span />
+        </div>
+        <div className={classes.monitorList}>
+          {monitorsQuery.isLoading ? <Group justify="center" py="xl"><Loader size="sm" /><Text c="dimmed">Loading schema monitors...</Text></Group> : null}
+          {filteredMonitors.map((monitor) => {
+            const report = monitor.report;
+            const changes = report?.summary?.issueCount ?? report?.issues?.length ?? 0;
+            return <UnstyledButton key={monitor.id} className={classes.monitorRow} onClick={() => openMonitor(monitor.id)}>
+              <div className={classes.monitorIdentity}>
+                <Text fw={760} size="sm" truncate>{monitor.name}</Text>
+                <Text size="xs" c="dimmed" truncate>{monitor.description || 'Schema structure monitor'}</Text>
+              </div>
+              <div><Text size="sm" fw={650} truncate>{monitor.dataSourceName}</Text><Text size="xs" c="dimmed">{monitor.engine}</Text></div>
+              <Text size="sm" fw={650} truncate>{monitor.schemaName}</Text>
+              <Text size="sm" fw={700}>{report?.baseline ? `v${report.baseline.version}` : 'Required'}</Text>
+              <div><Text size="sm" fw={700}>{changes}</Text><Text size="xs" c={report?.blockingCount ? 'red' : 'dimmed'}>{report?.blockingCount || 0} blocking</Text></div>
+              <div><StatusPill value={report?.status} /><Text size="xs" c="dimmed" mt={3}>{shortDate(report?.checkedAt)}</Text></div>
+              <Text size="sm" fw={750} c="blue" ta="right">Open workspace</Text>
+            </UnstyledButton>;
+          })}
+          {!monitorsQuery.isLoading && !filteredMonitors.length ? (
+            <div className={classes.empty}>
               <Stack align="center" gap="xs" maw={430}>
-                <IconArrowsDiff size={42} color="var(--mantine-color-dimmed)" />
-                <Title order={2} size="h3">Monitor a database schema</Title>
-                <Text c="dimmed">Create a monitor, capture the intended structure once, then scan manually or on a schedule.</Text>
-                {canManage ? <Button mt="sm" leftSection={<IconPlus size={17} />} onClick={() => setCreateOpen(true)}>New monitor</Button> : null}
+                <IconArrowsDiff size={38} color="var(--mantine-color-dimmed)" />
+                <Title order={2} size="h3">{query ? 'No matching monitors' : 'Monitor a database schema'}</Title>
+                <Text c="dimmed">{query ? 'Clear the filter or search another source or schema.' : 'Create a monitor, capture the intended structure once, then scan manually or on a schedule.'}</Text>
+                {!query && canManage ? <Button mt="sm" leftSection={<IconPlus size={17} />} onClick={() => setCreateOpen(true)}>New monitor</Button> : null}
               </Stack>
-            </Paper>
-          )}
-        </section>
-      </div>
+            </div>
+          ) : null}
+        </div>
+      </Paper>
+
+      <Modal
+        opened={workspaceOpen && Boolean(selected)}
+        onClose={() => setWorkspaceOpen(false)}
+        fullScreen
+        withCloseButton={false}
+        padding={0}
+        zIndex={360}
+        classNames={{ content: classes.workspaceModal, body: classes.workspaceModalBody }}
+      >
+        {selected ? <div className={classes.workspaceShell}>
+          <header className={classes.workspaceHeader}>
+            <Group gap="sm" wrap="nowrap" className={classes.workspaceTitle}>
+              <span className={classes.pageMark}><IconDatabase size={20} /></span>
+              <div>
+                <Group gap="xs"><Title order={2} size="h3">{selected.name}</Title><StatusPill value={monitorQuery.data?.status || selected.report?.status} /></Group>
+                <Text size="sm" c="dimmed">{selected.dataSourceName} / {selected.engine} / {selected.schemaName}</Text>
+              </div>
+            </Group>
+            <Group gap="xs" wrap="nowrap">
+              <Tooltip label="Download JSON evidence"><ActionIcon variant="default" aria-label="Download JSON evidence" onClick={() => exportEvidence('json')} disabled={!monitorQuery.data}><IconFileCode size={18} /></ActionIcon></Tooltip>
+              <Tooltip label="Download issue CSV"><ActionIcon variant="default" aria-label="Download issue CSV" onClick={() => exportEvidence('csv')} disabled={!monitorQuery.data}><IconFileTypeCsv size={18} /></ActionIcon></Tooltip>
+              {canManage ? <Tooltip label="Delete monitor"><ActionIcon color="red" variant="subtle" aria-label="Delete monitor" onClick={() => setDeleteOpen(true)}><IconTrash size={18} /></ActionIcon></Tooltip> : null}
+              <Tooltip label="Close workspace"><ActionIcon variant="subtle" color="gray" size="lg" aria-label="Close schema drift workspace" onClick={() => setWorkspaceOpen(false)}><IconX size={20} /></ActionIcon></Tooltip>
+            </Group>
+          </header>
+          <div className={classes.workspaceBody}>
+            {monitorQuery.isLoading ? <Paper className="forge-card" p="xl"><Group justify="center"><Loader size="sm" /><Text c="dimmed">Loading retained evidence...</Text></Group></Paper> : null}
+            {monitorQuery.isError ? <Alert color="red" title="Could not load schema monitor">{monitorQuery.error.message}</Alert> : null}
+            {monitorQuery.data ? <SchemaDriftWorkspace
+              datasetId={selected.id}
+              drift={monitorQuery.data}
+              endpointBase={`/api/schema-drift/monitors/${selected.id}`}
+              heading="Structural evidence"
+              description="Compare live tables, columns, keys, relationships, indexes, defaults, and supported CHECK constraints with the accepted baseline."
+            /> : null}
+          </div>
+        </div> : null}
+      </Modal>
 
       <Drawer opened={createOpen} onClose={() => { setCreateOpen(false); resetCreate(); }} title="New schema monitor" position="right" size="md">
         <Stack gap="md">
