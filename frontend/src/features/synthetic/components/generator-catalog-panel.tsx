@@ -85,12 +85,16 @@ const FALLBACK_DETAILS: Record<string, Partial<CatalogItem>> = {
   },
   PHONE: {
     category: 'Person',
-    description: 'Synthetic phone number.',
+    description: 'Deterministic US phone from the reserved fictional 555-0100 through 555-0199 range.',
+    param1: 'area code or RANDOM',
+    param2: 'NATIONAL | E164 | DIGITS | DASHED',
     example: '(415) 555-0184'
   },
   PHONE_US: {
     category: 'Person',
-    description: 'US formatted synthetic phone number.',
+    description: 'Compatibility alias for the privacy-safe PHONE generator.',
+    param1: 'area code or RANDOM',
+    param2: 'NATIONAL | E164 | DIGITS | DASHED',
     example: '(415) 555-0184'
   },
   SSN: {

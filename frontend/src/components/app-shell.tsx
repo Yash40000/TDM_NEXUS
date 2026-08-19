@@ -50,6 +50,7 @@ import {
   IconCode,
   IconArrowsExchange,
   IconArrowsDiff,
+  IconGitMerge,
   IconRobot,
   IconFileTextShield,
   IconServerCog,
@@ -106,6 +107,7 @@ const navigationGroups: NavigationGroup[] = [
       { label: 'Data Sources', href: '/datasources', icon: IconPlugConnected, permission: requireAll('datasource.read') },
       { label: 'Data Explorer', href: '/data-explorer', icon: IconTable, permission: requireAll('query.run') },
       { label: 'Data Topology', href: '/topology', icon: IconTopologyComplex, permission: requireAll('topology.read') },
+      { label: 'Entity Architecture', href: '/entity-architecture', icon: IconGitMerge, permission: requireAll('datascope.read') },
       { label: 'Business Entities', href: '/business-entities', icon: IconId, permission: requireAll('datascope.read') },
       { label: 'Forge Data Store', href: '/intelligence-store', icon: IconDatabaseSearch, permission: requireAll('assistant.use') }
     ]
@@ -486,6 +488,7 @@ function sectionForPath(pathname: string) {
   if (pathname.startsWith('/datasources')) return 'datasources';
   if (pathname.startsWith('/data-explorer')) return 'datasources';
   if (pathname.startsWith('/topology')) return 'mapping';
+  if (pathname.startsWith('/entity-architecture')) return 'business';
   if (pathname.startsWith('/intelligence-store')) return 'mapping';
   if (pathname.startsWith('/pii-discovery')) return 'pii';
   if (pathname.startsWith('/masking')) return 'masking';

@@ -375,6 +375,7 @@ export type DataColumn = {
   column: string;
   type?: string | null;
   size?: number | null;
+  scale?: number | null;
   nullable?: boolean;
 };
 

@@ -20,10 +20,80 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 class BusinessEntityServiceTest {
+
+    @Test
+    void createsCrossApplicationArchitectureAtomically() {
+        BusinessEntityDefinitionRepository defs = mock(BusinessEntityDefinitionRepository.class);
+        BusinessEntityMemberRepository members = mock(BusinessEntityMemberRepository.class);
+        DataSetDefinitionRepository datasets = mock(DataSetDefinitionRepository.class);
+        DataSetService dataSetService = mock(DataSetService.class);
+        DataSourceRepository dataSources = mock(DataSourceRepository.class);
+        AuditService audit = mock(AuditService.class);
+        AtomicReference<BusinessEntityDefinitionEntity> savedDef = new AtomicReference<>();
+        AtomicReference<List<BusinessEntityMemberEntity>> savedMembers = new AtomicReference<>(List.of());
+
+        DataSourceEntity core = source(10L, "Core Banking");
+        when(dataSources.findById(10L)).thenReturn(Optional.of(core));
+        when(dataSources.findAllById(any())).thenReturn(List.of(core));
+        when(defs.findByName(any())).thenReturn(Optional.empty());
+        when(defs.findById(1L)).thenAnswer(invocation -> Optional.ofNullable(savedDef.get()));
+        when(defs.save(any())).thenAnswer(invocation -> {
+            BusinessEntityDefinitionEntity entity = invocation.getArgument(0);
+            if (entity.getId() == null) ReflectionTestUtils.setField(entity, "id", 1L);
+            savedDef.set(entity);
+            return entity;
+        });
+        when(members.findByEntityIdOrderByOrdinalNoAscIdAsc(1L)).thenAnswer(invocation -> savedMembers.get());
+        when(members.saveAll(any())).thenAnswer(invocation -> {
+            List<BusinessEntityMemberEntity> rows = new ArrayList<>(invocation.getArgument(0));
+            savedMembers.set(rows);
+            return rows;
+        });
+
+        BusinessEntityMemberEntity customer = architectureMember("core_customers", 10L, "CORE", "CUSTOMERS", "CUSTOMER_ID");
+        BusinessEntityMemberEntity cardholder = architectureMember("cards_cardholders", 10L, "CARDS", "CARDHOLDERS", "CIF_ID");
+        cardholder.setJoinToRole("core_customers");
+        cardholder.setRelationshipJson("{\"source\":\"ENTITY_CROSSWALK\"}");
+        cardholder.setFieldRulesJson("[{\"column\":\"CIF_ID\",\"maskFunction\":\"FORMAT_PRESERVE\"}]");
+
+        BusinessEntityService service = new BusinessEntityService(defs, members, datasets, dataSetService, dataSources,
+                audit, new OwnershipGuard(audit));
+        BusinessEntityService.BusinessEntityDetail detail = service.createArchitecture(
+                new BusinessEntityService.ArchitectureCreateRequest("Customer ecosystem", "Cross-app customer", "Banking",
+                        "CUSTOMERS", "CUSTOMER_ID", List.of(customer, cardholder)));
+
+        assertEquals("Customer ecosystem", detail.entity().getName());
+        assertEquals("CUSTOMERS", detail.entity().getRootTable());
+        assertEquals(2, detail.members().size());
+        assertEquals("core_customers", detail.members().get(1).getJoinToRole());
+        assertEquals(cardholder.getFieldRulesJson(), detail.members().get(1).getFieldRulesJson());
+        verify(audit).log(any(), eq("BUSINESS_ENTITY_ARCHITECTURE_CREATE"),
+                contains("2 application scopes on 1 data sources"));
+    }
+
+    @Test
+    void rejectsArchitectureThatHasOnlyOneApplicationScope() {
+        BusinessEntityDefinitionRepository defs = mock(BusinessEntityDefinitionRepository.class);
+        BusinessEntityMemberRepository members = mock(BusinessEntityMemberRepository.class);
+        DataSetDefinitionRepository datasets = mock(DataSetDefinitionRepository.class);
+        DataSetService dataSetService = mock(DataSetService.class);
+        DataSourceRepository dataSources = mock(DataSourceRepository.class);
+        AuditService audit = mock(AuditService.class);
+        BusinessEntityService service = new BusinessEntityService(defs, members, datasets, dataSetService, dataSources,
+                audit, new OwnershipGuard(audit));
+        BusinessEntityMemberEntity customer = architectureMember("core_customers", 10L, "CORE", "CUSTOMERS", "CUSTOMER_ID");
+
+        assertThrows(RuntimeException.class, () -> service.createArchitecture(
+                new BusinessEntityService.ArchitectureCreateRequest("Customer ecosystem", null, "Banking",
+                        "CUSTOMERS", "CUSTOMER_ID", List.of(customer))));
+        verify(defs, never()).save(any());
+        verify(members, never()).saveAll(any());
+    }
 
     @Test
     void createsBusinessEntityFromDataScopeProfiles() {
@@ -115,5 +185,19 @@ class BusinessEntityServiceTest {
         source.setName(name);
         source.setVisibility(OwnershipGuard.SHARED);
         return source;
+    }
+
+    private static BusinessEntityMemberEntity architectureMember(String role, Long sourceId, String schema,
+                                                                  String table, String keyColumn) {
+        BusinessEntityMemberEntity member = new BusinessEntityMemberEntity();
+        member.setLogicalRole(role);
+        member.setSystemName(role.split("_")[0]);
+        member.setDataSourceId(sourceId);
+        member.setSchemaName(schema);
+        member.setTableName(table);
+        member.setKeyColumns(keyColumn);
+        member.setIncludeInSubset(true);
+        member.setIncludeInSynthetic(true);
+        return member;
     }
 }

@@ -301,7 +301,7 @@ class MaskingEngineTest {
     @Test void phoneKeepsCountryCode() {
         String m = engine.mask(MaskFunction.PHONE, "phone", "+1 (415) 555-0182", null, null, ctx);
         assertTrue(m.startsWith("+1 ("));
-        assertTrue(m.matches("\\+1 \\(\\d{3}\\) \\d{3}-\\d{4}"));
+        assertTrue(m.matches("\\+1 \\([2-9]\\d{2}\\) 555-01\\d{2}"), m);
     }
 
     @Test void phoneSupportsMaskingModes() {
@@ -309,7 +309,22 @@ class MaskingEngineTest {
         assertEquals("+* (***) ***-****", engine.mask(MaskFunction.PHONE, "phone", "+1 (415) 555-0182", "REDACT", null, ctx));
         String area = engine.mask(MaskFunction.PHONE, "phone", "+1 (415) 555-0182", "PRESERVE_AREA", null, ctx);
         assertTrue(area.startsWith("+1 (415)"));
+        assertTrue(area.matches("\\+1 \\(415\\) 555-01\\d{2}"), area);
         assertNotEquals("+1 (415) 555-0182", area);
+    }
+
+    @Test void phoneMasksCompactE164AndNormalizesEquivalentNanpValues() {
+        String compact = engine.mask(MaskFunction.PHONE, "phone", "+14155550182", null, null, ctx);
+        assertTrue(compact.matches("\\+1[2-9]\\d{2}55501\\d{2}"), compact);
+        assertNotEquals("+14155550182", compact);
+
+        String formatted = engine.mask(MaskFunction.PHONE, "phone", "+1 (415) 555-0182", null, null, ctx);
+        String national = engine.mask(MaskFunction.PHONE, "phone", "4155550182", null, null, ctx);
+        assertEquals(formatted.replaceAll("\\D", "").substring(1), national.replaceAll("\\D", ""));
+
+        String uk = engine.mask(MaskFunction.PHONE, "phone", "+442071838750", null, null, ctx);
+        assertTrue(uk.startsWith("+44"), uk);
+        assertNotEquals("+442071838750", uk);
     }
 
     @Test void characterMappingAndRedactionPreserveRequestedShape() {

@@ -1,6 +1,7 @@
 package io.forgetdm.core.synth;
 
 import io.forgetdm.core.util.Luhn;
+import io.forgetdm.core.util.PhoneNumbers;
 import io.forgetdm.core.util.SeedLists;
 
 import java.nio.charset.StandardCharsets;
@@ -38,7 +39,8 @@ public final class Generators {
             spec("FULL_NAME_BY_LOCALE", "Person", "Locale-aware full name. param1 locale US|IN|UK|GLOBAL; param2 gender M|F|ANY.", "locale", "gender", "Diya Sharma"),
             spec("USERNAME", "Person", "Lowercase username from expanded name parts and row number.", "locale", "gender", "m.patel42"),
             spec("EMAIL", "Person", "Safe synthetic email using expanded name parts and reserved/test seed domains.", "locale", "gender", "maya.patel42@example.test"),
-            spec("PHONE_US", "Person", "US formatted phone number.", "", "", "(415) 555-0184"),
+            spec("PHONE", "Person", "Deterministic, privacy-safe US phone in the reserved fictional range.", "area code or RANDOM", "NATIONAL|E164|DIGITS|DASHED", "(415) 555-0184"),
+            spec("PHONE_US", "Person", "Alias of PHONE for existing designs.", "area code or RANDOM", "NATIONAL|E164|DIGITS|DASHED", "(415) 555-0184"),
             spec("SSN", "Person", "Valid-looking SSN shape with invalid ranges avoided.", "", "", "318-42-0911"),
             spec("DOB_ADULT", "Person", "Adult date of birth from 18 to 79 years old.", "", "", "1984-02-19"),
             spec("AGE", "Person", "Integer age range.", "min age", "max age", "37"),
@@ -157,7 +159,8 @@ public final class Generators {
             case "FULL_NAME_BY_LOCALE": return fullName(p1, p2);
             case "USERNAME": return username(p1, p2);
             case "EMAIL": return email(p1, p2);
-            case "PHONE_US":   return (i, r) -> String.format(Locale.US, "(%03d) %03d-%04d", 200 + r.nextInt(799), 200 + r.nextInt(799), r.nextInt(10000));
+            case "PHONE":
+            case "PHONE_US": return phoneUs(p1, p2, seed, namespace);
             case "SSN":        return (i, r) -> ssn(r);
             case "DOB_ADULT":  return (i, r) -> LocalDate.now().minusYears(18 + r.nextInt(62)).minusDays(r.nextInt(365))
                                                 .format(DateTimeFormatter.ISO_LOCAL_DATE);
@@ -300,6 +303,26 @@ public final class Generators {
         return (i, r) -> clean(SyntheticNameCatalog.pickPreferReal(r, firstNames, realFirst)) + "."
                 + clean(SyntheticNameCatalog.pickPreferReal(r, lastNames, realLast))
                 + i + "@" + pick(r, "email_domains.txt");
+    }
+
+    private static BiFunction<Long, Random, String> phoneUs(String areaSpec, String formatSpec,
+                                                             long seed, String namespace) {
+        String areaValue = areaSpec == null ? "" : areaSpec.trim();
+        String format = formatSpec == null ? "" : formatSpec.trim();
+        if (format.isBlank() && areaValue.matches("(?i)NATIONAL|E164|E_164|DIGITS|DIGITS_ONLY|DASHED|DASHES")) {
+            format = areaValue;
+            areaValue = "";
+        }
+        Integer fixedArea = PhoneNumbers.isValidNanpArea(areaValue) ? Integer.valueOf(areaValue) : null;
+        long capacity = (long) (fixedArea == null ? PhoneNumbers.nanpAreaCount() : 1) * 100L;
+        long offset = Math.floorMod(mix64(seed ^ stableHash("PHONE|" + String.valueOf(namespace))), capacity);
+        String outputFormat = format;
+        return (rowIndex, ignored) -> {
+            long position = Math.floorMod(Math.max(1L, rowIndex) - 1L + offset, capacity);
+            int area = fixedArea == null ? PhoneNumbers.nanpAreaAt(position / 100L) : fixedArea;
+            String digits = PhoneNumbers.fictionalNanpDigits(area, position);
+            return PhoneNumbers.formatNanp(digits, outputFormat);
+        };
     }
 
     private static String csz(long row, int idx) {

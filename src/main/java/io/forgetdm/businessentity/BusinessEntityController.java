@@ -52,6 +52,12 @@ public class BusinessEntityController {
         return svc.create(body);
     }
 
+    @PostMapping("/architecture")
+    public BusinessEntityService.BusinessEntityDetail createArchitecture(
+            @RequestBody BusinessEntityService.ArchitectureCreateRequest body) {
+        return svc.createArchitecture(body);
+    }
+
     @PostMapping("/from-dataset/{datasetId}")
     public BusinessEntityService.BusinessEntityDetail createFromDataset(
             @PathVariable Long datasetId,

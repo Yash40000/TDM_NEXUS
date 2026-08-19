@@ -4,6 +4,7 @@ import io.forgetdm.core.swift.SwiftMtCodec;
 import io.forgetdm.core.temenos.TemenosCodec;
 import io.forgetdm.core.util.Determinism;
 import io.forgetdm.core.util.Luhn;
+import io.forgetdm.core.util.PhoneNumbers;
 import io.forgetdm.core.util.SeedLists;
 
 import java.math.BigDecimal;
@@ -482,19 +483,54 @@ public class MaskingEngine {
         String m = mode == null || mode.isBlank() ? "FORMAT_PRESERVE" : mode.trim().toUpperCase(Locale.ROOT);
         if ("REDACT".equals(m)) return value.replaceAll("\\d", "*");
         if ("KEEP_LAST4".equals(m)) return maskDigitsExceptLast(value, 4, "X");
-        if ("DIGITS_ONLY".equals(m)) return formatPreserve(salt, value.replaceAll("\\D", ""), false);
+        if ("DIGITS_ONLY".equals(m)) {
+            String masked = maskNanpPhone(salt, value, false);
+            return masked == null
+                    ? formatPreserve(salt, value.replaceAll("\\D", ""), false)
+                    : masked.replaceAll("\\D", "");
+        }
         if ("PRESERVE_AREA".equals(m)) return preservePhoneArea(salt, value);
+        String nanp = maskNanpPhone(salt, value, false);
+        if (nanp != null) return nanp;
         boolean preserveCountry = handling == null || handling.isBlank() || handling.equalsIgnoreCase("PRESERVE_COUNTRY");
         return formatPreserve(salt, value, preserveCountry);
     }
 
     private String preservePhoneArea(String salt, String value) {
         String digits = value.replaceAll("\\D", "");
-        int keepDigits = value.startsWith("+") ? Math.min(4, digits.length()) : Math.min(3, digits.length());
+        String nanp = maskNanpPhone(salt, value, true);
+        if (nanp != null) return nanp;
+        int countryDigits = PhoneNumbers.callingCodeLength(value);
+        int keepDigits = Math.min(countryDigits + 3, digits.length());
+        if (countryDigits == 0) keepDigits = Math.min(3, digits.length());
         Random r = Determinism.rng(secret, salt + "|phone.area", digits);
         StringBuilder replacement = new StringBuilder(digits.substring(0, keepDigits));
         for (int i = keepDigits; i < digits.length(); i++) replacement.append((char) ('0' + r.nextInt(10)));
         return reinsertDigits(value, replacement.toString());
+    }
+
+    /** NANP values are rendered into the reserved fictional 555-0100..0199 range. */
+    private String maskNanpPhone(String salt, String value, boolean preserveArea) {
+        String digits = value.replaceAll("\\D", "");
+        boolean hasCountryCode = digits.length() == 11 && digits.charAt(0) == '1';
+        if (digits.length() != 10 && !hasCountryCode) return null;
+
+        String original = hasCountryCode ? digits.substring(1) : digits;
+        String originalArea = original.substring(0, 3);
+        int area;
+        if (preserveArea && PhoneNumbers.isValidNanpArea(originalArea)) {
+            area = Integer.parseInt(originalArea);
+        } else {
+            int areaIndex = Determinism.pick(secret, salt + "|phone.nanp.area", original,
+                    PhoneNumbers.nanpAreaCount());
+            area = PhoneNumbers.nanpAreaAt(areaIndex);
+        }
+        int lineIndex = Determinism.pick(secret, salt + "|phone.nanp.line", original, 100);
+        String maskedBody = PhoneNumbers.fictionalNanpDigits(area, lineIndex);
+        if (maskedBody.equals(original)) {
+            maskedBody = PhoneNumbers.fictionalNanpDigits(area, lineIndex + 1L);
+        }
+        return reinsertDigits(value, hasCountryCode ? "1" + maskedBody : maskedBody);
     }
 
     /** SSN: default keeps area number, regenerates group+serial, valid-by-rule. */
@@ -1433,15 +1469,14 @@ public class MaskingEngine {
      *  routing/locale logic in the application under test keeps working. */
     private String formatPreserve(String salt, String value, boolean keepCountryCode) {
         Random r = Determinism.rng(secret, salt + "|fpe", value);
-        int preserveUpTo = 0;
-        if (keepCountryCode && value.startsWith("+")) {
-            preserveUpTo = 1;
-            while (preserveUpTo < value.length() && Character.isDigit(value.charAt(preserveUpTo))) preserveUpTo++;
-        }
+        int countryDigitsToKeep = keepCountryCode ? PhoneNumbers.callingCodeLength(value) : 0;
+        int countryDigitsSeen = 0;
         StringBuilder out = new StringBuilder(value.length());
         for (int offset = 0; offset < value.length();) {
             int codePoint = value.codePointAt(offset);
-            if (offset < preserveUpTo || !Character.isLetterOrDigit(codePoint)) {
+            boolean preserveCountryDigit = Character.isDigit(codePoint)
+                    && countryDigitsSeen++ < countryDigitsToKeep;
+            if (preserveCountryDigit || !Character.isLetterOrDigit(codePoint)) {
                 out.appendCodePoint(codePoint);
             } else {
                 out.appendCodePoint(maskFormatCodePoint(codePoint, r));

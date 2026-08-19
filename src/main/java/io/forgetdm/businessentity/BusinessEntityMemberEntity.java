@@ -17,6 +17,7 @@ public class BusinessEntityMemberEntity {
     @Column(name = "key_columns", columnDefinition = "text") private String keyColumns;
     @Column(name = "join_to_role") private String joinToRole;
     @Column(name = "relationship_json", columnDefinition = "text") private String relationshipJson;
+    @Column(name = "field_rules_json", columnDefinition = "text") private String fieldRulesJson;
     @Column(name = "include_in_subset", nullable = false) private boolean includeInSubset = true;
     @Column(name = "include_in_synthetic", nullable = false) private boolean includeInSynthetic = true;
     @Column(name = "ordinal_no", nullable = false) private int ordinalNo = 0;
@@ -45,6 +46,8 @@ public class BusinessEntityMemberEntity {
     public void setJoinToRole(String v) { joinToRole = v; }
     public String getRelationshipJson() { return relationshipJson; }
     public void setRelationshipJson(String v) { relationshipJson = v; }
+    public String getFieldRulesJson() { return fieldRulesJson; }
+    public void setFieldRulesJson(String v) { fieldRulesJson = v; }
     public boolean isIncludeInSubset() { return includeInSubset; }
     public void setIncludeInSubset(boolean v) { includeInSubset = v; }
     public boolean isIncludeInSynthetic() { return includeInSynthetic; }

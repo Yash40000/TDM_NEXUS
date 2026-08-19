@@ -2,6 +2,7 @@ import '@mantine/core/styles.css';
 import '@mantine/notifications/styles.css';
 import '@xyflow/react/dist/style.css';
 import './globals.css';
+import '../features/entity-architecture/entity-architecture.css';
 
 import type { Metadata } from 'next';
 import type { ReactNode } from 'react';

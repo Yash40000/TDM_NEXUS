@@ -86,6 +86,32 @@ class GeneratorsTest {
         assertEquals(a, b);
     }
 
+    @Test void phoneGeneratorNameProducesSafePhoneInsteadOfFallbackText() {
+        var phone = Generators.of("PHONE", null, null, 42L, "customers.phone");
+        String value = phone.apply(1L, new Random(7));
+
+        assertFalse(value.startsWith("GEN("), value);
+        assertTrue(value.matches("\\([2-9]\\d{2}\\) 555-01\\d{2}"), value);
+        assertEquals(value, phone.apply(1L, new Random(999)), "retry must replay by row index");
+    }
+
+    @Test void phoneGeneratorSupportsLegacyAliasFormatsAndLargeUniqueBatches() {
+        var phone = Generators.of("PHONE_US", null, null, 77L, "customers.phone");
+        Set<String> values = new HashSet<>();
+        for (long row = 1; row <= 50_000; row++) {
+            String value = phone.apply(row, new Random(row));
+            assertTrue(value.matches("\\([2-9]\\d{2}\\) 555-01\\d{2}"), value);
+            assertTrue(values.add(value), "duplicate " + value + " at row " + row);
+        }
+
+        assertTrue(Generators.of("PHONE", "415", "E164", 1L, "phone")
+                .apply(1L, new Random()).matches("\\+141555501\\d{2}"));
+        assertTrue(Generators.of("PHONE", "415", "DIGITS", 1L, "phone")
+                .apply(1L, new Random()).matches("41555501\\d{2}"));
+        assertTrue(Generators.of("PHONE", "415", "DASHED", 1L, "phone")
+                .apply(1L, new Random()).matches("415-555-01\\d{2}"));
+    }
+
     @Test void expandedNameCatalogHasGenRocketScaleCombinatorics() {
         assertTrue(Generators.fullNameSpace(null, null) >= 40_000_000L);
         assertTrue(Generators.fullNameSpace("US", "M") >= 40_000_000L);
@@ -114,6 +140,8 @@ class GeneratorsTest {
     @Test void catalogIncludesEnterpriseGeneratorBreadth() {
         assertTrue(Generators.catalog().size() >= 50);
         assertTrue(Generators.catalog().contains("ACCOUNT_NUMBER"));
+        assertTrue(Generators.catalog().contains("PHONE"));
+        assertTrue(Generators.catalog().contains("PHONE_US"));
         assertTrue(Generators.catalog().contains("CREDIT_CARD_DISCOVER"));
         assertTrue(Generators.catalog().contains("CREDIT_CARD_JCB"));
         assertTrue(Generators.catalog().contains("CREDIT_CARD_DINERS"));

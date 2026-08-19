@@ -57,6 +57,9 @@ public class BusinessEntityService {
     public record ImportDatasetRequest(Boolean makePrimary, String systemName) {}
     public record DatasetImportResult(BusinessEntityDetail detail, Long datasetId, String datasetName,
                                       String systemName, int addedMembers, int skippedDuplicates) {}
+    public record ArchitectureCreateRequest(String name, String description, String domain,
+                                            String rootTable, String businessKeyColumns,
+                                            List<BusinessEntityMemberEntity> members) {}
 
     public List<BusinessEntitySummary> list() {
         List<BusinessEntityDefinitionEntity> visible = defs.findAll(Sort.by(Sort.Direction.ASC, "name")).stream()
@@ -118,6 +121,61 @@ public class BusinessEntityService {
         BusinessEntityDefinitionEntity saved = defs.save(clean);
         audit.log(currentUsername(), "BUSINESS_ENTITY_CREATE", "Created " + saved.getName());
         return saved;
+    }
+
+    /**
+     * Persist a cross-application architecture as one atomic Business Entity definition. This
+     * endpoint deliberately accepts the definition and physical members together so a failed
+     * source/key validation cannot leave a half-created entity behind.
+     */
+    @Transactional
+    public BusinessEntityDetail createArchitecture(ArchitectureCreateRequest request) {
+        if (request == null) throw ApiException.bad("Entity architecture is required");
+        String name = trimToNull(request.name());
+        if (name == null || name.length() < 8 || name.length() > 120) {
+            throw ApiException.bad("Entity name must be between 8 and 120 characters");
+        }
+        String rootTable = trimToNull(request.rootTable());
+        String rootKeys = trimToNull(request.businessKeyColumns());
+        if (rootTable == null || rootKeys == null) {
+            throw ApiException.bad("A primary root table and business key are required");
+        }
+        List<BusinessEntityMemberEntity> requestedMembers = request.members() == null
+                ? List.of() : request.members();
+        if (requestedMembers.isEmpty()) throw ApiException.bad("At least one member table is required");
+
+        Set<Long> sourceIds = requestedMembers.stream()
+                .map(BusinessEntityMemberEntity::getDataSourceId)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toCollection(LinkedHashSet::new));
+        Set<String> applicationScopes = requestedMembers.stream()
+                .map(BusinessEntityService::applicationScope)
+                .collect(Collectors.toCollection(LinkedHashSet::new));
+        if (applicationScopes.size() < 2) {
+            throw ApiException.bad("A cross-application entity requires at least two application scopes. "
+                    + "Applications may use different data sources, schemas, or system names.");
+        }
+        sourceIds.forEach(this::requireAuthorizedDataSource);
+        boolean rootPresent = requestedMembers.stream().anyMatch(member ->
+                rootTable.equalsIgnoreCase(String.valueOf(member.getTableName()))
+                        && rootKeys.equalsIgnoreCase(String.valueOf(member.getKeyColumns())));
+        if (!rootPresent) {
+            throw ApiException.bad("The primary root table and key must match a selected member");
+        }
+
+        BusinessEntityDefinitionEntity body = new BusinessEntityDefinitionEntity();
+        body.setName(name);
+        body.setDescription(trimToNull(request.description()));
+        body.setDomain(trimToNull(request.domain()));
+        body.setRootTable(rootTable);
+        body.setBusinessKeyColumns(rootKeys);
+        BusinessEntityDefinitionEntity saved = create(body);
+        replaceMembers(saved.getId(), requestedMembers);
+        audit.log(currentUsername(), "BUSINESS_ENTITY_ARCHITECTURE_CREATE",
+                "Created cross-application architecture " + saved.getName()
+                        + " across " + applicationScopes.size() + " application scopes on "
+                        + sourceIds.size() + " data sources");
+        return getDetail(saved.getId());
     }
 
     @Transactional
@@ -367,6 +425,7 @@ public class BusinessEntityService {
             m.setKeyColumns(trimToNull(raw.getKeyColumns()));
             m.setJoinToRole(trimToNull(raw.getJoinToRole()));
             m.setRelationshipJson(trimToNull(raw.getRelationshipJson()));
+            m.setFieldRulesJson(trimToNull(raw.getFieldRulesJson()));
             m.setIncludeInSubset(raw.isIncludeInSubset());
             m.setIncludeInSynthetic(raw.isIncludeInSynthetic());
             m.setOrdinalNo(raw.getOrdinalNo() > 0 ? raw.getOrdinalNo() : ordinal);
@@ -390,6 +449,11 @@ public class BusinessEntityService {
     private static String logicalRole(String table) {
         String clean = trimToNull(table);
         return clean == null ? "member" : clean.toLowerCase(Locale.ROOT);
+    }
+
+    private static String applicationScope(BusinessEntityMemberEntity member) {
+        return String.valueOf(member.getDataSourceId()) + "|"
+                + norm(member.getSchemaName()) + "|" + norm(member.getSystemName());
     }
 
     private static String norm(String s) {
