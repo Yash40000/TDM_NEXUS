@@ -43,7 +43,7 @@ class BusinessEntityTenancyTest {
         DataSourceRepository dataSources = mock(DataSourceRepository.class);
         audit = mock(AuditService.class);
         service = new BusinessEntityService(definitions, members, datasets, dataSetService, dataSources,
-                audit, new OwnershipGuard(audit));
+                audit, new OwnershipGuard(audit), mock(BusinessEntityFilterValidator.class));
 
         rows = new LinkedHashMap<>();
         rows.put(1L, entity(1L, "Alpha group entity", 102L, "alpha-owner", 10L, OwnershipGuard.GROUP));

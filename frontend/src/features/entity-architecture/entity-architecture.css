@@ -424,7 +424,7 @@
 
 .entity-architecture-flow-table-head {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto auto auto;
+  grid-template-columns: auto minmax(72px, 1fr) auto auto;
   align-items: center;
   gap: 7px;
   min-height: 52px;
@@ -481,6 +481,47 @@
 .entity-architecture-flow-table-head button.is-delete:hover {
   color: var(--mantine-color-red-7);
   background: var(--mantine-color-red-light);
+}
+
+.entity-architecture-flow-table-head > .entity-architecture-table-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.entity-architecture-flow-table-head .entity-architecture-table-actions button {
+  width: 22px;
+  height: 22px;
+  font-size: 8px;
+  font-weight: 800;
+}
+
+.entity-architecture-flow-table-head button.is-traversal {
+  border: 1px solid var(--mantine-color-default-border);
+  color: var(--mantine-color-dimmed);
+  background: var(--mantine-color-body);
+}
+
+.entity-architecture-flow-table-head button.is-traversal.is-active.is-q1 {
+  border-color: color-mix(in srgb, var(--mantine-color-blue-6) 55%, var(--mantine-color-default-border));
+  color: var(--mantine-color-blue-7);
+  background: var(--mantine-color-blue-light);
+}
+
+.entity-architecture-flow-table-head button.is-traversal.is-active.is-q2 {
+  border-color: color-mix(in srgb, var(--mantine-color-teal-6) 55%, var(--mantine-color-default-border));
+  color: var(--mantine-color-teal-8);
+  background: var(--mantine-color-teal-light);
+}
+
+.entity-architecture-flow-table-head button.is-plan.has-filter {
+  color: var(--mantine-color-violet-7);
+  background: var(--mantine-color-violet-light);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mantine-color-violet-6) 48%, transparent);
+}
+
+.entity-architecture-edge.is-disabled .react-flow__edge-text {
+  opacity: .62;
 }
 
 .entity-architecture-flow-columns {
@@ -1403,6 +1444,77 @@
   max-width: 920px;
 }
 
+.entity-table-plan-modal {
+  background: var(--mantine-color-body);
+}
+
+.entity-table-plan-modal-body {
+  min-height: 100dvh;
+  padding: 0;
+}
+
+.entity-table-plan-workspace {
+  display: grid;
+  align-content: start;
+  gap: 18px;
+  min-height: 100dvh;
+  padding: 18px 24px 30px;
+  background: color-mix(in srgb, var(--mantine-color-default) 24%, var(--mantine-color-body));
+}
+
+.entity-table-plan-header {
+  position: sticky;
+  z-index: 4;
+  top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  min-height: 68px;
+  padding: 10px 0 14px;
+  border-bottom: 1px solid var(--mantine-color-default-border);
+  background: color-mix(in srgb, var(--mantine-color-body) 94%, transparent);
+  backdrop-filter: blur(10px);
+}
+
+.entity-table-plan-section {
+  display: grid;
+  gap: 14px;
+  padding: 18px;
+  border: 1px solid var(--mantine-color-default-border);
+  border-radius: 7px;
+  background: var(--mantine-color-body);
+}
+
+.entity-table-plan-section.is-predicate {
+  border-left: 3px solid var(--mantine-color-violet-5);
+}
+
+.entity-table-plan-grid {
+  overflow: hidden;
+  border: 1px solid var(--mantine-color-default-border);
+  border-radius: 6px;
+}
+
+.entity-table-plan-grid table {
+  table-layout: fixed;
+}
+
+.entity-table-plan-grid th {
+  color: var(--mantine-color-dimmed);
+  font-size: 10px;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+}
+
+.entity-table-plan-empty {
+  display: grid;
+  min-height: 120px;
+  place-content: center;
+  text-align: center;
+  background: color-mix(in srgb, var(--mantine-color-default) 38%, var(--mantine-color-body));
+}
+
 @media (max-width: 900px) {
   .entity-architecture-header {
     align-items: flex-start;
@@ -1439,5 +1551,10 @@
 
   .entity-field-workspace-metrics {
     grid-template-columns: repeat(3, 1fr);
+  }
+
+  .entity-table-plan-header {
+    align-items: flex-start;
+    flex-direction: column;
   }
 }

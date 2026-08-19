@@ -16,6 +16,7 @@ import { ArchitectureCanvas } from './architecture-canvas';
 import { CrossLinkDrawer } from './cross-link-drawer';
 import { FieldIntelligenceWorkspace } from './field-intelligence-workspace';
 import { MergeDrawer, type EntityMergeDraft } from './merge-drawer';
+import { emptyPlan, TablePlanningWorkspace } from './table-planning-workspace';
 import type {
   ApplicationSlice,
   ArchitectureFieldRule,
@@ -23,6 +24,7 @@ import type {
   BusinessEntityMemberRequest,
   CreatedArchitecture,
   CrossDatabaseLink,
+  EntityTablePlan,
   IdentityAnchor,
   LoadedApplication
 } from './types';
@@ -30,6 +32,7 @@ import type {
 const STORAGE_KEY = 'forgetdm.entity-architecture.applications';
 const CROSS_LINK_STORAGE_KEY = 'forgetdm.entity-architecture.cross-links';
 const FIELD_RULE_STORAGE_KEY = 'forgetdm.entity-architecture.field-rules';
+const TABLE_PLAN_STORAGE_KEY = 'forgetdm.entity-architecture.table-plans';
 const MODEL_STATUS_STORAGE_KEY = 'forgetdm.entity-architecture.model-status';
 const MODEL_NAME_STORAGE_KEY = 'forgetdm.entity-architecture.model-name';
 
@@ -38,17 +41,20 @@ export function EntityArchitecturePage() {
   const [applications, setApplications] = useLocalStorage<ApplicationSlice[]>({ key: STORAGE_KEY, defaultValue: [] });
   const [crossLinks, setCrossLinks] = useLocalStorage<CrossDatabaseLink[]>({ key: CROSS_LINK_STORAGE_KEY, defaultValue: [] });
   const [fieldRules, setFieldRules] = useLocalStorage<ArchitectureFieldRule[]>({ key: FIELD_RULE_STORAGE_KEY, defaultValue: [] });
+  const [tablePlans, setTablePlans] = useLocalStorage<EntityTablePlan[]>({ key: TABLE_PLAN_STORAGE_KEY, defaultValue: [] });
   const [modelStatus, setModelStatus] = useLocalStorage<ArchitectureModelStatus>({ key: MODEL_STATUS_STORAGE_KEY, defaultValue: 'DRAFT' });
   const [modelName, setModelName] = useLocalStorage<string>({ key: MODEL_NAME_STORAGE_KEY, defaultValue: '' });
   const [anchors, setAnchors] = useState<IdentityAnchor[]>([]);
   const [entity, setEntity] = useState<CreatedArchitecture['entity'] | null>(null);
   const [editing, setEditing] = useState<ApplicationSlice | null>(null);
   const [focusedFieldTable, setFocusedFieldTable] = useState<{ sliceId: string; table: string } | null>(null);
+  const [focusedPlanTable, setFocusedPlanTable] = useState<{ sliceId: string; table: string } | null>(null);
   const [modelNameDraft, setModelNameDraft] = useState('');
   const [applicationOpened, applicationDrawer] = useDisclosure(false);
   const [crossLinkOpened, crossLinkDrawer] = useDisclosure(false);
   const [mergeOpened, mergeDrawer] = useDisclosure(false);
   const [fieldWorkspaceOpened, fieldWorkspace] = useDisclosure(false);
+  const [tablePlanOpened, tablePlanWorkspace] = useDisclosure(false);
   const [createModelOpened, createModel] = useDisclosure(false);
   const readOnly = modelStatus === 'CREATED';
   const totalTables = applications.reduce((count, application) => count + application.tables.length, 0);
@@ -86,7 +92,7 @@ export function EntityArchitecturePage() {
         domain: draft.domain || null,
         rootTable: primaryAnchor.table,
         businessKeyColumns: primaryAnchor.column,
-        members: buildMembers(loadedApplications, draft, crossLinks, fieldRules)
+        members: buildMembers(loadedApplications, draft, crossLinks, fieldRules, tablePlans)
       });
     },
     onSuccess: (created, draft) => {
@@ -115,6 +121,10 @@ export function EntityArchitecturePage() {
       rule.sliceId !== slice.id
       || slice.tables.some((table) => normalize(table) === normalize(rule.table))
     ));
+    setTablePlans((current) => current.filter((plan) =>
+      plan.sliceId !== slice.id
+      || slice.tables.some((table) => normalize(table) === normalize(plan.table))
+    ));
     setEntity(null);
     applicationDrawer.close();
   };
@@ -125,6 +135,7 @@ export function EntityArchitecturePage() {
     setAnchors((current) => current.filter((anchor) => anchor.sliceId !== sliceId));
     setCrossLinks((current) => current.filter((link) => link.parentSliceId !== sliceId && link.childSliceId !== sliceId));
     setFieldRules((current) => current.filter((rule) => rule.sliceId !== sliceId));
+    setTablePlans((current) => current.filter((plan) => plan.sliceId !== sliceId));
     setEntity(null);
   };
 
@@ -144,6 +155,9 @@ export function EntityArchitecturePage() {
     ));
     setFieldRules((current) => current.filter((rule) =>
       rule.sliceId !== sliceId || normalize(rule.table) !== normalize(tableName)
+    ));
+    setTablePlans((current) => current.filter((plan) =>
+      plan.sliceId !== sliceId || normalize(plan.table) !== normalize(tableName)
     ));
     setEntity(null);
     notifications.show({
@@ -263,6 +277,7 @@ export function EntityArchitecturePage() {
         crossLinks={crossLinks}
         entityName={entity?.name}
         fieldRules={fieldRules}
+        tablePlans={tablePlans}
         readOnly={readOnly}
         onCrossLinksChange={(links) => {
           setCrossLinks(links);
@@ -272,6 +287,14 @@ export function EntityArchitecturePage() {
         onOpenFields={(sliceId, table) => {
           setFocusedFieldTable({ sliceId, table });
           fieldWorkspace.open();
+        }}
+        onOpenPlan={(sliceId, table) => {
+          setFocusedPlanTable({ sliceId, table });
+          tablePlanWorkspace.open();
+        }}
+        onTablePlansChange={(plans) => {
+          setTablePlans(plans);
+          setEntity(null);
         }}
       />
 
@@ -310,6 +333,24 @@ export function EntityArchitecturePage() {
         onClose={fieldWorkspace.close}
         onSave={setFieldRules}
       />
+      <TablePlanningWorkspace
+        opened={tablePlanOpened}
+        application={loadedApplications.find((application) => application.id === focusedPlanTable?.sliceId) || null}
+        table={focusedPlanTable?.table || null}
+        plan={focusedPlanTable
+          ? tablePlans.find((plan) => plan.sliceId === focusedPlanTable.sliceId && normalize(plan.table) === normalize(focusedPlanTable.table))
+            || emptyPlan(focusedPlanTable.sliceId, focusedPlanTable.table)
+          : null}
+        readOnly={readOnly}
+        onClose={tablePlanWorkspace.close}
+        onSave={(plan) => {
+          setTablePlans((current) => [
+            ...current.filter((candidate) => candidate.sliceId !== plan.sliceId || normalize(candidate.table) !== normalize(plan.table)),
+            plan
+          ]);
+          setEntity(null);
+        }}
+      />
       <Modal opened={createModelOpened} onClose={createModel.close} title="Create entity application" centered size="md">
         <Stack gap="md">
           <Text size="sm" c="dimmed">Publishing locks the selected sources, tables, relationships, and field rules. Use Edit entity application when a governed change is required.</Text>
@@ -347,7 +388,8 @@ function buildMembers(
   applications: LoadedApplication[],
   draft: EntityMergeDraft,
   crossLinks: CrossDatabaseLink[],
-  fieldRules: ArchitectureFieldRule[]
+  fieldRules: ArchitectureFieldRule[],
+  tablePlans: EntityTablePlan[]
 ): BusinessEntityMemberRequest[] {
   const primaryApplication = applications.find((application) => application.id === draft.primarySliceId);
   const primaryAnchor = draft.anchors.find((anchor) => anchor.sliceId === draft.primarySliceId);
@@ -388,6 +430,13 @@ function buildMembers(
         rule.sliceId === application.id && normalize(rule.table) === normalize(table)
       );
       if (memberFieldRules.length) member.fieldRulesJson = JSON.stringify(memberFieldRules);
+      const tablePlan = tablePlans.find((plan) => plan.sliceId === application.id && normalize(plan.table) === normalize(table));
+      if (tablePlan) {
+        member.selectionCriteriaJson = tablePlan.criteria.length ? JSON.stringify(tablePlan.criteria) : null;
+        member.subsetWhereClause = tablePlan.subsetWhereClause || null;
+        member.traverseParents = tablePlan.traverseParents;
+        member.traverseChildren = tablePlan.traverseChildren;
+      }
 
       const inboundLinks = crossLinks.filter((link) =>
         link.childSliceId === application.id && normalize(link.childTable) === normalize(table)

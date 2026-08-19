@@ -30,6 +30,39 @@ export type CrossDatabaseLink = {
 
 export type ArchitectureModelStatus = 'DRAFT' | 'CREATED';
 
+export type SelectionOperator =
+  | 'EQ'
+  | 'NE'
+  | 'GT'
+  | 'GTE'
+  | 'LT'
+  | 'LTE'
+  | 'LIKE'
+  | 'NOT_LIKE'
+  | 'IN'
+  | 'NOT_IN'
+  | 'BETWEEN'
+  | 'IS_NULL'
+  | 'IS_NOT_NULL';
+
+export type ColumnSelectionCriterion = {
+  id: string;
+  column: string;
+  operator: SelectionOperator;
+  value?: string;
+  secondValue?: string;
+};
+
+export type EntityTablePlan = {
+  sliceId: string;
+  table: string;
+  subsetWhereClause: string;
+  criteria: ColumnSelectionCriterion[];
+  traverseParents: boolean;
+  traverseChildren: boolean;
+  validatedAt?: string | null;
+};
+
 export type ArchitectureFieldRule = {
   id: string;
   sliceId: string;
@@ -68,6 +101,10 @@ export type BusinessEntityMemberRequest = {
   joinToRole?: string | null;
   relationshipJson?: string | null;
   fieldRulesJson?: string | null;
+  selectionCriteriaJson?: string | null;
+  subsetWhereClause?: string | null;
+  traverseParents?: boolean;
+  traverseChildren?: boolean;
   includeInSubset: boolean;
   includeInSynthetic: boolean;
   ordinalNo: number;

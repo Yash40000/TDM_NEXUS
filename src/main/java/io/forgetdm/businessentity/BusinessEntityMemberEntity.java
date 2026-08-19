@@ -18,6 +18,10 @@ public class BusinessEntityMemberEntity {
     @Column(name = "join_to_role") private String joinToRole;
     @Column(name = "relationship_json", columnDefinition = "text") private String relationshipJson;
     @Column(name = "field_rules_json", columnDefinition = "text") private String fieldRulesJson;
+    @Column(name = "selection_criteria_json", columnDefinition = "text") private String selectionCriteriaJson;
+    @Column(name = "subset_where_clause", columnDefinition = "text") private String subsetWhereClause;
+    @Column(name = "traverse_parents", nullable = false) private boolean traverseParents = true;
+    @Column(name = "traverse_children", nullable = false) private boolean traverseChildren = true;
     @Column(name = "include_in_subset", nullable = false) private boolean includeInSubset = true;
     @Column(name = "include_in_synthetic", nullable = false) private boolean includeInSynthetic = true;
     @Column(name = "ordinal_no", nullable = false) private int ordinalNo = 0;
@@ -48,6 +52,14 @@ public class BusinessEntityMemberEntity {
     public void setRelationshipJson(String v) { relationshipJson = v; }
     public String getFieldRulesJson() { return fieldRulesJson; }
     public void setFieldRulesJson(String v) { fieldRulesJson = v; }
+    public String getSelectionCriteriaJson() { return selectionCriteriaJson; }
+    public void setSelectionCriteriaJson(String v) { selectionCriteriaJson = v; }
+    public String getSubsetWhereClause() { return subsetWhereClause; }
+    public void setSubsetWhereClause(String v) { subsetWhereClause = v; }
+    public boolean isTraverseParents() { return traverseParents; }
+    public void setTraverseParents(boolean v) { traverseParents = v; }
+    public boolean isTraverseChildren() { return traverseChildren; }
+    public void setTraverseChildren(boolean v) { traverseChildren = v; }
     public boolean isIncludeInSubset() { return includeInSubset; }
     public void setIncludeInSubset(boolean v) { includeInSubset = v; }
     public boolean isIncludeInSynthetic() { return includeInSynthetic; }

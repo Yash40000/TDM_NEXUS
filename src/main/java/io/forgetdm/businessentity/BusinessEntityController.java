@@ -58,6 +58,12 @@ public class BusinessEntityController {
         return svc.createArchitecture(body);
     }
 
+    @PostMapping("/validate-member-filter")
+    public BusinessEntityFilterValidator.ValidationResult validateMemberFilter(
+            @RequestBody BusinessEntityFilterValidator.ValidationRequest body) {
+        return svc.validateMemberFilter(body);
+    }
+
     @PostMapping("/from-dataset/{datasetId}")
     public BusinessEntityService.BusinessEntityDetail createFromDataset(
             @PathVariable Long datasetId,

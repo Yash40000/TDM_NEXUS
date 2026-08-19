@@ -62,7 +62,7 @@ class BusinessEntityServiceTest {
         cardholder.setFieldRulesJson("[{\"column\":\"CIF_ID\",\"maskFunction\":\"FORMAT_PRESERVE\"}]");
 
         BusinessEntityService service = new BusinessEntityService(defs, members, datasets, dataSetService, dataSources,
-                audit, new OwnershipGuard(audit));
+                audit, new OwnershipGuard(audit), mock(BusinessEntityFilterValidator.class));
         BusinessEntityService.BusinessEntityDetail detail = service.createArchitecture(
                 new BusinessEntityService.ArchitectureCreateRequest("Customer ecosystem", "Cross-app customer", "Banking",
                         "CUSTOMERS", "CUSTOMER_ID", List.of(customer, cardholder)));
@@ -85,7 +85,7 @@ class BusinessEntityServiceTest {
         DataSourceRepository dataSources = mock(DataSourceRepository.class);
         AuditService audit = mock(AuditService.class);
         BusinessEntityService service = new BusinessEntityService(defs, members, datasets, dataSetService, dataSources,
-                audit, new OwnershipGuard(audit));
+                audit, new OwnershipGuard(audit), mock(BusinessEntityFilterValidator.class));
         BusinessEntityMemberEntity customer = architectureMember("core_customers", 10L, "CORE", "CUSTOMERS", "CUSTOMER_ID");
 
         assertThrows(RuntimeException.class, () -> service.createArchitecture(
@@ -147,7 +147,7 @@ class BusinessEntityServiceTest {
         when(members.findByEntityIdOrderByOrdinalNoAscIdAsc(1L)).thenAnswer(inv -> savedMembers.get());
 
         BusinessEntityService service = new BusinessEntityService(defs, members, datasets, dataSetService, dataSources,
-                audit, new OwnershipGuard(audit));
+                audit, new OwnershipGuard(audit), mock(BusinessEntityFilterValidator.class));
         BusinessEntityService.BusinessEntityDetail detail = service.createFromDataset(7L,
                 new BusinessEntityService.FromDatasetRequest("Customer 360", "Retail customer graph", "Retail Banking"));
 

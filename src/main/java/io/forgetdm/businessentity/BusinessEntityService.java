@@ -28,6 +28,7 @@ public class BusinessEntityService {
     private final DataSourceRepository dataSources;
     private final AuditService audit;
     private final OwnershipGuard ownership;
+    private final BusinessEntityFilterValidator filterValidator;
 
     public BusinessEntityService(BusinessEntityDefinitionRepository defs,
                                  BusinessEntityMemberRepository members,
@@ -35,7 +36,8 @@ public class BusinessEntityService {
                                  DataSetService dataSetService,
                                  DataSourceRepository dataSources,
                                  AuditService audit,
-                                 OwnershipGuard ownership) {
+                                 OwnershipGuard ownership,
+                                 BusinessEntityFilterValidator filterValidator) {
         this.defs = defs;
         this.members = members;
         this.datasets = datasets;
@@ -43,6 +45,7 @@ public class BusinessEntityService {
         this.dataSources = dataSources;
         this.audit = audit;
         this.ownership = ownership;
+        this.filterValidator = filterValidator;
     }
 
     public record BusinessEntitySummary(Long id, String name, String description, String domain,
@@ -60,6 +63,16 @@ public class BusinessEntityService {
     public record ArchitectureCreateRequest(String name, String description, String domain,
                                             String rootTable, String businessKeyColumns,
                                             List<BusinessEntityMemberEntity> members) {}
+
+    public BusinessEntityFilterValidator.ValidationResult validateMemberFilter(
+            BusinessEntityFilterValidator.ValidationRequest request) {
+        if (request == null || request.dataSourceId() == null) {
+            throw ApiException.bad("Data source is required");
+        }
+        DataSourceEntity source = requireAuthorizedDataSource(request.dataSourceId());
+        return filterValidator.validate(source, request.schemaName(), request.tableName(),
+                request.subsetWhereClause(), request.selectionCriteriaJson());
+    }
 
     public List<BusinessEntitySummary> list() {
         List<BusinessEntityDefinitionEntity> visible = defs.findAll(Sort.by(Sort.Direction.ASC, "name")).stream()
@@ -412,7 +425,8 @@ public class BusinessEntityService {
             String key = role.toLowerCase(Locale.ROOT) + "|" + table.toLowerCase(Locale.ROOT);
             if (!seen.add(key)) throw ApiException.bad("Duplicate member role/table: " + role + " / " + table);
             if (raw.getDatasetId() != null) requireAuthorizedDataset(raw.getDatasetId());
-            if (raw.getDataSourceId() != null) requireAuthorizedDataSource(raw.getDataSourceId());
+            DataSourceEntity memberSource = raw.getDataSourceId() == null
+                    ? null : requireAuthorizedDataSource(raw.getDataSourceId());
             BusinessEntityMemberEntity m = new BusinessEntityMemberEntity();
             m.setEntityId(entityId);
             m.setSystemName(trimToNull(raw.getSystemName()));
@@ -426,9 +440,17 @@ public class BusinessEntityService {
             m.setJoinToRole(trimToNull(raw.getJoinToRole()));
             m.setRelationshipJson(trimToNull(raw.getRelationshipJson()));
             m.setFieldRulesJson(trimToNull(raw.getFieldRulesJson()));
+            m.setSelectionCriteriaJson(trimToNull(raw.getSelectionCriteriaJson()));
+            m.setSubsetWhereClause(trimToNull(raw.getSubsetWhereClause()));
+            m.setTraverseParents(raw.isTraverseParents());
+            m.setTraverseChildren(raw.isTraverseChildren());
             m.setIncludeInSubset(raw.isIncludeInSubset());
             m.setIncludeInSynthetic(raw.isIncludeInSynthetic());
             m.setOrdinalNo(raw.getOrdinalNo() > 0 ? raw.getOrdinalNo() : ordinal);
+            if (m.getSubsetWhereClause() != null || m.getSelectionCriteriaJson() != null) {
+                if (memberSource == null) throw ApiException.bad("A data source is required to validate table filters");
+                filterValidator.validateMember(memberSource, m);
+            }
             out.add(m);
             ordinal++;
         }
