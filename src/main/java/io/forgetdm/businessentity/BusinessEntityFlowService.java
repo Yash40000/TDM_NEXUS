@@ -316,7 +316,8 @@ public class BusinessEntityFlowService {
                 request == null ? null : request.seed(),
                 upperDefault(request == null ? null : request.executionMode(), "SINGLE"),
                 request == null ? null : request.lookalikeProfileId(),
-                request == null ? null : request.filter());
+                request == null ? null : request.filter(),
+                null);
         Map<String, Object> result = enterprise.launchExecutionPlan(planId, launchRequest);
         Map<String, Object> out = new LinkedHashMap<>(result);
         out.put("executionPlanId", planId);

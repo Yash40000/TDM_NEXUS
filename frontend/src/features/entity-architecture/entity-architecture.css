@@ -1515,6 +1515,308 @@
   background: color-mix(in srgb, var(--mantine-color-default) 38%, var(--mantine-color-body));
 }
 
+.entity-operation-modal-body {
+  min-height: calc(100dvh - 62px);
+  padding: 0;
+  background: color-mix(in srgb, var(--mantine-color-default) 24%, var(--mantine-color-body));
+}
+
+.entity-operation-modal-header {
+  min-height: 62px;
+  border-bottom: 1px solid var(--mantine-color-default-border);
+}
+
+.entity-operation-shell {
+  display: grid;
+  align-content: start;
+  gap: 16px;
+  width: min(1500px, 100%);
+  min-height: calc(100dvh - 62px);
+  margin: 0 auto;
+  padding: 18px 24px 32px;
+}
+
+.entity-operation-steps {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(120px, 1fr));
+  overflow: hidden;
+  border: 1px solid var(--mantine-color-default-border);
+  border-radius: 7px;
+  background: var(--mantine-color-body);
+}
+
+.entity-operation-steps button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  min-height: 48px;
+  padding: 8px 12px;
+  border: 0;
+  border-right: 1px solid var(--mantine-color-default-border);
+  color: var(--mantine-color-dimmed);
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.entity-operation-steps button:last-child {
+  border-right: 0;
+}
+
+.entity-operation-steps button span {
+  display: grid;
+  width: 23px;
+  height: 23px;
+  place-content: center;
+  border: 1px solid var(--mantine-color-default-border);
+  border-radius: 50%;
+  font-size: 11px;
+}
+
+.entity-operation-steps button.active {
+  color: var(--mantine-primary-color-filled);
+  background: color-mix(in srgb, var(--mantine-primary-color-light) 62%, var(--mantine-color-body));
+}
+
+.entity-operation-steps button.active span {
+  border-color: var(--mantine-primary-color-filled);
+  color: var(--mantine-color-white);
+  background: var(--mantine-primary-color-filled);
+}
+
+.entity-operation-steps button:disabled {
+  opacity: .46;
+  cursor: not-allowed;
+}
+
+.entity-operation-context {
+  display: grid;
+  grid-template-columns: minmax(280px, 2fr) minmax(170px, 1fr) 120px 160px;
+  align-items: end;
+  gap: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--mantine-color-default-border);
+  border-radius: 7px;
+  background: var(--mantine-color-body);
+}
+
+.entity-operation-context > div:nth-last-child(-n + 2) {
+  display: grid;
+  align-content: center;
+  min-height: 58px;
+  padding: 7px 12px;
+  border-left: 1px solid var(--mantine-color-default-border);
+}
+
+.entity-operation-stage {
+  display: grid;
+  align-content: start;
+  gap: 16px;
+  min-height: 420px;
+  padding: 20px;
+  border: 1px solid var(--mantine-color-default-border);
+  border-radius: 7px;
+  background: var(--mantine-color-body);
+}
+
+.entity-operation-stage-header {
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--mantine-color-default-border);
+}
+
+.entity-operation-stage-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: auto;
+  padding-top: 14px;
+  border-top: 1px solid var(--mantine-color-default-border);
+}
+
+.entity-operation-centered {
+  place-content: center;
+  justify-items: center;
+  text-align: center;
+}
+
+.entity-route-list {
+  display: grid;
+  gap: 10px;
+}
+
+.entity-route-row {
+  display: grid;
+  grid-template-columns: minmax(240px, .8fr) 40px minmax(520px, 1.6fr);
+  align-items: stretch;
+  gap: 10px;
+}
+
+.entity-route-endpoint {
+  display: grid;
+  align-content: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 14px;
+  border: 1px solid var(--mantine-color-default-border);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--mantine-color-default) 32%, var(--mantine-color-body));
+}
+
+.entity-route-endpoint.target {
+  border-left: 3px solid var(--mantine-primary-color-filled);
+}
+
+.entity-route-arrow {
+  align-self: center;
+  justify-self: center;
+  color: var(--mantine-primary-color-filled);
+}
+
+.entity-route-picker {
+  min-width: 0;
+  flex: 1 1 0;
+}
+
+.entity-route-picker .mantine-Button-label {
+  overflow: hidden;
+  justify-content: flex-start;
+  text-overflow: ellipsis;
+}
+
+.entity-plan-summary,
+.entity-run-grid,
+.entity-lifecycle-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+}
+
+.entity-plan-summary article,
+.entity-run-grid article,
+.entity-lifecycle-grid article {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  min-height: 132px;
+  padding: 15px;
+  border: 1px solid var(--mantine-color-default-border);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--mantine-color-default) 30%, var(--mantine-color-body));
+}
+
+.entity-plan-guardrails {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--mantine-primary-color-filled) 30%, var(--mantine-color-default-border));
+  border-radius: 6px;
+  color: var(--mantine-primary-color-filled);
+  background: color-mix(in srgb, var(--mantine-primary-color-light) 45%, var(--mantine-color-body));
+}
+
+.entity-operation-empty {
+  display: grid;
+  min-height: 220px;
+  place-content: center;
+  justify-items: center;
+  gap: 12px;
+  text-align: center;
+}
+
+.entity-reconcile-facts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(120px, 1fr));
+  width: min(760px, 100%);
+  overflow: hidden;
+  border: 1px solid var(--mantine-color-default-border);
+  border-radius: 7px;
+}
+
+.entity-reconcile-facts > div {
+  padding: 14px;
+  border-right: 1px solid var(--mantine-color-default-border);
+  text-align: left;
+}
+
+.entity-reconcile-facts > div:last-child {
+  border-right: 0;
+}
+
+.entity-lifecycle-grid article > div:last-child {
+  margin-top: auto;
+}
+
+.entity-lifecycle-icon {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--mantine-primary-color-filled);
+}
+
+.entity-lifecycle-icon span {
+  display: grid;
+  width: 26px;
+  height: 26px;
+  place-content: center;
+  border-radius: 50%;
+  color: var(--mantine-color-white);
+  background: var(--mantine-primary-color-filled);
+  font-size: 11px;
+  font-weight: 900;
+}
+
+.entity-target-browser {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 10px;
+}
+
+.entity-target-browser button,
+.entity-schema-browser button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 13px;
+  border: 1px solid var(--mantine-color-default-border);
+  border-radius: 6px;
+  color: inherit;
+  background: var(--mantine-color-body);
+  text-align: left;
+  cursor: pointer;
+}
+
+.entity-target-browser button:hover,
+.entity-schema-browser button:hover {
+  border-color: var(--mantine-primary-color-filled);
+  background: var(--mantine-primary-color-light);
+}
+
+.entity-target-browser span {
+  display: grid;
+  min-width: 0;
+}
+
+.entity-target-browser small {
+  overflow: hidden;
+  color: var(--mantine-color-dimmed);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.entity-schema-browser {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+  max-height: 55dvh;
+  overflow: auto;
+}
+
 @media (max-width: 900px) {
   .entity-architecture-header {
     align-items: flex-start;
@@ -1556,5 +1858,33 @@
   .entity-table-plan-header {
     align-items: flex-start;
     flex-direction: column;
+  }
+
+  .entity-operation-shell {
+    padding: 12px;
+  }
+
+  .entity-operation-steps {
+    grid-template-columns: repeat(3, 1fr);
+  }
+
+  .entity-operation-context,
+  .entity-route-row,
+  .entity-reconcile-facts {
+    grid-template-columns: 1fr;
+  }
+
+  .entity-operation-context > div:nth-last-child(-n + 2) {
+    border-top: 1px solid var(--mantine-color-default-border);
+    border-left: 0;
+  }
+
+  .entity-route-arrow {
+    transform: rotate(90deg);
+  }
+
+  .entity-reconcile-facts > div {
+    border-right: 0;
+    border-bottom: 1px solid var(--mantine-color-default-border);
   }
 }

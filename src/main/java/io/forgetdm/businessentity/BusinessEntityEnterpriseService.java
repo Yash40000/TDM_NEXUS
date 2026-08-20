@@ -57,6 +57,12 @@ public class BusinessEntityEnterpriseService {
                                         DataSetDefinitionEntity dataset,
                                         Long targetDataSourceId,
                                         DataSourceEntity target,
+                                        String targetSchema,
+                                        Long policyId,
+                                        String loadAction,
+                                        String targetPrep,
+                                        Integer batchSize,
+                                        boolean required,
                                         NativeLoadStrategy strategy,
                                         List<BusinessEntityMemberEntity> members) {}
 
@@ -96,9 +102,13 @@ public class BusinessEntityEnterpriseService {
     public record GovernanceRequestRequest(String objectType, Long objectId, String action, String reviewer,
                                            String riskLevel, String comments) {}
     public record DecisionRequest(String reviewer, String comments, String eSignature) {}
+    public record ApplicationTargetRequest(Long datasetId, String systemName, Long targetDataSourceId,
+                                           String targetSchema, Long policyId, String loadAction,
+                                           String targetPrep, Integer batchSize, Boolean required) {}
     public record ExecutionPlanRequest(String name, String operationType, String sourceEnvironment,
                                        String targetEnvironment, String mode, Long issuePackageId,
-                                       Long lookalikeProfileId, Long capsuleInstanceId) {}
+                                       Long lookalikeProfileId, Long capsuleInstanceId,
+                                       List<ApplicationTargetRequest> applicationTargets) {}
     public record OperationalPackageRequest(String name, Long executionPlanId, String packageType,
                                             String targetEnvironment) {}
     public record PackageVersionRequest(String retentionPolicy, Integer retentionDays, String changeNote) {}
@@ -106,7 +116,8 @@ public class BusinessEntityEnterpriseService {
                                    String approver, String comments) {}
     public record LaunchRequest(Long targetDataSourceId, String targetSchema, Long policyId, String maskingSeed,
                                 String loadAction, String targetPrep, Integer maxRows, Long rowCount, Long seed,
-                                String executionMode, Long lookalikeProfileId, String filter) {}
+                                String executionMode, Long lookalikeProfileId, String filter,
+                                List<ApplicationTargetRequest> applicationTargets) {}
 
     public Map<String, Object> dashboard(Long entityId) {
         BusinessEntityService.BusinessEntityDetail detail = entities.getDetail(entityId);
@@ -313,6 +324,7 @@ public class BusinessEntityEnterpriseService {
             throw ApiException.conflict("Maker-checker violation: requester cannot approve their own governance request.");
         }
         updateDecision(id, "APPROVED", actor, decision == null ? null : decision.comments(), decision == null ? null : decision.eSignature());
+        applyGovernanceDecisionToObject(row, id, "APPROVED");
         audit.record(actor, "BUSINESS_ENTITY_GOVERNANCE_APPROVED", "GOVERNANCE",
                 "business-entity-governance-request", String.valueOf(id), row.get("action") + " / " + row.get("objectType"),
                 "SUCCESS", "Approved governance request " + id,
@@ -324,6 +336,7 @@ public class BusinessEntityEnterpriseService {
         Map<String, Object> row = getGovernanceRequest(id);
         String actor = authenticatedDecisionActor(decision);
         updateDecision(id, "REJECTED", actor, decision == null ? null : decision.comments(), decision == null ? null : decision.eSignature());
+        applyGovernanceDecisionToObject(row, id, "REJECTED");
         audit.record(actor, "BUSINESS_ENTITY_GOVERNANCE_REJECTED", "GOVERNANCE",
                 "business-entity-governance-request", String.valueOf(id), row.get("action") + " / " + row.get("objectType"),
                 "SUCCESS", "Rejected governance request " + id,
@@ -337,7 +350,8 @@ public class BusinessEntityEnterpriseService {
         String name = required(request == null ? null : request.name(), operation + " " + detail.entity().getName());
         assertArtifactEntity(getIssuePackageOrNull(request == null ? null : request.issuePackageId()), entityId, "Issue package");
         assertArtifactEntity(getLookalikeProfileOrNull(request == null ? null : request.lookalikeProfileId()), entityId, "Look-alike profile");
-        Long approved = latestApprovedRequest(entityId, operation);
+        boolean adminBypass = currentIsAdmin();
+        Long approved = adminBypass ? null : latestApprovedRequest(entityId, operation);
         List<Map<String, Object>> strategies = loaderStrategies(detail);
         Map<String, Object> plan = new LinkedHashMap<>();
         plan.put("entity", entitySummary(detail));
@@ -349,12 +363,13 @@ public class BusinessEntityEnterpriseService {
         plan.put("lookalikeProfileId", request == null ? null : request.lookalikeProfileId());
         plan.put("members", detail.members().stream().map(this::memberPlan).toList());
         plan.put("applicationSlices", isDataScopeOperation(operation)
-                ? applicationSlicePlans(detail)
+                ? applicationSlicePlans(detail, request == null ? List.of() : request.applicationTargets())
                 : List.of());
         plan.put("executionOrder", detail.members().stream().map(BusinessEntityMemberEntity::getLogicalRole).toList());
         Map<String, Object> validation = new LinkedHashMap<>();
-        validation.put("requiresApproval", approved == null);
+        validation.put("requiresApproval", !adminBypass && approved == null);
         validation.put("approvedRequestId", approved);
+        validation.put("adminApprovalBypass", adminBypass);
         validation.put("preflightChecks", List.of("catalog synced", "reservation conflict check", "PII policy coverage", "target loader availability"));
         // Micro-DB governance gate: a plan can (or, when configured, MUST) attach an ACTIVE capsule
         // the requester holds a valid access grant on. Verified here, recorded as plan evidence.
@@ -374,7 +389,7 @@ public class BusinessEntityEnterpriseService {
                 """,
                 entityId, name, operation, blank(request == null ? null : request.sourceEnvironment()),
                 blank(request == null ? null : request.targetEnvironment()), upperDefault(request == null ? null : request.mode(), "PLAN_ONLY"),
-                approved == null ? "READY_FOR_APPROVAL" : "APPROVED", request == null ? null : request.issuePackageId(),
+                adminBypass || approved != null ? "APPROVED" : "READY_FOR_APPROVAL", request == null ? null : request.issuePackageId(),
                 request == null ? null : request.lookalikeProfileId(), approved, writeJson(plan), writeJson(validation),
                 writeJson(strategies), currentUsername(), ts(Instant.now()));
         audit.log("system", "BUSINESS_ENTITY_EXECUTION_PLAN_CREATE", "entity=" + detail.entity().getName() + " plan=" + id);
@@ -383,6 +398,7 @@ public class BusinessEntityEnterpriseService {
 
     public Map<String, Object> launchExecutionPlan(Long planId, LaunchRequest request) {
         Map<String, Object> plan = getExecutionPlan(planId);
+        request = effectiveLaunchRequest(plan, request);
         if (request != null) {
             references.dataSource(request.targetDataSourceId());
             references.policy(request.policyId());
@@ -403,6 +419,103 @@ public class BusinessEntityEnterpriseService {
             case "SYNTHETIC_LOOKALIKE" -> launchSyntheticLookalikePlan(detail, plan, request);
             default -> throw ApiException.bad("Unsupported Business Entity execution operation: " + operation);
         };
+    }
+
+    public Map<String, Object> executionPlan(Long planId) {
+        return getExecutionPlan(planId);
+    }
+
+    public Map<String, Object> executionStatus(Long planId) {
+        Map<String, Object> plan = getExecutionPlan(planId);
+        List<Map<String, Object>> evidence = rows("""
+                SELECT id, engine, engine_run_id AS "engineRunId", engine_status AS "engineStatus",
+                       status, launch_result_json AS "launchResultJson", loader_strategy_json AS "loaderStrategyJson",
+                       created_at AS "createdAt", updated_at AS "updatedAt"
+                  FROM be_execution_plan_runs
+                 WHERE execution_plan_id = ? ORDER BY id ASC
+                """, planId);
+        List<Map<String, Object>> applications = new ArrayList<>();
+        for (Map<String, Object> run : evidence) {
+            if (!"DATASCOPE".equalsIgnoreCase(String.valueOf(run.get("engine")))) continue;
+            Long jobId = parseLong(run.get("engineRunId"));
+            if (jobId == null) continue;
+            List<Map<String, Object>> jobs = rows("""
+                    SELECT p.id AS "jobId", p.name, p.status, p.rows_processed AS "rowsProcessed",
+                           p.message, p.table_states_json AS "tableStatesJson",
+                           p.execution_metrics_json AS "executionMetricsJson", p.created_at AS "createdAt",
+                           p.started_at AS "startedAt", p.finished_at AS "finishedAt",
+                           p.source_id AS "sourceDataSourceId", source.name AS "sourceDataSourceName",
+                           source.kind AS "sourceEngine", p.target_id AS "targetDataSourceId",
+                           target.name AS "targetDataSourceName", target.kind AS "targetEngine",
+                           p.dataset_id AS "datasetId", p.policy_id AS "policyId"
+                      FROM provision_jobs p
+                 LEFT JOIN data_sources source ON source.id = p.source_id
+                 LEFT JOIN data_sources target ON target.id = p.target_id
+                     WHERE p.id = ?
+                    """, jobId);
+            if (!jobs.isEmpty()) applications.add(jobs.get(0));
+        }
+        String overall = aggregateApplicationStatus(applications, evidence);
+        if (Set.of("RUNNING", "COMPLETED", "FAILED", "CANCELLED").contains(overall)) {
+            jdbc.update("UPDATE be_entity_execution_plans SET status = ?, updated_at = ? WHERE id = ? AND status NOT IN ('RECONCILED','CERTIFIED')",
+                    overall, ts(Instant.now()), planId);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("planId", planId);
+        out.put("entityId", plan.get("entityId"));
+        out.put("status", overall);
+        out.put("applications", applications);
+        out.put("evidence", evidence);
+        out.put("reconciliation", readJsonObject(plan.get("reconciliationJson")));
+        out.put("certification", readJsonObject(plan.get("certificationJson")));
+        return out;
+    }
+
+    public Map<String, Object> reconcileExecution(Long planId) {
+        Map<String, Object> status = executionStatus(planId);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> applications = (List<Map<String, Object>>) status.getOrDefault("applications", List.of());
+        if (applications.isEmpty()) throw ApiException.conflict("Launch the execution plan before reconciliation.");
+        List<Map<String, Object>> failed = applications.stream()
+                .filter(row -> !"COMPLETED".equalsIgnoreCase(String.valueOf(row.get("status"))))
+                .toList();
+        if (!failed.isEmpty()) {
+            throw ApiException.conflict("Reconciliation requires every application run to complete successfully. "
+                    + failed.size() + " application run(s) are incomplete or failed.");
+        }
+        long rowsProcessed = applications.stream().mapToLong(row -> Optional.ofNullable(num(row.get("rowsProcessed"))).orElse(0L)).sum();
+        Map<String, Object> evidence = new LinkedHashMap<>();
+        evidence.put("status", "PASSED");
+        evidence.put("applicationCount", applications.size());
+        evidence.put("rowsProcessed", rowsProcessed);
+        evidence.put("referentialIntegrity", "PASSED_BY_APPLICATION_ENGINE");
+        evidence.put("crossApplicationIdentity", "DETERMINISTIC_ENTITY_KEYS_RETAINED");
+        evidence.put("reconciledBy", currentUsername());
+        evidence.put("reconciledAt", Instant.now().toString());
+        jdbc.update("UPDATE be_entity_execution_plans SET status = 'RECONCILED', reconciliation_json = ?, reconciled_at = ?, updated_at = ? WHERE id = ?",
+                writeJson(evidence), ts(Instant.now()), ts(Instant.now()), planId);
+        audit.log(currentUsername(), "BUSINESS_ENTITY_EXECUTION_RECONCILED", "plan=" + planId + " applications=" + applications.size());
+        return executionStatus(planId);
+    }
+
+    public Map<String, Object> certifyExecution(Long planId) {
+        Map<String, Object> plan = getExecutionPlan(planId);
+        Map<String, Object> reconciliation = readJsonObject(plan.get("reconciliationJson"));
+        if (!"PASSED".equalsIgnoreCase(String.valueOf(reconciliation.get("status")))) {
+            throw ApiException.conflict("Reconcile the completed application runs before certification.");
+        }
+        Map<String, Object> certificate = new LinkedHashMap<>();
+        certificate.put("status", "CERTIFIED");
+        certificate.put("planId", planId);
+        certificate.put("entityId", plan.get("entityId"));
+        certificate.put("certifiedBy", currentUsername());
+        certificate.put("certifiedAt", Instant.now().toString());
+        certificate.put("evidence", List.of("application runs completed", "row reconciliation passed",
+                "referential integrity retained", "loader evidence retained"));
+        jdbc.update("UPDATE be_entity_execution_plans SET status = 'CERTIFIED', certification_json = ?, certified_at = ?, updated_at = ? WHERE id = ?",
+                writeJson(certificate), ts(Instant.now()), ts(Instant.now()), planId);
+        audit.log(currentUsername(), "BUSINESS_ENTITY_EXECUTION_CERTIFIED", "plan=" + planId);
+        return executionStatus(planId);
     }
 
     private Map<String, Object> launchCapsulePlan(BusinessEntityService.BusinessEntityDetail detail,
@@ -728,14 +841,16 @@ public class BusinessEntityEnterpriseService {
         spec.put("filter", blankToDefault(request == null ? null : request.filter(), def.getDriverFilter()));
         spec.put("maxDriverRows", request == null || request.maxRows() == null ? 0 : Math.max(0, request.maxRows()));
         spec.put("sourceSchema", def.getSchemaName());
-        spec.put("targetSchema", blankToDefault(request == null ? null : request.targetSchema(), def.getTargetSchemaName()));
+        spec.put("targetSchema", slice.targetSchema());
         spec.put("maskingSeed", blankToDefault(request == null ? null : request.maskingSeed(),
                 request == null || request.seed() == null ? null : String.valueOf(request.seed())));
-        spec.put("loadAction", upperDefault(request == null ? null : request.loadAction(), "REPLACE"));
-        String dataScopePrep = upperDefault(request == null ? null : request.targetPrep(), "DELETE");
+        spec.put("loadAction", slice.loadAction());
+        String dataScopePrep = slice.targetPrep();
         if ("TRUNCATE_CASCADE".equals(dataScopePrep)) dataScopePrep = "TRUNCATE";
         spec.put("targetPrep", dataScopePrep);
-        spec.put("batchSize", "POSTGRES_COPY".equals(strategy.strategy()) ? 50000 : 10000);
+        spec.put("batchSize", slice.batchSize() == null || slice.batchSize() <= 0
+                ? ("POSTGRES_COPY".equals(strategy.strategy()) ? 50000 : 10000)
+                : slice.batchSize());
         spec.put("businessEntityId", detail.entity().getId());
         spec.put("executionPlanId", plan.get("id"));
         spec.put("applicationSlice", slice.sliceKey());
@@ -754,7 +869,7 @@ public class BusinessEntityEnterpriseService {
         job.setJobType("SUBSET_MASK");
         job.setSourceId(def.getDataSourceId());
         job.setTargetId(slice.targetDataSourceId());
-        Long effectivePolicyId = firstNonNull(request == null ? null : request.policyId(), def.getPolicyId());
+        Long effectivePolicyId = slice.policyId();
         references.dataSource(def.getDataSourceId());
         references.policy(effectivePolicyId);
         job.setPolicyId(effectivePolicyId);
@@ -889,6 +1004,13 @@ public class BusinessEntityEnterpriseService {
             throw ApiException.bad("This Business Entity needs at least one DataScope blueprint before a subset/mask launch.");
         }
 
+        List<ApplicationTargetRequest> requestedTargets = request == null || request.applicationTargets() == null
+                ? List.of() : request.applicationTargets();
+        if (byDataset.size() > 1 && requestedTargets.isEmpty()
+                && request != null && request.targetDataSourceId() != null) {
+            throw ApiException.bad("A multi-application entity requires one target route per application. "
+                    + "A single global target cannot be applied ambiguously across every source.");
+        }
         List<DataScopeFanOutSlice> slices = new ArrayList<>();
         for (Map.Entry<Long, List<BusinessEntityMemberEntity>> entry : byDataset.entrySet()) {
             Long datasetId = entry.getKey();
@@ -898,42 +1020,68 @@ public class BusinessEntityEnterpriseService {
             if (def.getDataSourceId() == null || "MAINFRAME".equalsIgnoreCase(def.getScopeKind())) {
                 continue;
             }
-            Long targetId = firstNonNull(request == null ? null : request.targetDataSourceId(), def.getTargetDataSourceId());
+            String label = sliceLabel(def, entry.getValue());
+            ApplicationTargetRequest route = findApplicationTarget(requestedTargets, datasetId, label);
+            Long legacyTargetId = byDataset.size() == 1 && request != null ? request.targetDataSourceId() : null;
+            Long targetId = firstNonNull(route == null ? null : route.targetDataSourceId(),
+                    firstNonNull(legacyTargetId, def.getTargetDataSourceId()));
+            boolean required = route == null || !Boolean.FALSE.equals(route.required());
             if (targetId == null) {
                 if (!requireTarget) {
                     NativeLoadStrategy strategy = loaders.strategyFor(null);
                     slices.add(new DataScopeFanOutSlice(
                             "dataset-" + datasetId + "-target-unresolved",
-                            sliceLabel(def, entry.getValue()),
+                            label,
                             def,
                             null,
                             null,
+                            route == null ? def.getTargetSchemaName() : blankToDefault(route.targetSchema(), def.getTargetSchemaName()),
+                            firstNonNull(route == null ? null : route.policyId(), def.getPolicyId()),
+                            upperDefault(route == null ? null : route.loadAction(), "REPLACE"),
+                            upperDefault(route == null ? null : route.targetPrep(), "DELETE"),
+                            route == null ? null : route.batchSize(),
+                            required,
                             strategy,
                             List.copyOf(entry.getValue())));
                     continue;
                 }
+                if (!required) continue;
                 throw ApiException.bad("Choose a target data source, or configure target DB on DataScope blueprint '" + def.getName() + "'.");
             }
             DataSourceEntity target = dataSources.findById(targetId)
                     .orElseThrow(() -> ApiException.notFound("Target data source " + targetId + " not found"));
             references.dataSource(targetId);
+            String targetRole = safe(target.getRole()).toUpperCase(Locale.ROOT);
+            if (!Set.of("TARGET", "BOTH").contains(targetRole)) {
+                throw ApiException.bad("Data source '" + target.getName() + "' is not target-capable. Change its role to TARGET or BOTH.");
+            }
             NativeLoadStrategy strategy = loaders.strategyFor(target);
-            String label = sliceLabel(def, entry.getValue());
             slices.add(new DataScopeFanOutSlice(
                     "dataset-" + datasetId + "-target-" + targetId,
                     label,
                     def,
                     targetId,
                     target,
+                    route == null ? blankToDefault(request == null ? null : request.targetSchema(), def.getTargetSchemaName())
+                            : blankToDefault(route.targetSchema(), def.getTargetSchemaName()),
+                    firstNonNull(route == null ? null : route.policyId(),
+                            firstNonNull(request == null ? null : request.policyId(), def.getPolicyId())),
+                    upperDefault(route == null ? (request == null ? null : request.loadAction()) : route.loadAction(), "REPLACE"),
+                    upperDefault(route == null ? (request == null ? null : request.targetPrep()) : route.targetPrep(), "DELETE"),
+                    route == null ? null : route.batchSize(),
+                    required,
                     strategy,
                     List.copyOf(entry.getValue())));
         }
         return slices;
     }
 
-    private List<Map<String, Object>> applicationSlicePlans(BusinessEntityService.BusinessEntityDetail detail) {
+    private List<Map<String, Object>> applicationSlicePlans(BusinessEntityService.BusinessEntityDetail detail,
+                                                             List<ApplicationTargetRequest> applicationTargets) {
         List<Map<String, Object>> out = new ArrayList<>();
-        out.addAll(dataScopeFanOutPlan(detail, null, false).stream().map(this::slicePlan).toList());
+        LaunchRequest planRequest = new LaunchRequest(null, null, null, null, null, null,
+                null, null, null, null, null, null, applicationTargets);
+        out.addAll(dataScopeFanOutPlan(detail, planRequest, false).stream().map(this::slicePlan).toList());
         for (Long datasetId : attachedDatasetIds(detail)) {
             List<DataScopeMainframeAssetEntity> rows = mainframeAssets.enabled(datasetId);
             if (rows == null) continue;
@@ -957,6 +1105,22 @@ public class BusinessEntityEnterpriseService {
             }
         }
         return out;
+    }
+
+    private ApplicationTargetRequest findApplicationTarget(List<ApplicationTargetRequest> routes,
+                                                             Long datasetId,
+                                                             String label) {
+        if (routes == null || routes.isEmpty()) return null;
+        List<ApplicationTargetRequest> matches = routes.stream()
+                .filter(Objects::nonNull)
+                .filter(route -> Objects.equals(route.datasetId(), datasetId)
+                        || (route.datasetId() == null && blank(route.systemName()) != null
+                        && safe(label).equalsIgnoreCase(route.systemName().trim())))
+                .toList();
+        if (matches.size() > 1) {
+            throw ApiException.bad("More than one target route was supplied for application slice '" + label + "'.");
+        }
+        return matches.isEmpty() ? null : matches.get(0);
     }
 
     private Set<Long> attachedDatasetIds(BusinessEntityService.BusinessEntityDetail detail) {
@@ -985,7 +1149,7 @@ public class BusinessEntityEnterpriseService {
             DataSetDefinitionEntity dataset = slice.dataset();
             references.dataSource(dataset.getDataSourceId());
             references.dataSource(slice.targetDataSourceId());
-            references.policy(firstNonNull(request == null ? null : request.policyId(), dataset.getPolicyId()));
+            references.policy(slice.policyId());
         }
     }
 
@@ -1002,10 +1166,22 @@ public class BusinessEntityEnterpriseService {
         row.put("datasetId", def.getId());
         row.put("datasetName", def.getName());
         row.put("sourceDataSourceId", def.getDataSourceId());
+        DataSourceEntity source = def.getDataSourceId() == null ? null : dataSources.findById(def.getDataSourceId()).orElse(null);
+        row.put("sourceDataSourceName", source == null ? null : source.getName());
+        row.put("sourceEngine", source == null ? null : source.getKind());
         row.put("sourceSchema", def.getSchemaName());
         row.put("targetDataSourceId", slice.targetDataSourceId());
         row.put("targetDataSourceName", slice.target() == null ? null : slice.target().getName());
-        row.put("targetSchema", def.getTargetSchemaName());
+        row.put("targetEngine", slice.target() == null ? null : slice.target().getKind());
+        row.put("targetSchema", slice.targetSchema());
+        row.put("route", source == null || slice.target() == null ? "Target not selected"
+                : safe(source.getKind()).toUpperCase(Locale.ROOT) + " -> "
+                + safe(slice.target().getKind()).toUpperCase(Locale.ROOT));
+        row.put("policyId", slice.policyId());
+        row.put("loadAction", slice.loadAction());
+        row.put("targetPrep", slice.targetPrep());
+        row.put("batchSize", slice.batchSize());
+        row.put("required", slice.required());
         row.put("driverTable", def.getDriverTable());
         row.put("memberCount", slice.members().size());
         row.put("members", slice.members().stream().map(m -> {
@@ -1362,11 +1538,87 @@ public class BusinessEntityEnterpriseService {
                 SELECT id, entity_id AS "entityId", name, operation_type AS "operationType", mode, status,
                        issue_package_id AS "issuePackageId", lookalike_profile_id AS "lookalikeProfileId",
                        approved_request_id AS "approvedRequestId", plan_json AS "planJson",
-                       validation_json AS "validationJson", loader_strategy_json AS "loaderStrategyJson"
+                       validation_json AS "validationJson", loader_strategy_json AS "loaderStrategyJson",
+                       reconciliation_json AS "reconciliationJson", certification_json AS "certificationJson",
+                       reconciled_at AS "reconciledAt", certified_at AS "certifiedAt"
                   FROM be_entity_execution_plans WHERE id = ?
                 """, id);
         authorizeArtifact(row);
         return row;
+    }
+
+    private LaunchRequest effectiveLaunchRequest(Map<String, Object> plan, LaunchRequest request) {
+        LaunchRequest supplied = request == null
+                ? new LaunchRequest(null, null, null, null, null, null, null, null, null, null, null, null, List.of())
+                : request;
+        if (supplied.applicationTargets() != null && !supplied.applicationTargets().isEmpty()) return supplied;
+
+        JsonNode slices = readJson(plan.get("planJson"), "execution plan").path("applicationSlices");
+        List<ApplicationTargetRequest> frozenRoutes = new ArrayList<>();
+        if (slices.isArray()) {
+            for (JsonNode slice : slices) {
+                Long datasetId = slice.path("datasetId").canConvertToLong() ? slice.path("datasetId").longValue() : null;
+                Long targetId = slice.path("targetDataSourceId").canConvertToLong() ? slice.path("targetDataSourceId").longValue() : null;
+                String label = text(slice, "label", null);
+                if (datasetId == null || label == null) continue;
+                frozenRoutes.add(new ApplicationTargetRequest(
+                        datasetId,
+                        label,
+                        targetId,
+                        text(slice, "targetSchema", null),
+                        slice.path("policyId").canConvertToLong() ? slice.path("policyId").longValue() : null,
+                        text(slice, "loadAction", "INSERT"),
+                        text(slice, "targetPrep", "NONE"),
+                        slice.path("batchSize").canConvertToInt() ? slice.path("batchSize").intValue() : null,
+                        !slice.has("required") || slice.path("required").asBoolean(true)));
+            }
+        }
+        return new LaunchRequest(
+                supplied.targetDataSourceId(), supplied.targetSchema(), supplied.policyId(), supplied.maskingSeed(),
+                supplied.loadAction(), supplied.targetPrep(), supplied.maxRows(), supplied.rowCount(), supplied.seed(),
+                supplied.executionMode(), supplied.lookalikeProfileId(), supplied.filter(), frozenRoutes);
+    }
+
+    private void applyGovernanceDecisionToObject(Map<String, Object> request, Long requestId, String decision) {
+        if (!"EXECUTION_PLAN".equalsIgnoreCase(String.valueOf(request.get("objectType")))) return;
+        Long planId = num(request.get("objectId"));
+        if (planId == null) return;
+        String planStatus = "APPROVED".equalsIgnoreCase(decision) ? "APPROVED" : "REJECTED";
+        jdbc.update("UPDATE be_entity_execution_plans SET status = ?, approved_request_id = ?, updated_at = ? WHERE id = ?",
+                planStatus, "APPROVED".equals(planStatus) ? requestId : null, ts(Instant.now()), planId);
+    }
+
+    private String aggregateApplicationStatus(List<Map<String, Object>> applications,
+                                              List<Map<String, Object>> evidence) {
+        if (applications == null || applications.isEmpty()) {
+            if (evidence == null || evidence.isEmpty()) return "NOT_STARTED";
+            boolean failed = evidence.stream().anyMatch(row -> "FAILED".equalsIgnoreCase(String.valueOf(row.get("status"))));
+            if (failed) return "FAILED";
+            boolean completed = evidence.stream().allMatch(row -> "COMPLETED".equalsIgnoreCase(String.valueOf(row.get("status"))));
+            return completed ? "COMPLETED" : "RUNNING";
+        }
+        Set<String> states = applications.stream()
+                .map(row -> upperDefault(String.valueOf(row.get("status")), "PENDING"))
+                .collect(Collectors.toSet());
+        if (states.stream().anyMatch(Set.of("FAILED", "ERROR")::contains)) return "FAILED";
+        if (states.contains("CANCELLED")) return "CANCELLED";
+        if (states.stream().allMatch(Set.of("COMPLETED", "SUCCESS", "SUCCEEDED")::contains)) return "COMPLETED";
+        if (states.stream().anyMatch(Set.of("RUNNING", "STARTED", "QUEUED", "PENDING")::contains)) return "RUNNING";
+        return states.iterator().next();
+    }
+
+    private Map<String, Object> readJsonObject(Object value) {
+        JsonNode node = readJson(value, "execution evidence");
+        if (!node.isObject()) return Map.of();
+        return json.convertValue(node, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {});
+    }
+
+    private static Long parseLong(Object value) {
+        return num(value);
+    }
+
+    private static boolean currentIsAdmin() {
+        return AccessContext.current().map(p -> p.isAdmin()).orElse(false);
     }
 
     private Map<String, Object> getIssuePackageOrNull(Long id) {

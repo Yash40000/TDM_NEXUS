@@ -4,7 +4,7 @@ import { useMemo, useState } from 'react';
 import { ActionIcon, Badge, Button, Group, Modal, Stack, Text, TextInput, Tooltip } from '@mantine/core';
 import { useDisclosure, useLocalStorage } from '@mantine/hooks';
 import { notifications } from '@mantine/notifications';
-import { IconEdit, IconGitMerge, IconLink, IconLock, IconPlus, IconShieldSearch, IconTablePlus, IconTrash } from '@tabler/icons-react';
+import { IconEdit, IconGitMerge, IconLink, IconLock, IconPlus, IconRoute, IconShieldSearch, IconTablePlus, IconTrash } from '@tabler/icons-react';
 import { useMutation, useQueries, useQueryClient } from '@tanstack/react-query';
 import Link from 'next/link';
 
@@ -16,6 +16,7 @@ import { ArchitectureCanvas } from './architecture-canvas';
 import { CrossLinkDrawer } from './cross-link-drawer';
 import { FieldIntelligenceWorkspace } from './field-intelligence-workspace';
 import { MergeDrawer, type EntityMergeDraft } from './merge-drawer';
+import { EntityOperationWorkspace } from './entity-operation-workspace';
 import { emptyPlan, TablePlanningWorkspace } from './table-planning-workspace';
 import type {
   ApplicationSlice,
@@ -56,6 +57,7 @@ export function EntityArchitecturePage() {
   const [fieldWorkspaceOpened, fieldWorkspace] = useDisclosure(false);
   const [tablePlanOpened, tablePlanWorkspace] = useDisclosure(false);
   const [createModelOpened, createModel] = useDisclosure(false);
+  const [operationOpened, operationWorkspace] = useDisclosure(false);
   const readOnly = modelStatus === 'CREATED';
   const totalTables = applications.reduce((count, application) => count + application.tables.length, 0);
 
@@ -178,9 +180,14 @@ export function EntityArchitecturePage() {
         <Group gap="sm">
           {applications.length ? <Badge color={readOnly ? 'green' : 'blue'} variant="light" leftSection={readOnly ? <IconLock size={12} /> : undefined}>{readOnly ? `${modelName || 'Entity application'} / published` : 'Draft architecture'}</Badge> : null}
           {entity?.id ? (
-            <Button component={Link} href="/business-entities" variant="subtle" size="sm">
-              Open {entity.name || 'business entity'}
-            </Button>
+            <>
+              <Button component={Link} href="/business-entities" variant="subtle" size="sm">
+                Open {entity.name || 'business entity'}
+              </Button>
+              <Button leftSection={<IconRoute size={17} />} onClick={operationWorkspace.open}>
+                Plan &amp; provision
+              </Button>
+            </>
           ) : null}
           {!readOnly ? <Button
             variant="default"
@@ -350,6 +357,12 @@ export function EntityArchitecturePage() {
           ]);
           setEntity(null);
         }}
+      />
+      <EntityOperationWorkspace
+        opened={operationOpened}
+        entity={entity}
+        applications={applications}
+        onClose={operationWorkspace.close}
       />
       <Modal opened={createModelOpened} onClose={createModel.close} title="Create entity application" centered size="md">
         <Stack gap="md">

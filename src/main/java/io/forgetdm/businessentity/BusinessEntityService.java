@@ -183,12 +183,103 @@ public class BusinessEntityService {
         body.setRootTable(rootTable);
         body.setBusinessKeyColumns(rootKeys);
         BusinessEntityDefinitionEntity saved = create(body);
+        Map<String, DataSetDefinitionEntity> executableSlices = createArchitectureDataScopeSlices(
+                saved, requestedMembers, rootTable, rootKeys);
+        for (BusinessEntityMemberEntity member : requestedMembers) {
+            DataSetDefinitionEntity slice = executableSlices.get(applicationScope(member));
+            if (slice != null) member.setDatasetId(slice.getId());
+        }
+        DataSetDefinitionEntity primarySlice = requestedMembers.stream()
+                .filter(member -> rootTable.equalsIgnoreCase(String.valueOf(member.getTableName()))
+                        && rootKeys.equalsIgnoreCase(String.valueOf(member.getKeyColumns())))
+                .map(member -> executableSlices.get(applicationScope(member)))
+                .filter(Objects::nonNull)
+                .findFirst()
+                .orElse(executableSlices.values().iterator().next());
+        saved.setPrimaryDatasetId(primarySlice.getId());
+        saved.setUpdatedAt(Instant.now());
+        defs.save(saved);
         replaceMembers(saved.getId(), requestedMembers);
         audit.log(currentUsername(), "BUSINESS_ENTITY_ARCHITECTURE_CREATE",
                 "Created cross-application architecture " + saved.getName()
                         + " across " + applicationScopes.size() + " application scopes on "
                         + sourceIds.size() + " data sources");
         return getDetail(saved.getId());
+    }
+
+    /**
+     * Entity Architecture is an executable design surface. Each physical application becomes an
+     * independent DataScope slice so source and target engines can be chosen independently later.
+     */
+    private Map<String, DataSetDefinitionEntity> createArchitectureDataScopeSlices(
+            BusinessEntityDefinitionEntity entity,
+            List<BusinessEntityMemberEntity> requestedMembers,
+            String rootTable,
+            String rootKeys) {
+        Map<String, List<BusinessEntityMemberEntity>> grouped = requestedMembers.stream()
+                .collect(Collectors.groupingBy(BusinessEntityService::applicationScope,
+                        LinkedHashMap::new, Collectors.toList()));
+        Map<String, DataSetDefinitionEntity> created = new LinkedHashMap<>();
+        for (Map.Entry<String, List<BusinessEntityMemberEntity>> entry : grouped.entrySet()) {
+            List<BusinessEntityMemberEntity> applicationMembers = entry.getValue();
+            BusinessEntityMemberEntity first = applicationMembers.get(0);
+            BusinessEntityMemberEntity driver = applicationMembers.stream()
+                    .filter(member -> rootTable.equalsIgnoreCase(String.valueOf(member.getTableName()))
+                            && rootKeys.equalsIgnoreCase(String.valueOf(member.getKeyColumns())))
+                    .findFirst()
+                    .orElseGet(() -> applicationMembers.stream()
+                            .filter(member -> trimToNull(member.getKeyColumns()) != null)
+                            .findFirst().orElse(first));
+
+            DataSetDefinitionEntity definition = new DataSetDefinitionEntity();
+            definition.setName(architectureSliceName(entity, first));
+            definition.setDescription("Executable Entity Architecture slice for "
+                    + displayApplication(first) + " in " + entity.getName());
+            definition.setScopeKind("RELATIONAL");
+            definition.setDataSourceId(first.getDataSourceId());
+            definition.setSchemaName(first.getSchemaName());
+            definition.setDriverTable(driver.getTableName());
+            definition.setDriverFilter(driver.getSubsetWhereClause());
+            definition.setGlobalQ1(true);
+            definition.setGlobalQ2(true);
+            DataSetDefinitionEntity savedDefinition = dataSetService.create(definition);
+
+            List<TableProfileEntity> profiles = new ArrayList<>();
+            for (BusinessEntityMemberEntity member : applicationMembers) {
+                TableProfileEntity profile = new TableProfileEntity();
+                profile.setSourceDataSourceId(member.getDataSourceId());
+                profile.setSourceSchemaName(member.getSchemaName());
+                profile.setTableName(member.getTableName());
+                profile.setTargetTableName(trimToNull(member.getTableAlias()) == null
+                        ? member.getTableName() : member.getTableAlias());
+                profile.setIncluded(member.isIncludeInSubset());
+                profile.setFilterExpr(member.getSubsetWhereClause());
+                profile.setReferentialStrategy("INHERIT");
+                profile.setQ1Mode(member.isTraverseParents() ? "YES" : "NO");
+                profile.setQ2Mode(member.isTraverseChildren() ? "YES" : "NO");
+                profile.setLoadPriority(member.getOrdinalNo());
+                profiles.add(profile);
+            }
+            dataSetService.saveProfiles(savedDefinition.getId(), profiles);
+            created.put(entry.getKey(), savedDefinition);
+        }
+        return created;
+    }
+
+    private static String architectureSliceName(BusinessEntityDefinitionEntity entity,
+                                                BusinessEntityMemberEntity member) {
+        String base = "EA-" + entity.getId() + "-" + displayApplication(member);
+        String clean = base.replaceAll("[^A-Za-z0-9._-]+", "-")
+                .replaceAll("-+", "-")
+                .replaceAll("^-|-$", "");
+        if (clean.length() > 64) clean = clean.substring(0, 64).replaceAll("-$", "");
+        return clean.length() >= 8 ? clean : "EA-" + entity.getId() + "-application";
+    }
+
+    private static String displayApplication(BusinessEntityMemberEntity member) {
+        String system = trimToNull(member.getSystemName());
+        if (system != null) return system;
+        return "source-" + member.getDataSourceId() + "-" + norm(member.getSchemaName());
     }
 
     @Transactional

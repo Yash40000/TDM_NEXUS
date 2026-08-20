@@ -346,6 +346,26 @@ public class BusinessEntityController {
         return enterprise.launchExecutionPlan(planId, body);
     }
 
+    @GetMapping("/execution-plans/{planId}")
+    public java.util.Map<String, Object> executionPlan(@PathVariable Long planId) {
+        return enterprise.executionPlan(planId);
+    }
+
+    @GetMapping("/execution-plans/{planId}/status")
+    public java.util.Map<String, Object> executionStatus(@PathVariable Long planId) {
+        return enterprise.executionStatus(planId);
+    }
+
+    @PostMapping("/execution-plans/{planId}/reconcile")
+    public java.util.Map<String, Object> reconcileExecution(@PathVariable Long planId) {
+        return enterprise.reconcileExecution(planId);
+    }
+
+    @PostMapping("/execution-plans/{planId}/certify")
+    public java.util.Map<String, Object> certifyExecution(@PathVariable Long planId) {
+        return enterprise.certifyExecution(planId);
+    }
+
     @PostMapping("/{id}/operational-packages")
     public java.util.Map<String, Object> createOperationalPackage(
             @PathVariable Long id,
