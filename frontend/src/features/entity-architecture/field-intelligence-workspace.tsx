@@ -85,6 +85,16 @@ const DETERMINISTIC_LINK_FUNCTIONS = new Set([
   'CREDIT_CARD',
   'SSN'
 ]);
+const LOOKUP_MASK_FUNCTIONS = new Set(['HASH_LOOKUP', 'DIRECT_LOOKUP']);
+type RulePropagation = 'NONE' | 'MASK' | 'GENERATE' | 'LOOKUP' | 'PASSTHROUGH';
+
+const EXECUTION_ACTIONS: Array<{ value: NonNullable<ArchitectureFieldRule['executionAction']>; label: string }> = [
+  { value: 'PASSTHROUGH', label: 'Passthrough · copy source value' },
+  { value: 'MASK', label: 'Mask · transform source value' },
+  { value: 'GENERATE', label: 'Generate · create synthetic value' },
+  { value: 'LOOKUP', label: 'Lookup · governed deterministic lookup' },
+  { value: 'SUPPRESS', label: 'Suppress · omit this field' }
+];
 
 export function FieldIntelligenceWorkspace({
   opened,
@@ -113,7 +123,7 @@ export function FieldIntelligenceWorkspace({
       const preferredTable = preferredApplication?.tables.find((table) => normalize(table) === normalize(initialSelection?.table))
         || preferredApplication?.tables[0]
         || '';
-      setDraftRules(rules);
+      setDraftRules(normalizeLegacyLinkedRules(rules));
       setSelectedSliceId(preferredApplication?.id || '');
       setSelectedTable(preferredTable);
       setExpandedField(initialSelection?.table ? preferredTable : null);
@@ -169,7 +179,9 @@ export function FieldIntelligenceWorkspace({
       field.dataType,
       field.rule.piiType,
       field.rule.maskFunction,
-      field.rule.generator
+      field.rule.generator,
+      field.rule.fieldPath,
+      field.rule.executionAction
     ].some((value) => normalize(value).includes(needle))) : fieldViews;
   }, [fieldViews, search]);
   const tableRules = useMemo(() => draftRules.filter((rule) =>
@@ -245,14 +257,27 @@ export function FieldIntelligenceWorkspace({
   const saveMutation = useMutation({
     mutationFn: async () => {
       if (!selectedApplication) throw new Error('Choose an application first.');
+      const invalidSubfield = tableRules.find((rule) => rule.fieldPath && !validFieldPath(rule.fieldPath));
+      if (invalidSubfield) throw new Error(`${invalidSubfield.column} has an invalid structured subfield path. Use JSONPath beginning with $ or XPath beginning with /.`);
+      const subfieldKeys = tableRules.filter((rule) => rule.fieldPath).map((rule) => `${normalize(rule.column)}|${normalize(rule.fieldPath)}`);
+      if (new Set(subfieldKeys).size !== subfieldKeys.length) throw new Error('Structured subfield paths must be unique within each column.');
       const unsafeLinkedRule = tableRules.find((rule) => rule.dependencyGroup
+        && ['MASK', 'LOOKUP'].includes(rule.executionAction || '')
         && rule.maskFunction
         && !DETERMINISTIC_LINK_FUNCTIONS.has(rule.maskFunction));
       if (unsafeLinkedRule) {
         throw new Error(`${unsafeLinkedRule.column} is linked to another application. Choose a deterministic masking function before saving.`);
       }
+      const incompleteAction = tableRules.find((rule) => (rule.executionAction === 'MASK' && !rule.maskFunction)
+        || (rule.executionAction === 'GENERATE' && !rule.generator)
+        || (rule.executionAction === 'LOOKUP'
+          && (!LOOKUP_MASK_FUNCTIONS.has(rule.maskFunction || '') || !String(rule.maskParam1 || '').trim())));
+      if (incompleteAction) {
+        throw new Error(`${incompleteAction.column} has an incomplete ${incompleteAction.executionAction} action. Choose a compatible function or generator and provide its required parameters first.`);
+      }
       const persisted: PersistedFinding[] = [];
       for (const rule of tableRules) {
+        if (rule.fieldPath) continue;
         if (!rule.piiType || !rule.piiStatus) continue;
         const body = {
           status: rule.piiStatus.toUpperCase(),
@@ -291,9 +316,9 @@ export function FieldIntelligenceWorkspace({
     })
   });
 
-  const updateRule = (field: FieldView, patch: Partial<ArchitectureFieldRule>, propagateMask = false) => {
+  const updateRule = (field: FieldView, patch: Partial<ArchitectureFieldRule>, propagation: RulePropagation = 'NONE') => {
     if (!selectedApplication || readOnly) return;
-    if (propagateMask && patch.maskFunction && !DETERMINISTIC_LINK_FUNCTIONS.has(patch.maskFunction)) {
+    if ((propagation === 'MASK' || propagation === 'LOOKUP') && patch.maskFunction && !DETERMINISTIC_LINK_FUNCTIONS.has(patch.maskFunction)) {
       notifications.show({
         color: 'yellow',
         title: 'Choose a relationship-safe mask',
@@ -303,7 +328,7 @@ export function FieldIntelligenceWorkspace({
     }
     setDraftRules((current) => {
       const endpoint = endpointKey(selectedApplication.id, effectiveTable, field.column);
-      const component = propagateMask ? connectedFieldKeys(endpoint, crossLinks) : new Set([endpoint]);
+      const component = propagation !== 'NONE' ? connectedFieldKeys(endpoint, crossLinks) : new Set([endpoint]);
       let next = current;
       component.forEach((key) => {
         const target = decodeEndpoint(key);
@@ -315,12 +340,57 @@ export function FieldIntelligenceWorkspace({
           table: target.table,
           column: target.column,
           ...relationship,
-          ...(key === endpoint ? patch : maskPatch(patch)),
+          ...(key === endpoint ? patch : propagatedActionPatch(patch, propagation)),
           updatedAt: new Date().toISOString()
         });
       });
       return next;
     });
+  };
+
+  const chooseExecutionAction = (field: FieldView, action: NonNullable<ArchitectureFieldRule['executionAction']>) => {
+    const linked = Boolean(field.rule.dependencyGroup);
+    if (action === 'MASK') {
+      const maskFunction = relationshipSafeMask(field.rule.maskFunction || defaultFunctionForPii(field.rule.piiType));
+      updateRule(field, { executionAction: 'MASK', maskFunction, generator: null, generatorParam1: null, generatorParam2: null }, linked ? 'MASK' : 'NONE');
+      return;
+    }
+    if (action === 'GENERATE') {
+      updateRule(field, { executionAction: 'GENERATE', maskFunction: null, maskParam1: null, maskParam2: null }, linked ? 'GENERATE' : 'NONE');
+      return;
+    }
+    if (action === 'LOOKUP') {
+      updateRule(field, { executionAction: 'LOOKUP', maskFunction: LOOKUP_MASK_FUNCTIONS.has(field.rule.maskFunction || '') ? field.rule.maskFunction : 'DIRECT_LOOKUP', generator: null, generatorParam1: null, generatorParam2: null }, linked ? 'LOOKUP' : 'NONE');
+      return;
+    }
+    if (action === 'PASSTHROUGH') {
+      updateRule(field, { executionAction: 'PASSTHROUGH', maskFunction: null, maskParam1: null, maskParam2: null, generator: null, generatorParam1: null, generatorParam2: null }, linked ? 'PASSTHROUGH' : 'NONE');
+      return;
+    }
+    updateRule(field, { executionAction: action });
+  };
+
+  const updateSubfieldRule = (id: string, patch: Partial<ArchitectureFieldRule>) => {
+    if (readOnly) return;
+    setDraftRules((current) => current.map((rule) => rule.id === id ? { ...rule, ...patch, updatedAt: new Date().toISOString() } : rule));
+  };
+
+  const addSubfieldRule = (field: FieldView) => {
+    if (!selectedApplication || readOnly) return;
+    const id = `${ruleId(selectedApplication.id, effectiveTable, field.column)}:path:${Date.now()}`;
+    setDraftRules((current) => [...current, {
+      ...field.rule,
+      id,
+      classificationId: null,
+      fieldPath: '$.',
+      piiType: null,
+      piiStatus: null,
+      maskFunction: null,
+      generator: null,
+      executionAction: 'PASSTHROUGH',
+      recommendationSource: 'MANUAL',
+      updatedAt: new Date().toISOString()
+    }]);
   };
 
   const switchApplication = (sliceId: string | null) => {
@@ -375,6 +445,7 @@ export function FieldIntelligenceWorkspace({
             onChange={switchApplication}
             searchable
             allowDeselect={false}
+            nothingFoundMessage="No applications match your search"
           />
           <Select
             label="Table"
@@ -387,6 +458,7 @@ export function FieldIntelligenceWorkspace({
             }}
             searchable
             allowDeselect={false}
+            nothingFoundMessage="No tables match your search"
           />
           <TextInput label="Find field" placeholder="Column, PII type, mask, or generator" value={search} onChange={(event) => setSearch(event.currentTarget.value)} />
           <div className="entity-field-workspace-metrics">
@@ -415,12 +487,19 @@ export function FieldIntelligenceWorkspace({
                   crossLinks
                 ).size : 1;
                 const compatibleMaskOptions = compatibleFunctions(maskFunctionsQuery.data || [], field.dataType, field.rule.maskFunction);
-                const maskOptions = field.rule.dependencyGroup
+                const deterministicMaskOptions = field.rule.dependencyGroup
                   ? compatibleMaskOptions.filter((option) => DETERMINISTIC_LINK_FUNCTIONS.has(option.value))
                   : compatibleMaskOptions;
+                const maskOptions = field.rule.executionAction === 'LOOKUP'
+                  ? deterministicMaskOptions.filter((option) => LOOKUP_MASK_FUNCTIONS.has(option.value))
+                  : deterministicMaskOptions;
                 const maskParams = paramLabels(field.rule.maskFunction);
                 const sample = previewValues[key] ?? field.review?.sampleValue ?? '';
                 const preview = previewResults[key];
+                const subfieldRules = draftRules.filter((rule) => rule.sliceId === field.rule.sliceId
+                  && normalize(rule.table) === normalize(field.rule.table)
+                  && normalize(rule.column) === normalize(field.column)
+                  && Boolean(rule.fieldPath));
                 return (
                   <article className={`entity-field-row${expanded ? ' is-expanded' : ''}`} key={field.column}>
                     <div className="entity-field-row-summary">
@@ -436,6 +515,7 @@ export function FieldIntelligenceWorkspace({
                         {field.rule.confidence ? <span>{Math.round(field.rule.confidence * (field.rule.confidence <= 1 ? 100 : 1))}% evidence</span> : null}
                       </div>
                       <div className="entity-field-rule-summary">
+                        <span><b>{inferExecutionAction(field.rule)}</b><small>Provision action</small></span>
                         <span><b>{field.rule.maskFunction || 'No mask'}</b><small>Masking</small></span>
                         <span><b>{field.rule.generator || 'Not mapped'}</b><small>Generation</small></span>
                       </div>
@@ -451,10 +531,14 @@ export function FieldIntelligenceWorkspace({
                           onClick={() => updateRule(field, {
                             piiStatus: 'APPROVED',
                             piiType: field.rule.piiType || field.review?.piiType || 'MANUAL_PII',
+                            executionAction: 'MASK',
+                            generator: null,
+                            generatorParam1: null,
+                            generatorParam2: null,
                             maskFunction: field.rule.maskFunction || (field.rule.dependencyGroup
                               ? 'FORMAT_PRESERVE'
                               : defaultFunctionForPii(field.rule.piiType || field.review?.piiType))
-                          })}
+                          }, field.rule.dependencyGroup ? 'MASK' : 'NONE')}
                         ><IconCheck size={15} /></ActionIcon></Tooltip>
                         <Tooltip label="Mark not PII"><ActionIcon
                           color="red"
@@ -468,6 +552,21 @@ export function FieldIntelligenceWorkspace({
 
                     {expanded ? <div className="entity-field-row-details">
                       <section>
+                        <Group justify="space-between" mb="xs"><div><Text fw={750} size="sm">Provision action</Text><Text size="xs" c="dimmed">This explicit action tells provisioning whether to copy, mask, generate, look up, or suppress the value.</Text></div></Group>
+                        <div className="entity-field-control-grid">
+                          <Select
+                            label="Execution action"
+                            data={EXECUTION_ACTIONS}
+                            value={inferExecutionAction(field.rule)}
+                            disabled={readOnly}
+                            searchable
+                            allowDeselect={false}
+                            nothingFoundMessage="No provision actions match your search"
+                            onChange={(value) => chooseExecutionAction(field, (value || 'PASSTHROUGH') as NonNullable<ArchitectureFieldRule['executionAction']>)}
+                          />
+                        </div>
+                      </section>
+                      <section>
                         <Group justify="space-between" mb="xs"><div><Text fw={750} size="sm">PII and masking</Text><Text size="xs" c="dimmed">Linked columns receive the same deterministic mask and semantic dependency group.</Text></div>{field.rule.recommendationSource ? <Badge variant="outline">{field.rule.recommendationSource}</Badge> : null}</Group>
                         <div className="entity-field-control-grid">
                           <Select
@@ -477,10 +576,13 @@ export function FieldIntelligenceWorkspace({
                             disabled={readOnly}
                             searchable
                             clearable
+                            nothingFoundMessage="No PII types match your search"
                             onChange={(value) => updateRule(field, {
                               piiType: value,
                               piiStatus: value ? field.rule.piiStatus || 'SUGGESTED' : null,
-                              maskFunction: value ? field.rule.maskFunction || (field.rule.dependencyGroup ? 'FORMAT_PRESERVE' : defaultFunctionForPii(value)) : null,
+                              maskFunction: value && (field.rule.executionAction === 'MASK' || !field.rule.dependencyGroup)
+                                ? field.rule.maskFunction || (field.rule.dependencyGroup ? 'FORMAT_PRESERVE' : defaultFunctionForPii(value))
+                                : field.rule.maskFunction,
                               recommendationSource: value ? field.rule.recommendationSource || 'MANUAL' : null
                             })}
                           />
@@ -488,13 +590,15 @@ export function FieldIntelligenceWorkspace({
                             label="Masking function"
                             data={maskOptions}
                             value={field.rule.maskFunction || null}
-                            disabled={readOnly || !field.rule.piiType}
+                            disabled={readOnly || !['MASK', 'LOOKUP'].includes(field.rule.executionAction || '')}
                             searchable
                             clearable
+                            nothingFoundMessage="No compatible masking functions match your search"
                             onChange={(value) => updateRule(field, {
                               maskFunction: value,
+                              executionAction: value ? (field.rule.executionAction === 'LOOKUP' ? 'LOOKUP' : 'MASK') : field.rule.executionAction,
                               recommendationSource: value ? 'MANUAL' : field.rule.recommendationSource
-                            }, Boolean(field.rule.dependencyGroup))}
+                            }, field.rule.dependencyGroup ? (field.rule.executionAction === 'LOOKUP' ? 'LOOKUP' : 'MASK') : 'NONE')}
                           />
                           {[0, 1].map((index) => {
                             const meta = maskParams[index];
@@ -505,14 +609,17 @@ export function FieldIntelligenceWorkspace({
                               placeholder={meta ? 'Optional' : 'Not used by this function'}
                               value={String(field.rule[property] || '')}
                               disabled={readOnly || !field.rule.maskFunction || !meta}
-                              onChange={(event) => updateRule(field, { [property]: event.currentTarget.value }, Boolean(field.rule.dependencyGroup))}
+                              onChange={(event) => updateRule(field, { [property]: event.currentTarget.value }, field.rule.dependencyGroup ? (field.rule.executionAction === 'LOOKUP' ? 'LOOKUP' : 'MASK') : 'NONE')}
                             />;
                           })}
                         </div>
                         {field.rule.dependencyGroup && field.rule.maskFunction && !DETERMINISTIC_LINK_FUNCTIONS.has(field.rule.maskFunction) ? <Text className="entity-field-warning" size="xs">This linked field uses a function that may not produce an identical token in every system. Prefer FORMAT_PRESERVE, CHARACTER_MAP, HASH_LOOKUP, or DIRECT_LOOKUP for cross-application identity keys.</Text> : null}
                         <Divider my="sm" />
                         <div className="entity-field-preview">
-                          <TextInput label="Safe preview value" value={sample} onChange={(event) => setPreviewValues((current) => ({ ...current, [key]: event.currentTarget.value }))} />
+                          <TextInput label="Safe preview value" value={sample} onChange={(event) => {
+                            const value = event.currentTarget.value;
+                            setPreviewValues((current) => ({ ...current, [key]: value }));
+                          }} />
                           <Button variant="light" leftSection={<IconEye size={15} />} loading={previewMutation.isPending && previewMutation.variables?.field.column === field.column} disabled={!field.rule.maskFunction || !sample.trim()} onClick={() => previewMutation.mutate({ field, value: sample })}>Preview</Button>
                           <div><small>MASKED RESULT</small><b>{preview?.masked ?? 'Run preview'}</b></div>
                         </div>
@@ -525,20 +632,42 @@ export function FieldIntelligenceWorkspace({
                             label="Generator"
                             data={generatorOptions}
                             value={field.rule.generator || null}
-                            disabled={readOnly}
+                            disabled={readOnly || field.rule.executionAction !== 'GENERATE'}
                             searchable
                             clearable
+                            nothingFoundMessage="No generators match your search"
                             onChange={(value) => updateRule(field, {
                               generator: value,
+                              executionAction: value ? 'GENERATE' : field.rule.executionAction,
                               recommendationSource: value ? 'MANUAL' : field.rule.recommendationSource,
                               confidence: value ? 1 : field.rule.confidence
-                            })}
+                            }, field.rule.dependencyGroup ? 'GENERATE' : 'NONE')}
                           />
-                          <TextInput label="Generator parameter 1" value={String(field.rule.generatorParam1 || '')} disabled={readOnly || !field.rule.generator} onChange={(event) => updateRule(field, { generatorParam1: event.currentTarget.value })} />
-                          <TextInput label="Generator parameter 2" value={String(field.rule.generatorParam2 || '')} disabled={readOnly || !field.rule.generator} onChange={(event) => updateRule(field, { generatorParam2: event.currentTarget.value })} />
+                          <TextInput label="Generator parameter 1" value={String(field.rule.generatorParam1 || '')} disabled={readOnly || !field.rule.generator} onChange={(event) => updateRule(field, { generatorParam1: event.currentTarget.value }, field.rule.dependencyGroup ? 'GENERATE' : 'NONE')} />
+                          <TextInput label="Generator parameter 2" value={String(field.rule.generatorParam2 || '')} disabled={readOnly || !field.rule.generator} onChange={(event) => updateRule(field, { generatorParam2: event.currentTarget.value }, field.rule.dependencyGroup ? 'GENERATE' : 'NONE')} />
                         </div>
-                        {field.rule.dependencyRole === 'CHILD' ? <div className="entity-field-ri-note"><IconGitBranch size={16} /><div><b>Relationship-safe lookup</b><small>This field draws values from the related parent column instead of generating an independent key.</small></div></div> : null}
-                        {field.rule.dependencyRole === 'PARENT' ? <div className="entity-field-ri-note"><IconGitBranch size={16} /><div><b>Parent key source</b><small>Dependent fields use this relationship group when their rows are generated.</small></div></div> : null}
+                        {field.rule.dependencyGroup ? <div className="entity-field-ri-note"><IconGitBranch size={16} /><div><b>Connected key domain</b><small>An explicit MASK or GENERATE choice is propagated to every connected key. Until configured, linked fields remain PASSTHROUGH.</small></div></div> : null}
+                      </section>
+                      <section className="entity-field-subfields">
+                        <Group justify="space-between" mb="xs"><div><Text fw={750} size="sm">Structured subfields</Text><Text size="xs" c="dimmed">Create independent rules for JSON/XML paths without classifying the complete parent column.</Text></div>{!readOnly ? <Button size="xs" variant="light" onClick={() => addSubfieldRule(field)}>Add subfield</Button> : null}</Group>
+                        {subfieldRules.map((rule) => <div className="entity-field-subfield-rule" key={rule.id}>
+                          <TextInput label="JSONPath / XPath" value={rule.fieldPath || ''} disabled={readOnly} placeholder="$.field or /root/field" onChange={(event) => updateSubfieldRule(rule.id, { fieldPath: event.currentTarget.value || null })} />
+                          <Select searchable allowDeselect={false} nothingFoundMessage="No provision actions match your search" label="Execution action" data={EXECUTION_ACTIONS} value={inferExecutionAction(rule)} disabled={readOnly} onChange={(value) => {
+                            const action = (value || 'PASSTHROUGH') as NonNullable<ArchitectureFieldRule['executionAction']>;
+                            updateSubfieldRule(rule.id, action === 'LOOKUP'
+                              ? { executionAction: action, maskFunction: LOOKUP_MASK_FUNCTIONS.has(rule.maskFunction || '') ? rule.maskFunction : 'DIRECT_LOOKUP', generator: null, generatorParam1: null, generatorParam2: null }
+                              : action === 'GENERATE'
+                                ? { executionAction: action, maskFunction: null, maskParam1: null, maskParam2: null }
+                                : action === 'MASK'
+                                  ? { executionAction: action, generator: null, generatorParam1: null, generatorParam2: null }
+                                  : { executionAction: action, maskFunction: null, maskParam1: null, maskParam2: null, generator: null, generatorParam1: null, generatorParam2: null });
+                          }} />
+                          <Select label="PII type" data={piiTypeOptions} value={rule.piiType || null} disabled={readOnly} searchable clearable nothingFoundMessage="No PII types match your search" onChange={(value) => updateSubfieldRule(rule.id, { piiType: value, piiStatus: value ? 'APPROVED' : null })} />
+                          <Select label="Masking function" data={rule.executionAction === 'LOOKUP' ? maskOptions.filter((option) => LOOKUP_MASK_FUNCTIONS.has(option.value)) : maskOptions} value={rule.maskFunction || null} disabled={readOnly || !['MASK', 'LOOKUP'].includes(rule.executionAction || '')} searchable clearable nothingFoundMessage="No compatible masking functions match your search" onChange={(value) => updateSubfieldRule(rule.id, { maskFunction: value, executionAction: value ? (rule.executionAction === 'LOOKUP' ? 'LOOKUP' : 'MASK') : rule.executionAction })} />
+                          <Select label="Generator" data={generatorOptions} value={rule.generator || null} disabled={readOnly || rule.executionAction !== 'GENERATE'} searchable clearable nothingFoundMessage="No generators match your search" onChange={(value) => updateSubfieldRule(rule.id, { generator: value, executionAction: value ? 'GENERATE' : rule.executionAction })} />
+                          {!readOnly ? <ActionIcon color="red" variant="subtle" aria-label={`Remove subfield ${rule.fieldPath || ''}`} onClick={() => setDraftRules((current) => current.filter((candidate) => candidate.id !== rule.id))}><IconX size={15} /></ActionIcon> : null}
+                        </div>)}
+                        {!subfieldRules.length ? <Text size="xs" c="dimmed">No subfield-specific rules. The column-level action applies to the complete value.</Text> : null}
                       </section>
                     </div> : null}
                   </article>
@@ -552,7 +681,7 @@ export function FieldIntelligenceWorkspace({
           <Text size="xs" c="dimmed">Recommendations are evidence-based, not blind guesses: discovery inspects sampled values, profiling evaluates data distributions, and relationship mappings override child-key generation to preserve RI.</Text>
           <Group gap="sm">
             <Button variant="default" leftSection={<IconRefresh size={15} />} onClick={() => {
-              setDraftRules(rules);
+              setDraftRules(normalizeLegacyLinkedRules(rules));
               setPreviewResults({});
             }} disabled={readOnly}>Discard unsaved</Button>
             {!readOnly ? <Button loading={saveMutation.isPending} onClick={() => saveMutation.mutate()}>Save field intelligence</Button> : null}
@@ -585,9 +714,11 @@ function buildFieldViews(
   });
   return [...columnByName.values()].sort((a, b) => a.column.localeCompare(b.column)).map((column) => {
     const review = reviewByColumn.get(normalize(column.column));
-    const existing = rules.find((rule) => rule.sliceId === application.id
+    const existingRule = rules.find((rule) => rule.sliceId === application.id
       && normalize(rule.table) === normalize(table)
-      && normalize(rule.column) === normalize(column.column));
+      && normalize(rule.column) === normalize(column.column)
+      && !rule.fieldPath);
+    const existing = existingRule ? normalizeLegacyLinkedRule(existingRule) : undefined;
     const relationship = dependencyFor(application.id, table, column.column, links);
     const discoveredMask = review?.suggestedFunction || (review?.piiType ? defaultFunctionForPii(review.piiType) : null);
     const baseRule: ArchitectureFieldRule = existing ? {
@@ -599,10 +730,11 @@ function buildFieldViews(
       table,
       column: column.column,
       dataType: String(column.type || review?.dataType || ''),
+      executionAction: relationship.dependencyGroup ? 'PASSTHROUGH' : discoveredMask ? 'MASK' : 'PASSTHROUGH',
       classificationId: review?.classificationId,
       piiType: review?.piiType,
       piiStatus: review?.status || (review?.piiType ? 'SUGGESTED' : null),
-      maskFunction: relationship.dependencyGroup ? relationshipSafeMask(discoveredMask) : discoveredMask,
+      maskFunction: relationship.dependencyGroup ? null : discoveredMask,
       maskParam1: review?.suggestedParam1,
       maskParam2: review?.suggestedParam2,
       confidence: review?.confidence,
@@ -645,10 +777,11 @@ function mergeAnalysis(
     const finding = findingByColumn.get(normalize(column.column));
     const recommendation = profileByColumn.get(normalize(column.column));
     const relationship = dependencyFor(application.id, table, column.column, links);
-    const isChild = relationship.dependencyRole === 'CHILD';
-    const existing = next.find((rule) => rule.sliceId === application.id
+    const existingRule = next.find((rule) => rule.sliceId === application.id
       && normalize(rule.table) === normalize(table)
-      && normalize(rule.column) === normalize(column.column));
+      && normalize(rule.column) === normalize(column.column)
+      && !rule.fieldPath);
+    const existing = existingRule ? normalizeLegacyLinkedRule(existingRule) : undefined;
     const discoveredMask = existing?.maskFunction || finding?.suggestedFunction
       || (finding?.piiType ? defaultFunctionForPii(finding.piiType) : null);
     next = upsertRule(next, {
@@ -657,17 +790,18 @@ function mergeAnalysis(
       table,
       column: column.column,
       dataType: String(column.type || finding?.dataType || recommendation?.sqlType || ''),
+      executionAction: existing?.executionAction || (relationship.dependencyGroup ? 'PASSTHROUGH' : discoveredMask ? 'MASK' : recommendation?.generator ? 'GENERATE' : 'PASSTHROUGH'),
       classificationId: finding?.id || existing?.classificationId,
       piiType: finding?.piiType || existing?.piiType,
       piiStatus: finding?.status || existing?.piiStatus || (finding ? 'SUGGESTED' : null),
-      maskFunction: relationship.dependencyGroup ? relationshipSafeMask(discoveredMask) : discoveredMask,
+      maskFunction: existing?.maskFunction || (relationship.dependencyGroup ? null : discoveredMask),
       maskParam1: existing?.maskParam1 || finding?.suggestedParam1,
       maskParam2: existing?.maskParam2 || finding?.suggestedParam2,
-      generator: isChild ? 'LOOKUP' : existing?.generator || recommendation?.generator,
-      generatorParam1: isChild ? relationship.parentColumn || recommendation?.param1 : existing?.generatorParam1 || recommendation?.param1,
-      generatorParam2: isChild ? column.column : existing?.generatorParam2 || recommendation?.param2,
-      confidence: relationship.dependencyGroup ? 1 : finding?.confidence || (recommendation?.generator ? 0.95 : existing?.confidence),
-      recommendationSource: relationship.dependencyGroup ? 'RELATIONSHIP' : finding?.piiType ? 'DISCOVERY' : recommendation?.generator ? 'PROFILE' : existing?.recommendationSource,
+      generator: existing?.generator || (relationship.dependencyGroup ? null : recommendation?.generator),
+      generatorParam1: existing?.generatorParam1 || (relationship.dependencyGroup ? null : recommendation?.param1),
+      generatorParam2: existing?.generatorParam2 || (relationship.dependencyGroup ? null : recommendation?.param2),
+      confidence: finding?.confidence || (recommendation?.generator ? 0.95 : existing?.confidence),
+      recommendationSource: finding?.piiType ? 'DISCOVERY' : recommendation?.generator ? 'PROFILE' : existing?.recommendationSource,
       ...relationship,
       updatedAt: new Date().toISOString()
     });
@@ -676,10 +810,11 @@ function mergeAnalysis(
 }
 
 function dependencyFor(sliceId: string, table: string, column: string, links: CrossDatabaseLink[]) {
-  const child = links.find((link) => link.childSliceId === sliceId
+  const active = links.filter((link) => link.enabled !== false && link.preference !== 'NONE');
+  const child = active.find((link) => link.childSliceId === sliceId
     && normalize(link.childTable) === normalize(table)
     && normalize(link.childColumn) === normalize(column));
-  const parent = links.find((link) => link.parentSliceId === sliceId
+  const parent = active.find((link) => link.parentSliceId === sliceId
     && normalize(link.parentTable) === normalize(table)
     && normalize(link.parentColumn) === normalize(column));
   if (child && parent) return { dependencyGroup: child.id, dependencyRole: 'PEER' as const, parentColumn: child.parentColumn };
@@ -693,7 +828,7 @@ function connectedFieldKeys(start: string, links: CrossDatabaseLink[]) {
   const queue = [start];
   while (queue.length) {
     const current = queue.shift() as string;
-    links.forEach((link) => {
+    links.filter((link) => link.enabled !== false && link.preference !== 'NONE').forEach((link) => {
       const parent = endpointKey(link.parentSliceId, link.parentTable, link.parentColumn);
       const child = endpointKey(link.childSliceId, link.childTable, link.childColumn);
       const next = parent === current ? child : child === current ? parent : null;
@@ -709,20 +844,48 @@ function connectedFieldKeys(start: string, links: CrossDatabaseLink[]) {
 function upsertRule(rules: ArchitectureFieldRule[], patch: ArchitectureFieldRule) {
   const index = rules.findIndex((rule) => rule.sliceId === patch.sliceId
     && normalize(rule.table) === normalize(patch.table)
-    && normalize(rule.column) === normalize(patch.column));
+    && normalize(rule.column) === normalize(patch.column)
+    && normalize(rule.fieldPath) === normalize(patch.fieldPath));
   if (index < 0) return [...rules, patch];
   const next = [...rules];
   next[index] = { ...next[index], ...patch };
   return next;
 }
 
-function maskPatch(patch: Partial<ArchitectureFieldRule>): Partial<ArchitectureFieldRule> {
-  const propagated: Partial<ArchitectureFieldRule> = {};
-  if ('maskFunction' in patch) propagated.maskFunction = patch.maskFunction;
-  if ('maskParam1' in patch) propagated.maskParam1 = patch.maskParam1;
-  if ('maskParam2' in patch) propagated.maskParam2 = patch.maskParam2;
-  if ('recommendationSource' in patch) propagated.recommendationSource = patch.recommendationSource;
-  return propagated;
+function propagatedActionPatch(patch: Partial<ArchitectureFieldRule>, propagation: RulePropagation): Partial<ArchitectureFieldRule> {
+  if (propagation === 'NONE') return {};
+  if (propagation === 'PASSTHROUGH') return {
+    executionAction: 'PASSTHROUGH',
+    maskFunction: null,
+    maskParam1: null,
+    maskParam2: null,
+    generator: null,
+    generatorParam1: null,
+    generatorParam2: null,
+    recommendationSource: 'MANUAL'
+  };
+  if (propagation === 'GENERATE') return {
+    executionAction: 'GENERATE',
+    ...pickRuleFields(patch, ['generator', 'generatorParam1', 'generatorParam2', 'confidence', 'recommendationSource']),
+    maskFunction: null,
+    maskParam1: null,
+    maskParam2: null
+  };
+  return {
+    executionAction: propagation,
+    ...pickRuleFields(patch, ['maskFunction', 'maskParam1', 'maskParam2', 'recommendationSource']),
+    generator: null,
+    generatorParam1: null,
+    generatorParam2: null
+  };
+}
+
+function pickRuleFields(patch: Partial<ArchitectureFieldRule>, keys: Array<keyof ArchitectureFieldRule>): Partial<ArchitectureFieldRule> {
+  const selected: Partial<ArchitectureFieldRule> = {};
+  keys.forEach((key) => {
+    if (key in patch) Object.assign(selected, { [key]: patch[key] });
+  });
+  return selected;
 }
 
 function relationshipSafeMask(maskFunction?: string | null) {
@@ -732,7 +895,7 @@ function relationshipSafeMask(maskFunction?: string | null) {
 function mergePersistedIds(rules: ArchitectureFieldRule[], sliceId: string, table: string, findings: PersistedFinding[]) {
   const persistedByColumn = new Map(findings.map((finding) => [normalize(finding.columnName), finding]));
   return rules.map((rule) => {
-    if (rule.sliceId !== sliceId || normalize(rule.table) !== normalize(table)) return rule;
+    if (rule.sliceId !== sliceId || normalize(rule.table) !== normalize(table) || rule.fieldPath) return rule;
     const persisted = persistedByColumn.get(normalize(rule.column));
     return persisted?.id ? { ...rule, classificationId: persisted.id } : rule;
   });
@@ -743,12 +906,52 @@ function generatorCatalogOptions(generators: GeneratorSpec[]) {
     const value = String(generator.name || generator.id || '').trim();
     return value ? [{ value, label: generator.label ? `${generator.label} (${value})` : value }] : [];
   });
-  if (!options.some((option) => option.value === 'LOOKUP')) options.unshift({ value: 'LOOKUP', label: 'Relationship lookup (LOOKUP)' });
   return options.sort((a, b) => a.label.localeCompare(b.label));
 }
 
 function ruleId(sliceId: string, table: string, column: string) {
   return `${sliceId}:${normalize(table)}:${normalize(column)}`;
+}
+
+function inferExecutionAction(rule: ArchitectureFieldRule): NonNullable<ArchitectureFieldRule['executionAction']> {
+  if (rule.executionAction === 'LOOKUP') {
+    return LOOKUP_MASK_FUNCTIONS.has(rule.maskFunction || '') ? 'LOOKUP' : 'PASSTHROUGH';
+  }
+  if (rule.executionAction) return rule.executionAction;
+  if (rule.maskFunction) return 'MASK';
+  if (rule.generator) return 'GENERATE';
+  return 'PASSTHROUGH';
+}
+
+function normalizeLegacyLinkedRules(rules: ArchitectureFieldRule[]) {
+  return rules.map(normalizeLegacyLinkedRule);
+}
+
+function normalizeLegacyLinkedRule(rule: ArchitectureFieldRule): ArchitectureFieldRule {
+  const legacyAutoLookup = Boolean(rule.dependencyGroup)
+    && rule.dependencyRole === 'CHILD'
+    && rule.executionAction === 'LOOKUP'
+    && rule.generator === 'LOOKUP'
+    && rule.recommendationSource === 'RELATIONSHIP'
+    && (!rule.maskFunction || rule.maskFunction === 'FORMAT_PRESERVE');
+  if (!legacyAutoLookup) return rule;
+  return {
+    ...rule,
+    executionAction: 'PASSTHROUGH',
+    maskFunction: null,
+    maskParam1: null,
+    maskParam2: null,
+    generator: null,
+    generatorParam1: null,
+    generatorParam2: null,
+    confidence: null,
+    recommendationSource: null
+  };
+}
+
+function validFieldPath(value: string) {
+  const path = value.trim();
+  return path.length > 1 && (path.startsWith('$.') || path.startsWith('$[') || path.startsWith('/'));
 }
 
 function endpointKey(sliceId: string, table: string, column: string) {

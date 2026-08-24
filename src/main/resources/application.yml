@@ -113,6 +113,13 @@ forgetdm:
     max-upload-bytes: ${FORGETDM_FILE_VAULT_MAX_UPLOAD_BYTES:104857600}
     max-extracted-chars: ${FORGETDM_FILE_VAULT_MAX_EXTRACTED_CHARS:25000000}
     output-retention-hours: ${FORGETDM_FILE_VAULT_RETENTION_HOURS:72}
+  execution-output:
+    # HTTP API receivers fail closed until their exact comma-separated hostnames are allowlisted.
+    allowed-api-hosts: ${FORGETDM_EXECUTION_OUTPUT_ALLOWED_API_HOSTS:}
+    allow-http: ${FORGETDM_EXECUTION_OUTPUT_ALLOW_HTTP:false}
+    # Artifacts are encrypted in the managed file vault and retained for at most 45 days.
+    retention-days: ${FORGETDM_EXECUTION_OUTPUT_RETENTION_DAYS:45}
+    purge-cron: "${FORGETDM_EXECUTION_OUTPUT_PURGE_CRON:0 35 2 * * *}"
   discovery:
     sample-rows: 100
   virtualization:

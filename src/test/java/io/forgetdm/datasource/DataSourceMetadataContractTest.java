@@ -10,6 +10,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import java.sql.DriverManager;
 import java.sql.Statement;
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -50,6 +51,42 @@ class DataSourceMetadataContractTest {
 
         Map<String, Object> view = fixture.service.resolveMetadataReference(1L, "APP_A", "customer_view", "customer_id");
         assertEquals("VIEW", view.get("tableType"));
+
+        try (var connection = DriverManager.getConnection(fixture.url, "sa", "")) {
+            DataSourceService.ResolvedTableMetadata scoped = fixture.service.resolveTableMetadata(
+                    1L, connection, "app_a", "customers");
+            assertEquals("APP_A", scoped.reference().get("schema"));
+            assertEquals("customers", scoped.reference().get("table"));
+            assertEquals(columns.stream().map(column -> String.valueOf(column.get("column"))).toList(),
+                    scoped.columns().stream().map(column -> String.valueOf(column.get("column"))).toList());
+        }
+    }
+
+    @Test
+    void connectionScopedMetadataContractPreservesNullableDefaultSchema() {
+        Map<String, Object> reference = new LinkedHashMap<>();
+        reference.put("schema", null);
+        reference.put("table", "customers");
+
+        DataSourceService.ResolvedTableMetadata resolved =
+                new DataSourceService.ResolvedTableMetadata(reference, List.of());
+
+        assertTrue(resolved.reference().containsKey("schema"));
+        assertNull(resolved.reference().get("schema"));
+    }
+
+    @Test
+    void unsafeTypedReferenceFailsBeforeDatasourceLookupOrConnectionOpen() {
+        DataSourceRepository repo = mock(DataSourceRepository.class);
+        ConnectionFactory connections = mock(ConnectionFactory.class);
+        DataSourceService service = new DataSourceService(repo, connections, mock(AuditService.class),
+                mock(OwnershipGuard.class), mock(JdbcTemplate.class));
+
+        ApiException error = assertThrows(ApiException.class,
+                () -> service.resolveMetadataReference(1L, "APP_A", "customers; DROP TABLE orders", "customer_id"));
+
+        assertEquals(HttpStatus.BAD_REQUEST, error.getStatus());
+        org.mockito.Mockito.verifyNoInteractions(repo, connections);
     }
 
     @Test

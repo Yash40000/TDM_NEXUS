@@ -18,6 +18,7 @@ import { QueryErrorBanner } from '@/components/query-error-banner';
 import { apiFetch, apiPost } from '@/lib/api';
 import { keys } from '@/lib/keys';
 import { usePermissions } from '@/lib/use-permissions';
+import { RequirementStudio } from './requirement-studio';
 
 type Product = {
   id: string; productType: string; artifactId: string; artifactVersion?: number | null; label: string;
@@ -63,6 +64,7 @@ export function SelfServicePage() {
   const canRequest = can('provision.run');
   const canApprove = can('provision.approve');
   const canManage = can('datascope.manage');
+  const canUseRequirementStudio = canRead && can('assistant.use');
   const meQuery = useQuery({ queryKey: keys.auth.me, queryFn: () => apiFetch<AuthMe>('/api/auth/me') });
   const catalogQuery = useQuery({ queryKey: keys.selfService.enterpriseCatalog, queryFn: () => apiFetch<Product[]>('/api/self-service/v2/catalog'), enabled: canRead });
   const ordersQuery = useQuery({ queryKey: keys.selfService.enterpriseOrders, queryFn: () => apiFetch<Order[]>('/api/self-service/v2/orders'), enabled: canRead, refetchInterval: 8000 });
@@ -223,21 +225,23 @@ export function SelfServicePage() {
     <main className="forge-page selfx-page">
       <Stack gap="lg">
         <Group justify="space-between" align="flex-start">
-          <div><Text className="forge-eyebrow">Governed data products</Text><Title order={1}>Self-Service</Title><Text c="dimmed" maw={820}>Find an approved data product, answer only its safe questionnaire, and deliver repeatable test data without exposing source schemas, policies, or credentials.</Text></div>
+          <div><Text className="forge-eyebrow">Requirement to governed outcome</Text><Title order={1}>Self-Service</Title><Text c="dimmed" maw={860}>Start from an epic or story, review the exact data and delivery contract, or request an approved reusable product—without exposing source schemas, policies, or credentials.</Text></div>
           {canManage ? <Button leftSection={<IconAdjustments size={16} />} onClick={() => setPublishOpened(true)}>Publish product</Button> : null}
         </Group>
 
         {canRead ? <MetricsStrip metrics={metricsQuery.data} /> : null}
         {canRead ? <QueryErrorBanner errors={[catalogQuery.error, ordersQuery.error, metricsQuery.error]} onRetry={() => Promise.all([catalogQuery.refetch(), ordersQuery.refetch(), metricsQuery.refetch()])} title="Self-service workspace could not be loaded" /> : null}
 
-        <Tabs defaultValue={canRead ? 'catalog' : 'manage'} className="selfx-tabs">
+        <Tabs defaultValue={canUseRequirementStudio ? 'requirements' : canRead ? 'catalog' : 'manage'} className="selfx-tabs">
           <Tabs.List>
+            {canUseRequirementStudio ? <Tabs.Tab value="requirements" leftSection={<IconSparkles size={15} />}>Start from requirement</Tabs.Tab> : null}
             {canRead ? <Tabs.Tab value="catalog" leftSection={<IconSearch size={15} />}>Product catalog ({catalogQuery.data?.length || 0})</Tabs.Tab> : null}
             {canRead ? <Tabs.Tab value="requests" leftSection={<IconActivity size={15} />}>My requests ({orders.filter((order) => order.requestedBy === myUsername).length})</Tabs.Tab> : null}
             {canRead && canApprove ? <Tabs.Tab value="approvals" leftSection={<IconShieldCheck size={15} />}>Approvals ({pending.length})</Tabs.Tab> : null}
             {canManage ? <Tabs.Tab value="manage" leftSection={<IconAdjustments size={15} />}>Catalog management</Tabs.Tab> : null}
           </Tabs.List>
 
+          {canUseRequirementStudio ? <Tabs.Panel value="requirements" pt="md"><RequirementStudio /></Tabs.Panel> : null}
           {canRead ? <Tabs.Panel value="catalog" pt="md">
             <Group mb="md" align="flex-end"><TextInput label="Search products" placeholder="Customer, cards, regression, reservation..." leftSection={<IconSearch size={15} />} value={search} onChange={(event) => setSearch(event.currentTarget.value)} style={{ flex: 1 }} /><Select label="Product type" clearable value={typeFilter} onChange={setTypeFilter} data={productTypes} w={220} /></Group>
             {catalogQuery.isLoading ? <Loader size="sm" /> : catalog.length ? <SimpleGrid cols={{ base: 1, md: 2, xl: 3 }}>{catalog.map((product) => <ProductCard key={product.id} product={product} canRequest={canRequest} isAdmin={isAdmin} onRequest={() => openRequest(product)} />)}</SimpleGrid> : <Alert color="blue">No products match this search. Catalog managers can publish approved DataScope, synthetic, mapping, reservation, or virtual-data products.</Alert>}
@@ -458,6 +462,8 @@ function Command({ label, value }: { label: string; value: string }) { return <d
 type PublishDraft = ReturnType<typeof emptyPublish>;
 function PublishModal({ opened, onClose, candidates, draft, setDraft, busy, onSubmit }: { opened: boolean; onClose: () => void; candidates: Candidate[]; draft: PublishDraft; setDraft: (value: PublishDraft) => void; busy: boolean; onSubmit: () => void }) {
   const candidate = candidates.find((item) => candidateKey(item) === draft.candidateKey);
+  // Existing compact modal markup includes a human-readable apostrophe in JSX text.
+  // eslint-disable-next-line react/no-unescaped-entities
   return <Modal opened={opened} onClose={onClose} title="Publish governed data product" size="xl"><Stack><Alert color="blue">Publication exposes a safe questionnaire, not the underlying credentials, masking policy, generator design, or mapping internals.</Alert><Select label="Approved artifact" searchable data={candidates.map((item) => ({ value: candidateKey(item), label: `${typeLabel(item.productType)} · ${item.name}` }))} value={draft.candidateKey} onChange={(value) => setDraft({ ...draft, candidateKey: value || '', label: candidates.find((item) => candidateKey(item) === value)?.name || draft.label, description: candidates.find((item) => candidateKey(item) === value)?.description || draft.description })} /><SimpleGrid cols={{ base: 1, sm: 2 }}><TextInput label="Catalog name" value={draft.label} onChange={(event) => setDraft({ ...draft, label: event.currentTarget.value })} /><TextInput label="Category" value={draft.category} onChange={(event) => setDraft({ ...draft, category: event.currentTarget.value })} placeholder="Payments, Customer 360, Core banking" /></SimpleGrid><Textarea label="Tester-facing description" value={draft.description} onChange={(event) => setDraft({ ...draft, description: event.currentTarget.value })} minRows={3} /><TextInput label="Search tags" value={draft.tags} onChange={(event) => setDraft({ ...draft, tags: event.currentTarget.value })} placeholder="regression, cards, negative, masked" /><SimpleGrid cols={{ base: 1, sm: 2 }}><Select label="Approval" data={[{ value: 'REQUIRED', label: 'Always require' }, { value: 'OPTIONAL', label: 'Product policy' }, { value: 'NONE', label: 'Pre-approved instant' }]} value={draft.approvalMode} onChange={(value) => setDraft({ ...draft, approvalMode: value || 'REQUIRED' })} />{candidate?.productType === 'DATASCOPE' ? <NumberInput label="Maximum driver rows" description="Optional tester-controlled subset cap." min={1} value={draft.maxVolume} onChange={(value) => setDraft({ ...draft, maxVolume: typeof value === 'number' ? value : '' })} placeholder="Template maximum" /> : <Alert color="gray">Volume and delivery behavior remain locked to this artifact's approved design.</Alert>}</SimpleGrid><MultiSelect label="Allowed environments" data={DEFAULT_ENVIRONMENTS} value={draft.environments} onChange={(value) => setDraft({ ...draft, environments: value })} /><Textarea label="Delivery and usage instructions" value={draft.instructions} onChange={(event) => setDraft({ ...draft, instructions: event.currentTarget.value })} minRows={3} placeholder="Where data appears, cleanup responsibility, expected duration, and contact." />{candidate ? <Text size="xs" c="dimmed">The published questionnaire will be tailored for {typeLabel(candidate.productType)}.</Text> : null}<Group justify="flex-end"><Button variant="default" onClick={onClose}>Cancel</Button><Button loading={busy} disabled={!candidate || !draft.label.trim()} onClick={onSubmit}>Publish product</Button></Group></Stack></Modal>;
 }
 

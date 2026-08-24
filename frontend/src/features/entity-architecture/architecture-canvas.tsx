@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActionIcon, Alert, Badge, Group, Text, Tooltip } from '@mantine/core';
-import { useLocalStorage } from '@mantine/hooks';
 import { notifications } from '@mantine/notifications';
 import {
   IconAlertTriangle,
@@ -14,6 +13,7 @@ import {
   IconFilter,
   IconFocusCentered,
   IconLayoutGrid,
+  IconListDetails,
   IconShieldSearch,
   IconTable,
   IconTrash,
@@ -47,7 +47,7 @@ import { fetchColumns } from '@/features/synthetic/hooks';
 import type { DiscoveryGraphEdge, DiscoveryGraphNode } from '@/features/pii-discovery/types';
 import type { DataColumn } from '@/lib/types';
 import { keys } from '@/lib/keys';
-import type { ArchitectureFieldRule, CrossDatabaseLink, EntityTablePlan, IdentityAnchor, LoadedApplication } from './types';
+import type { ArchitectureFieldRule, ArchitectureLayout, CrossDatabaseLink, EntityTablePlan, IdentityAnchor, LoadedApplication, RelationshipPreference } from './types';
 
 type Props = {
   applications: LoadedApplication[];
@@ -55,6 +55,8 @@ type Props = {
   crossLinks: CrossDatabaseLink[];
   fieldRules: ArchitectureFieldRule[];
   tablePlans: EntityTablePlan[];
+  layout: ArchitectureLayout;
+  expandedTableIds: string[];
   entityName?: string | null;
   readOnly: boolean;
   onCrossLinksChange: (links: CrossDatabaseLink[]) => void;
@@ -62,6 +64,8 @@ type Props = {
   onOpenFields: (applicationId: string, table: string) => void;
   onOpenPlan: (applicationId: string, table: string) => void;
   onTablePlansChange: (plans: EntityTablePlan[]) => void;
+  onLayoutChange: (layout: ArchitectureLayout) => void;
+  onExpandedTableIdsChange: (ids: string[]) => void;
 };
 
 type ArchitectureRow = {
@@ -69,7 +73,7 @@ type ArchitectureRow = {
   column: string;
   type: string;
   detail?: string;
-  badges: Array<'PK' | 'FK' | 'LINK' | 'PII'>;
+  badges: Array<'PK' | 'FK' | 'LINK' | 'PII' | 'NULL' | 'REQUIRED'>;
   input: boolean;
   output: boolean;
 };
@@ -104,7 +108,6 @@ type ApplicationDragState = {
   positions: PositionMap;
 };
 
-const POSITION_STORAGE_KEY = 'forgetdm.entity-architecture.positions';
 const TABLE_WIDTH = 330;
 const APP_GAP = 96;
 const LEVEL_GAP = 92;
@@ -126,21 +129,26 @@ export function ArchitectureCanvas({
   crossLinks,
   fieldRules,
   tablePlans,
+  layout,
+  expandedTableIds,
   entityName,
   readOnly,
   onCrossLinksChange,
   onRemoveTable,
   onOpenFields,
   onOpenPlan,
-  onTablePlansChange
+  onTablePlansChange,
+  onLayoutChange,
+  onExpandedTableIdsChange
 }: Props) {
-  const [expandedTables, setExpandedTables] = useState<Set<string>>(() => new Set());
-  const [positionOverrides, setPositionOverrides] = useLocalStorage<PositionMap>({ key: POSITION_STORAGE_KEY, defaultValue: {} });
+  const expandedTables = useMemo(() => new Set(expandedTableIds), [expandedTableIds]);
+  const positionOverrides = useMemo(() => ({ ...(layout.nodes || {}), ...(layout.groups || {}) }), [layout]);
   const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
   const flowRef = useRef<ReactFlowInstance<ArchitectureFlowNode, Edge> | null>(null);
   const applicationDragRef = useRef<ApplicationDragState | null>(null);
   const [zoom, setZoom] = useState(DEFAULT_ZOOM);
   const [expandedWorkspace, setExpandedWorkspace] = useState(false);
+  const [showSteps, setShowSteps] = useState(false);
 
   const tableRefs = useMemo(() => applications.flatMap((application) => application.tables.map((table) => ({
     id: tableNodeId(application.id, table), application, table
@@ -165,13 +173,19 @@ export function ArchitectureCanvas({
   const traced = useMemo(() => focusNodeId ? traceNodes(focusNodeId, baseModel.edges) : null, [baseModel.edges, focusNodeId]);
 
   const toggleTable = useCallback((nodeId: string) => {
-    setExpandedTables((current) => {
-      const next = new Set(current);
-      if (next.has(nodeId)) next.delete(nodeId); else next.add(nodeId);
-      return next;
+    const next = new Set(expandedTableIds);
+    if (next.has(nodeId)) next.delete(nodeId); else next.add(nodeId);
+    onExpandedTableIdsChange([...next]);
+  }, [expandedTableIds, onExpandedTableIdsChange]);
+
+  const persistPositions = useCallback((next: PositionMap | ((current: PositionMap) => PositionMap)) => {
+    const merged = { ...(layout.nodes || {}), ...(layout.groups || {}) };
+    const resolved = typeof next === 'function' ? next(merged) : next;
+    onLayoutChange({
+      nodes: Object.fromEntries(Object.entries(resolved).filter(([id]) => !id.startsWith('app:'))),
+      groups: Object.fromEntries(Object.entries(resolved).filter(([id]) => id.startsWith('app:')))
     });
-    setPositionOverrides({});
-  }, [setPositionOverrides]);
+  }, [layout, onLayoutChange]);
 
   const updateTraversal = useCallback((sliceId: string, table: string, direction: 'parents' | 'children', enabled: boolean) => {
     const existing = tablePlans.find((plan) => plan.sliceId === sliceId && normalize(plan.table) === normalize(table));
@@ -229,6 +243,12 @@ export function ArchitectureCanvas({
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>(modelEdges);
   const selectedTables = useMemo(() => nodes.filter((node) => node.selected && node.data.kind === 'TABLE'), [nodes]);
   const selectedEdge = useMemo(() => edges.find((edge) => edge.selected) || null, [edges]);
+  const selectedRelationship = selectedEdge?.data?.relationship as CrossDatabaseLink | undefined;
+  const selectedPreferenceOptions = useMemo(
+    () => relationshipPreferenceOptions(selectedRelationship, crossLinks, applications),
+    [applications, crossLinks, selectedRelationship]
+  );
+  const steps = useMemo(() => traversalSteps(baseModel.edges, nodes), [baseModel.edges, nodes]);
   useEffect(() => {
     setNodes((current) => reconcileModelNodes(current, modelNodesRef.current));
   }, [nodeModelVersion, setNodes]);
@@ -243,7 +263,7 @@ export function ArchitectureCanvas({
   }, [expandedWorkspace]);
 
   const autoLayout = () => {
-    setPositionOverrides({});
+    persistPositions({});
     setNodes(modelNodesRef.current.map((node) => ({ ...node, position: baseModel.nodes.find((candidate) => candidate.id === node.id)?.position || node.position })));
     requestAnimationFrame(() => flowRef.current?.fitView({ padding: 0.12, duration: 320 }));
   };
@@ -263,6 +283,17 @@ export function ArchitectureCanvas({
     setFocusNodeId(null);
   }, [applications, onRemoveTable, readOnly, selectedTables]);
 
+  const updateSelectedRelationship = useCallback((patch: Partial<CrossDatabaseLink>) => {
+    if (readOnly || !selectedRelationship) return;
+    const next = { ...selectedRelationship, ...patch };
+    if (patch.preference === 'NONE') next.enabled = false;
+    if (patch.preference && patch.preference !== 'NONE') next.enabled = true;
+    const exists = crossLinks.some((link) => link.id === selectedRelationship.id);
+    onCrossLinksChange(exists
+      ? crossLinks.map((link) => link.id === selectedRelationship.id ? next : link)
+      : [...crossLinks, next]);
+  }, [crossLinks, onCrossLinksChange, readOnly, selectedRelationship]);
+
   const connect = useCallback((connection: Connection) => {
     if (readOnly) {
       notifications.show({ color: 'blue', title: 'Entity application is read-only', message: 'Choose Edit entity application before changing relationships.' });
@@ -273,14 +304,12 @@ export function ArchitectureCanvas({
       return;
     }
 
-    // Opposite-side ports preserve the intuitive parent/child direction. If a
-    // user connects two ports on the same side, the drag origin is the source.
-    const sourceIsParent = !(connection.sourceHandle.startsWith('in:') && connection.targetHandle.startsWith('out:'));
-
-    const parentNodeId = sourceIsParent ? connection.source : connection.target;
-    const childNodeId = sourceIsParent ? connection.target : connection.source;
-    const parentHandle = sourceIsParent ? connection.sourceHandle : connection.targetHandle;
-    const childHandle = sourceIsParent ? connection.targetHandle : connection.sourceHandle;
+    // Relationship direction follows the user's drag origin and destination.
+    // Left/right ports are routing aids only and never reverse semantics.
+    const parentNodeId = connection.source;
+    const childNodeId = connection.target;
+    const parentHandle = connection.sourceHandle;
+    const childHandle = connection.targetHandle;
     const parent = tableReference(parentNodeId, applications);
     const child = tableReference(childNodeId, applications);
     if (!parent || !child) {
@@ -298,16 +327,8 @@ export function ArchitectureCanvas({
       return;
     }
 
-    const catalogDuplicate = parent.application.id === child.application.id
-      && (parent.application.graph?.edges || []).some((edge) => normalize(edge.from) === normalize(parent.table)
-        && normalize(edge.to) === normalize(child.table)
-        && (!edge.pkColumn || normalize(edge.pkColumn) === normalize(parentColumn))
-        && (!edge.fkColumn || normalize(edge.fkColumn) === normalize(childColumn)));
-    if (catalogDuplicate) {
-      notifications.show({ color: 'blue', title: 'Catalog relationship already exists', message: 'That database relationship is already shown on the canvas.' });
-      return;
-    }
     const duplicate = crossLinks.some((link) => link.parentSliceId === parent.application.id
+      && link.source !== 'DB_CATALOG'
       && normalize(link.parentTable) === normalize(parent.table)
       && normalize(link.parentColumn) === normalize(parentColumn)
       && link.childSliceId === child.application.id
@@ -325,7 +346,12 @@ export function ArchitectureCanvas({
       childSliceId: child.application.id,
       childTable: child.table,
       childColumn,
-      kind: 'PARENT_CHILD'
+      kind: 'PARENT_CHILD',
+      source: 'TOOL_DEFINED',
+      preference: 'AUTO',
+      q1: true,
+      q2: true,
+      enabled: true
     }]);
     notifications.show({
       color: 'green',
@@ -362,7 +388,7 @@ export function ArchitectureCanvas({
   const stopNodeDrag = useCallback<NodeMouseHandler<ArchitectureFlowNode>>((_, node) => {
     const drag = applicationDragRef.current;
     if (!drag || node.data.kind !== 'APPLICATION' || node.data.applicationId !== drag.applicationId) {
-      setPositionOverrides((current) => ({ ...current, [node.id]: node.position }));
+      persistPositions((current) => ({ ...current, [node.id]: node.position }));
       return;
     }
 
@@ -370,9 +396,9 @@ export function ArchitectureCanvas({
     const dy = node.position.y - drag.origin.y;
     const moved = Object.fromEntries(Object.entries(drag.positions).map(([id, start]) => [id, { x: start.x + dx, y: start.y + dy }]));
     setNodes((current) => current.map((candidate) => moved[candidate.id] ? { ...candidate, position: moved[candidate.id] } : candidate));
-    setPositionOverrides((current) => ({ ...current, ...moved }));
+    persistPositions((current) => ({ ...current, ...moved }));
     applicationDragRef.current = null;
-  }, [setNodes, setPositionOverrides]);
+  }, [persistPositions, setNodes]);
 
   if (!applications.length) {
     return <div className="entity-architecture-empty"><IconDatabase size={34} stroke={1.4} /><Text fw={700}>Add the first application</Text><Text c="dimmed" size="sm">Choose a source, schema, and only the tables that belong in this architecture.</Text></div>;
@@ -384,7 +410,7 @@ export function ArchitectureCanvas({
       {applications.some((application) => application.graphError) ? <Alert className="entity-architecture-canvas-alert" color="yellow" icon={<IconAlertTriangle size={16} />}>Tables are shown from your selection. Some relationship metadata could not be loaded, so affected catalog links are omitted.</Alert> : null}
       <div className="entity-architecture-diagram-head">
         <div><Text fw={760}>Multi-application entity architecture</Text><Text size="sm" c="dimmed">Expand tables to connect any column to any column. Port side controls the visual route, not whether a column is a database key. Use Ctrl/Shift or drag an empty area to move several tables together.</Text></div>
-        <Group gap="xs"><Badge variant="light">{applications.length} application{applications.length === 1 ? '' : 's'}</Badge><Badge variant="light" color="gray">{tableRefs.length} tables</Badge><Badge variant="light" color="teal">{baseModel.edges.filter((edge) => edge.id.startsWith('db:')).length} catalog relationships</Badge>{crossLinks.length ? <Badge variant="light" color="violet">{crossLinks.length} manual relationship{crossLinks.length === 1 ? '' : 's'}</Badge> : null}</Group>
+        <Group gap="xs"><Badge variant="light">{applications.length} application{applications.length === 1 ? '' : 's'}</Badge><Badge variant="light" color="gray">{tableRefs.length} tables</Badge><Badge variant="light" color="teal">{baseModel.edges.filter((edge) => edge.id.startsWith('db:')).length} catalog relationships</Badge>{crossLinks.some((link) => link.source !== 'DB_CATALOG') ? <Badge variant="light" color="violet">{crossLinks.filter((link) => link.source !== 'DB_CATALOG').length} manual relationship{crossLinks.filter((link) => link.source !== 'DB_CATALOG').length === 1 ? '' : 's'}</Badge> : null}</Group>
       </div>
       <div className="entity-architecture-diagram-toolbar">
         <Group gap={6}>
@@ -392,6 +418,7 @@ export function ArchitectureCanvas({
           <Tooltip label="Zoom in" withArrow><ActionIcon variant="default" aria-label="Zoom in" onClick={() => void flowRef.current?.zoomIn({ duration: 180 })}><IconZoomIn size={16} /></ActionIcon></Tooltip>
           <Tooltip label="Fit architecture" withArrow><ActionIcon variant="default" aria-label="Fit architecture" onClick={() => void flowRef.current?.fitView({ padding: 0.12, duration: 240 })}><IconFocusCentered size={16} /></ActionIcon></Tooltip>
           <Tooltip label="Auto-layout tables" withArrow><ActionIcon variant="default" aria-label="Auto-layout tables" onClick={autoLayout}><IconLayoutGrid size={16} /></ActionIcon></Tooltip>
+          <Tooltip label="Explain traversal" withArrow><ActionIcon variant={showSteps ? 'filled' : 'default'} aria-label="Show traversal steps" onClick={() => setShowSteps((value) => !value)}><IconListDetails size={16} /></ActionIcon></Tooltip>
           <Tooltip label={expandedWorkspace ? 'Exit expanded workspace' : 'Expand workspace'} withArrow><ActionIcon variant="default" aria-label={expandedWorkspace ? 'Exit expanded workspace' : 'Expand architecture workspace'} onClick={() => setExpandedWorkspace((value) => !value)}>{expandedWorkspace ? <IconArrowsMinimize size={16} /> : <IconArrowsMaximize size={16} />}</ActionIcon></Tooltip>
           <Text size="xs" c="dimmed" ml={4}>{Math.round(zoom * 100)}%</Text>
         </Group>
@@ -409,6 +436,32 @@ export function ArchitectureCanvas({
                 <small>{String(selectedEdge.label || 'Selected link')}</small>
               </div>
             ) : null}
+            {selectedRelationship ? <div className="entity-architecture-edge-controls">
+              <button
+                className={selectedRelationship.q1 !== false && selectedRelationship.enabled !== false ? 'is-active is-q1' : ''}
+                type="button"
+                disabled={readOnly || selectedRelationship.enabled === false}
+                aria-pressed={selectedRelationship.q1 !== false}
+                title="Q1: include required parent rows"
+                onClick={() => updateSelectedRelationship({ q1: selectedRelationship.q1 === false })}
+              >Q1</button>
+              <button
+                className={selectedRelationship.q2 !== false && selectedRelationship.enabled !== false ? 'is-active is-q2' : ''}
+                type="button"
+                disabled={readOnly || selectedRelationship.enabled === false}
+                aria-pressed={selectedRelationship.q2 !== false}
+                title="Q2: include dependent child rows"
+                onClick={() => updateSelectedRelationship({ q2: selectedRelationship.q2 === false })}
+              >Q2</button>
+              <select
+                aria-label="Relationship source preference"
+                disabled={readOnly}
+                value={selectedRelationship.preference || 'AUTO'}
+                onChange={(event) => updateSelectedRelationship({ preference: event.currentTarget.value as RelationshipPreference })}
+              >
+                {selectedPreferenceOptions.map((option) => <option value={option.value} key={option.value}>{option.label}</option>)}
+              </select>
+            </div> : null}
             {!readOnly && selectedEdge?.id.startsWith('cross:') ? <button className="is-danger" type="button" onClick={removeSelectedLink}><IconTrash size={14} /> Delete link</button> : null}
             {selectedEdge && !selectedEdge.id.startsWith('cross:') ? <Badge variant="light" color="gray">Source-defined</Badge> : null}
             {selectedTables.length ? (
@@ -419,6 +472,10 @@ export function ArchitectureCanvas({
             ) : null}
           </div>
         ) : null}
+        {showSteps ? <div className="entity-architecture-traversal-steps" role="region" aria-label="Traversal steps">
+          <Group justify="space-between"><div><b>Traversal steps</b><small>Execution order follows the active governed relationships.</small></div><button type="button" onClick={() => setShowSteps(false)}>Close</button></Group>
+          {steps.length ? <ol>{steps.map((step) => <li key={step.id}><b>{step.title}</b><span>{step.description}</span></li>)}</ol> : <Text size="sm" c="dimmed">No Q1 or Q2 relationship traversal is active. Root criteria will select rows independently.</Text>}
+        </div> : null}
         <div className="entity-architecture-viewport">
           <div className="entity-architecture-flow-board" style={{ width: boardSize.width, height: boardSize.height }}>
             <ReactFlow<ArchitectureFlowNode, Edge>
@@ -457,19 +514,19 @@ function ArchitectureObjectNode({ data, selected }: NodeProps<ArchitectureFlowNo
           <button
             className={`nodrag nopan is-traversal${data.plan?.traverseParents ? ' is-active is-q1' : ''}`}
             type="button"
-            title="Q1: include required parent rows"
+            title={data.plan?.strategy === 'INDEPENDENT' ? 'Independent strategy disables relationship traversal' : 'Q1: include required parent rows'}
             aria-label={`Q1 parent traversal for ${data.title}`}
             aria-pressed={Boolean(data.plan?.traverseParents)}
-            disabled={data.readOnly}
+            disabled={data.readOnly || data.plan?.strategy === 'INDEPENDENT'}
             onClick={(event) => { event.stopPropagation(); data.onTraversalChange?.('parents', !data.plan?.traverseParents); }}
           >Q1</button>
           <button
             className={`nodrag nopan is-traversal${data.plan?.traverseChildren ? ' is-active is-q2' : ''}`}
             type="button"
-            title="Q2: include dependent child rows"
+            title={data.plan?.strategy === 'INDEPENDENT' ? 'Independent strategy disables relationship traversal' : 'Q2: include dependent child rows'}
             aria-label={`Q2 child traversal for ${data.title}`}
             aria-pressed={Boolean(data.plan?.traverseChildren)}
-            disabled={data.readOnly}
+            disabled={data.readOnly || data.plan?.strategy === 'INDEPENDENT'}
             onClick={(event) => { event.stopPropagation(); data.onTraversalChange?.('children', !data.plan?.traverseChildren); }}
           >Q2</button>
           <button
@@ -539,38 +596,54 @@ function buildFlowModel(applications: LoadedApplication[], anchors: IdentityAnch
         y += estimatedHeight + ROW_GAP; appBottom = Math.max(appBottom, y);
       });
     });
-    selectedEdges.forEach(({ edge, index, parent, child }) => edges.push(traversalEdge({
-      id: `db:${application.id}:${edge.id || index}`,
-      source: tableNodeId(application.id, parent),
-      target: tableNodeId(application.id, child),
-      sourceHandle: edge.pkColumn ? encodeHandle('out:', edge.pkColumn) : undefined,
-      targetHandle: edge.fkColumn ? encodeHandle('in:', edge.fkColumn) : undefined,
-      label: relationshipLabel(edge),
-      className: 'entity-architecture-edge is-catalog',
-      q1: findTablePlan(tablePlans, application.id, child).traverseParents,
-      q2: findTablePlan(tablePlans, application.id, parent).traverseChildren,
-      deletable: false,
-      manual: false
-    })));
+    selectedEdges.forEach(({ edge, index, parent, child }) => {
+      const relationship = catalogRelationship(application.id, edge, index, parent, child, crossLinks);
+      const enabled = relationship.enabled !== false && relationship.preference !== 'NONE' && relationship.preference !== 'TOOL';
+      const source = tableNodeId(application.id, parent);
+      const target = tableNodeId(application.id, child);
+      const sourceColumn = renderedColumn(nodes, source, edge.pkColumn);
+      const targetColumn = renderedColumn(nodes, target, edge.fkColumn);
+      edges.push(traversalEdge({
+        id: `db:${application.id}:${edge.id || index}`,
+        source,
+        target,
+        sourceHandle: sourceColumn ? encodeHandle('out:', sourceColumn) : undefined,
+        targetHandle: targetColumn ? encodeHandle('in:', targetColumn) : undefined,
+        label: relationshipLabel(edge),
+        className: 'entity-architecture-edge is-catalog',
+        q1: enabled && (relationship.q1 ?? findTablePlan(tablePlans, application.id, child).traverseParents),
+        q2: enabled && (relationship.q2 ?? findTablePlan(tablePlans, application.id, parent).traverseChildren),
+        deletable: false,
+        manual: false,
+        relationship
+      }));
+    });
     maxHeight = Math.max(maxHeight, appBottom + 80); appStartX += appWidth + APP_GAP;
   });
-  crossLinks.forEach((link) => {
+  crossLinks.filter((link) => link.source !== 'DB_CATALOG').forEach((link) => {
     const source = tableNodeId(link.parentSliceId, link.parentTable); const target = tableNodeId(link.childSliceId, link.childTable);
     if (!nodes.some((node) => node.id === source) || !nodes.some((node) => node.id === target)) return;
+    const enabled = link.enabled !== false && link.preference !== 'NONE' && link.preference !== 'DB';
+    const sourceColumn = renderedColumn(nodes, source, link.parentColumn);
+    const targetColumn = renderedColumn(nodes, target, link.childColumn);
     edges.push(traversalEdge({
       id: `cross:${link.id}`,
       source,
       target,
-      sourceHandle: encodeHandle('out:', link.parentColumn),
-      targetHandle: encodeHandle('in:', link.childColumn),
+      sourceHandle: sourceColumn ? encodeHandle('out:', sourceColumn) : undefined,
+      targetHandle: targetColumn ? encodeHandle('in:', targetColumn) : undefined,
       label: `${link.parentColumn} -> ${link.childColumn}`,
       className: 'entity-architecture-edge is-cross',
-      q1: findTablePlan(tablePlans, link.childSliceId, link.childTable).traverseParents,
-      q2: findTablePlan(tablePlans, link.parentSliceId, link.parentTable).traverseChildren,
+      q1: enabled && (link.q1 ?? findTablePlan(tablePlans, link.childSliceId, link.childTable).traverseParents),
+      q2: enabled && (link.q2 ?? findTablePlan(tablePlans, link.parentSliceId, link.parentTable).traverseChildren),
       deletable: true,
-      manual: true
+      manual: true,
+      relationship: { ...link, enabled }
     }));
   });
+  const globalLayout = applyGlobalRelationshipLayout(nodes, edges);
+  maxHeight = Math.max(maxHeight, globalLayout.height);
+  appStartX = Math.max(appStartX, globalLayout.width);
   if (anchors.length) {
     const entityId = 'entity:governed';
     nodes.push({ id: entityId, type: 'architecture', position: { x: Math.max(28, (appStartX - APP_GAP) / 2 - 130), y: -86 }, draggable: true, deletable: false, className: 'entity-architecture-entity-node', data: { kind: 'ENTITY', title: entityName || 'Identity crosswalk' } });
@@ -580,7 +653,7 @@ function buildFlowModel(applications: LoadedApplication[], anchors: IdentityAnch
 }
 
 function defaultTablePlan(sliceId: string, table: string): EntityTablePlan {
-  return { sliceId, table, subsetWhereClause: '', criteria: [], traverseParents: true, traverseChildren: true, validatedAt: null };
+  return { sliceId, table, subsetWhereClause: '', criteria: [], traverseParents: true, traverseChildren: true, strategy: 'INHERIT', validatedAt: null };
 }
 
 function findTablePlan(plans: EntityTablePlan[], sliceId: string, table: string) {
@@ -599,6 +672,7 @@ function traversalEdge(options: {
   q2: boolean;
   deletable: boolean;
   manual: boolean;
+  relationship?: CrossDatabaseLink;
 }): Edge {
   const color = options.q1 && options.q2 ? '#0f766e' : options.q1 ? '#1971c2' : options.q2 ? '#2b8a3e' : '#94a3b8';
   const traversal = options.q1 && options.q2 ? 'Q1 + Q2' : options.q1 ? 'Q1 parent pull' : options.q2 ? 'Q2 child pull' : 'Traversal off';
@@ -613,7 +687,7 @@ function traversalEdge(options: {
     deletable: options.deletable,
     selectable: true,
     className: `${options.className}${options.q1 ? ' has-q1' : ''}${options.q2 ? ' has-q2' : ''}${!options.q1 && !options.q2 ? ' is-disabled' : ''}`,
-    data: { q1: options.q1, q2: options.q2 },
+    data: { q1: options.q1, q2: options.q2, relationship: options.relationship },
     style: {
       stroke: color,
       strokeWidth: options.manual ? 2.2 : 1.7,
@@ -646,6 +720,8 @@ function architectureRows(application: LoadedApplication, table: string, graphNo
       if (catalogFk.has(clean)) badges.push('FK');
       if (linked.has(clean)) badges.push('LINK');
       if (piiColumn) badges.push('PII');
+      if (column.nullable === false) badges.push('REQUIRED');
+      if (column.nullable === true) badges.push('NULL');
       add({ key: `column:${clean}`, column: column.column, type: formatColumnType(column), detail: piiColumn?.piiType || undefined, badges, input: true, output: true });
     });
   } else {
@@ -684,7 +760,128 @@ function formatColumnType(column: DataColumn) {
 function columnBadgeTitle(badge: Exclude<ArchitectureRow['badges'][number], 'PII'>) {
   if (badge === 'PK') return 'Primary key';
   if (badge === 'FK') return 'Foreign key';
+  if (badge === 'NULL') return 'Nullable';
+  if (badge === 'REQUIRED') return 'Not nullable';
   return 'Cross-application relationship';
+}
+
+function catalogRelationship(
+  applicationId: string,
+  edge: DiscoveryGraphEdge,
+  index: number,
+  parent: string,
+  child: string,
+  relationships: CrossDatabaseLink[]
+): CrossDatabaseLink {
+  const existing = relationships.find((link) => link.source === 'DB_CATALOG'
+    && link.parentSliceId === applicationId
+    && link.childSliceId === applicationId
+    && normalize(link.parentTable) === normalize(parent)
+    && normalize(link.childTable) === normalize(child)
+    && (!edge.pkColumn || normalize(link.parentColumn) === normalize(edge.pkColumn))
+    && (!edge.fkColumn || normalize(link.childColumn) === normalize(edge.fkColumn)));
+  return existing || {
+    id: `catalog:${applicationId}:${edge.id || index}`,
+    parentSliceId: applicationId,
+    parentTable: parent,
+    parentColumn: edge.pkColumn || '',
+    childSliceId: applicationId,
+    childTable: child,
+    childColumn: edge.fkColumn || '',
+    kind: 'PARENT_CHILD',
+    source: 'DB_CATALOG',
+    preference: 'AUTO',
+    q1: true,
+    q2: true,
+    enabled: true
+  };
+}
+
+function applyGlobalRelationshipLayout(nodes: ArchitectureFlowNode[], edges: Edge[]) {
+  const tables = nodes.filter((node) => node.data.kind === 'TABLE');
+  if (!tables.length) return { width: 1180, height: 720 };
+  const ids = tables.map((node) => node.id);
+  const levels = relationshipLevels(ids, edges
+    .filter((edge) => edge.source.startsWith('table:') && edge.target.startsWith('table:'))
+    .map((edge) => ({ source: edge.source, target: edge.target })));
+  const byLevel = new Map<number, ArchitectureFlowNode[]>();
+  tables.forEach((node) => {
+    const level = levels.get(node.id) || 0;
+    byLevel.set(level, [...(byLevel.get(level) || []), node]);
+  });
+  let maxX = 0;
+  let maxY = 0;
+  [...byLevel.entries()].sort(([left], [right]) => left - right).forEach(([level, levelNodes]) => {
+    let y = 126;
+    levelNodes.sort((left, right) => `${left.data.applicationId}:${left.data.title}`.localeCompare(`${right.data.applicationId}:${right.data.title}`));
+    levelNodes.forEach((node) => {
+      node.position = { x: 36 + level * (TABLE_WIDTH + LEVEL_GAP), y };
+      const height = 76 + Math.max(1, node.data.rows?.length || 0) * 36;
+      y += height + ROW_GAP;
+      maxX = Math.max(maxX, node.position.x + TABLE_WIDTH);
+      maxY = Math.max(maxY, y);
+    });
+  });
+  nodes.filter((node) => node.data.kind === 'APPLICATION').forEach((group) => {
+    const members = tables.filter((node) => node.data.applicationId === group.data.applicationId);
+    if (!members.length) return;
+    group.position = {
+      x: Math.min(...members.map((node) => node.position.x)),
+      y: Math.max(24, Math.min(...members.map((node) => node.position.y)) - 78)
+    };
+  });
+  return { width: Math.max(1180, maxX + 180), height: Math.max(720, maxY + 120) };
+}
+
+function traversalSteps(edges: Edge[], nodes: ArchitectureFlowNode[]) {
+  const titleById = new Map(nodes.map((node) => [node.id, node.data.title]));
+  return edges.flatMap((edge) => {
+    if (edge.id.startsWith('identity:')) return [];
+    const data = edge.data as { q1?: boolean; q2?: boolean; relationship?: CrossDatabaseLink } | undefined;
+    const relationship = data?.relationship;
+    const source = titleById.get(edge.source) || shortTable(edge.source);
+    const target = titleById.get(edge.target) || shortTable(edge.target);
+    const sourceLabel = relationship?.source === 'DB_CATALOG' ? 'database catalog' : 'governed tool definition';
+    const columnPath = relationship?.parentColumn && relationship?.childColumn
+      ? `${relationship.parentColumn} -> ${relationship.childColumn}`
+      : String(edge.label || 'configured key');
+    const steps: Array<{ id: string; title: string; description: string }> = [];
+    if (data?.q1) steps.push({
+      id: `${edge.id}:q1`,
+      title: `Q1 · ${target} requires ${source}`,
+      description: `For each selected ${target} row, include its required parent row from ${source} through ${columnPath}. Source: ${sourceLabel}.`
+    });
+    if (data?.q2) steps.push({
+      id: `${edge.id}:q2`,
+      title: `Q2 · ${source} includes ${target}`,
+      description: `For each selected ${source} row, include dependent ${target} rows through ${columnPath}. Source: ${sourceLabel}.`
+    });
+    return steps;
+  });
+}
+
+function relationshipPreferenceOptions(
+  selected: CrossDatabaseLink | undefined,
+  relationships: CrossDatabaseLink[],
+  applications: LoadedApplication[]
+) {
+  const options: Array<{ value: RelationshipPreference; label: string }> = [{ value: 'AUTO', label: 'Automatic source' }];
+  if (!selected) return options;
+  const sameEndpoint = (link: CrossDatabaseLink) => normalize(link.parentTable) === normalize(selected.parentTable)
+    && normalize(link.childTable) === normalize(selected.childTable)
+    && normalize(link.parentColumn) === normalize(selected.parentColumn)
+    && normalize(link.childColumn) === normalize(selected.childColumn);
+  const hasTool = selected.source !== 'DB_CATALOG' || relationships.some((link) => link.source !== 'DB_CATALOG' && sameEndpoint(link));
+  const application = applications.find((candidate) => candidate.id === selected.parentSliceId && candidate.id === selected.childSliceId);
+  const hasDb = selected.source === 'DB_CATALOG' || (application?.graph?.edges || []).some((edge) =>
+    normalize(edge.from) === normalize(selected.parentTable)
+    && normalize(edge.to) === normalize(selected.childTable)
+    && (!selected.parentColumn || normalize(edge.pkColumn) === normalize(selected.parentColumn))
+    && (!selected.childColumn || normalize(edge.fkColumn) === normalize(selected.childColumn)));
+  if (hasDb) options.push({ value: 'DB', label: 'Database catalog' });
+  if (hasTool) options.push({ value: 'TOOL', label: 'Tool-defined' });
+  options.push({ value: 'NONE', label: 'Use no relationship' });
+  return options;
 }
 
 function relationshipLevels(ids: string[], edges: Array<{ source: string; target: string }>) {
@@ -731,6 +928,12 @@ function flowBoardSize(nodes: ArchitectureFlowNode[], baseWidth: number, baseHei
 function encodeHandle(prefix: 'in:' | 'out:', column: string) { return `${prefix}${encodeURIComponent(column)}`; }
 function decodeHandle(handle: string, prefix: 'in:' | 'out:') { if (!handle.startsWith(prefix)) return ''; try { return decodeURIComponent(handle.slice(prefix.length)); } catch { return handle.slice(prefix.length); } }
 function decodeAnyHandle(handle: string) { return handle.startsWith('in:') ? decodeHandle(handle, 'in:') : handle.startsWith('out:') ? decodeHandle(handle, 'out:') : ''; }
+function renderedColumn(nodes: ArchitectureFlowNode[], nodeId: string, requested?: string | null) {
+  if (!requested) return '';
+  const node = nodes.find((candidate) => candidate.id === nodeId);
+  if (!node || node.data.loadingColumns || node.data.columnsError) return '';
+  return (node.data.rows || []).find((row) => normalize(row.column) === normalize(requested))?.column || '';
+}
 function tableNodeId(applicationId: string, table: string) { return `table:${applicationId}:${normalize(table)}`; }
 function shortTable(nodeId: string) { return nodeId.split(':').at(-1) || nodeId; }
 function normalize(value?: string | null) { return String(value || '').trim().toLowerCase(); }

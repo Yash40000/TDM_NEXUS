@@ -6,6 +6,10 @@ export const keys = {
   ai: {
     status: ['ai', 'status'] as const,
     runs: ['ai', 'runs'] as const,
+    requirements: ['ai', 'requirements'] as const,
+    requirement: (id: number | null | undefined) => ['ai', 'requirements', id || ''] as const,
+    requirementConnectorCatalog: ['ai', 'requirements', 'connectors', 'catalog'] as const,
+    requirementConnectors: ['ai', 'requirements', 'connectors'] as const,
     events: (runId: number | null | undefined) => ['ai', 'runs', runId || '', 'events'] as const,
     dataStoreStatus: ['ai', 'data-store', 'status'] as const,
     documents: (query: string, type: string) => ['ai', 'data-store', 'documents', query, type] as const

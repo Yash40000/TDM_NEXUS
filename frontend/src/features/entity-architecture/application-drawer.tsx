@@ -103,6 +103,9 @@ export function ApplicationDrawer({ opened, editing, existing, onClose, onSave }
 
   const openBrowser = (mode: Exclude<BrowserMode, null>) => {
     if (mode === 'tables') setTableDraft(tables);
+    if (mode === 'source') void sources.refetch();
+    if (mode === 'schema' && numericSourceId) void schemas.refetch();
+    if (mode === 'tables' && numericSourceId && schema) void catalog.refetch();
     setBrowseSearch('');
     setBrowseMode(mode);
   };

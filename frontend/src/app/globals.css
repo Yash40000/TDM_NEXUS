@@ -8465,6 +8465,71 @@ a {
 .selfx-review-flow { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
 .selfx-review-flow > div { display: flex; min-height: 82px; align-items: flex-start; gap: 10px; padding: 13px; border: 1px solid var(--forge-border); border-radius: 7px; background: var(--forge-panel); }
 .selfx-review-flow > div > span { min-width: 0; }
+
+/* Requirement Studio: business-readable evidence and exact outcome contracts. */
+.reqx-studio {
+  --reqx-border: var(--forge-border);
+  --reqx-soft: var(--forge-soft-panel);
+}
+.reqx-intake,
+.reqx-recent,
+.reqx-workspace-head,
+.reqx-stepper,
+.reqx-stage,
+.reqx-manifest { border-color: var(--reqx-border); }
+.reqx-recent { align-self: start; }
+.reqx-request-row {
+  display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 12px;
+  border: 1px solid var(--forge-border-soft); border-radius: 7px; padding: 11px 12px;
+  background: var(--forge-panel); color: var(--mantine-color-text); font: inherit; text-align: left; cursor: pointer;
+}
+.reqx-request-row:hover { border-color: var(--forge-blue); background: var(--reqx-soft); }
+.reqx-source-launch { background: var(--reqx-soft); }
+.reqx-source-option,
+.reqx-connection-option {
+  display: block; width: 100%; min-height: 104px; padding: 14px;
+  border: 1px solid var(--forge-border); border-radius: 8px;
+  background: var(--forge-panel); color: var(--mantine-color-text); text-align: left;
+}
+.reqx-source-option:hover,
+.reqx-connection-option:hover { border-color: var(--forge-blue); background: var(--reqx-soft); }
+.reqx-source-option > .mantine-Group-root > div:last-child,
+.reqx-connection-option > .mantine-Group-root > .mantine-Group-root:first-child > div:last-child { min-width: 0; flex: 1; }
+.reqx-connection-option { min-height: 86px; }
+.reqx-preview-provenance { background: var(--reqx-soft); }
+.reqx-preview-item > .mantine-Group-root > div:last-child { min-width: 0; flex: 1; }
+.reqx-request-row > span:first-child { display: grid; min-width: 0; gap: 3px; }
+.reqx-request-row b,
+.reqx-request-row small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.reqx-request-row small { color: var(--forge-muted); font-size: 11px; }
+.reqx-source-snapshot {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) auto; align-items: end; gap: 14px;
+  margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--forge-border-soft);
+}
+.reqx-stepper .mantine-Stepper-stepDescription { font-size: 11px; }
+.reqx-story,
+.reqx-data-contract {
+  padding: 16px; border: 1px solid var(--forge-border); border-radius: 8px; background: var(--forge-panel);
+}
+.reqx-story + .reqx-story,
+.reqx-data-contract + .reqx-data-contract { margin-top: 2px; }
+.reqx-deliverable,
+.reqx-agent-row {
+  display: flex; min-width: 0; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 0; border-bottom: 1px solid var(--forge-border-soft);
+}
+.reqx-deliverable:last-child,
+.reqx-agent-row:last-child { border-bottom: 0; }
+.reqx-agent-row > span { min-width: 0; flex: 1; }
+.reqx-contract-row { min-height: 29px; border-bottom: 1px solid var(--forge-border-soft); }
+.reqx-contract-row:last-child { border-bottom: 0; }
+.reqx-contract-row .mantine-Text-root:last-child { max-width: 68%; overflow-wrap: anywhere; white-space: pre-wrap; }
+.reqx-manifest .mantine-Code-root { max-height: 270px; overflow: auto; }
+
+@media (min-width: 1200px) {
+  .reqx-intake { grid-column: span 8; }
+  .reqx-recent { position: sticky; top: 74px; grid-column: span 4; max-height: calc(100vh - 100px); overflow: auto; }
+}
 @media (max-width: 760px) {
   .selfx-order > .mantine-Group-root { align-items: stretch; flex-direction: column; }
   .selfx-order > .mantine-Group-root > .mantine-Group-root { justify-content: flex-start; }
@@ -8484,6 +8549,10 @@ a {
   .selfx-wizard-aside { overflow: visible; border-top: 1px solid var(--forge-border); border-left: 0; }
   .selfx-wizard-actions { padding: 10px 16px; }
   .selfx-review-flow { grid-template-columns: 1fr; }
+  .reqx-source-snapshot { grid-template-columns: 1fr; align-items: start; }
+  .reqx-stepper .mantine-Stepper-stepDescription { display: none; }
+  .reqx-deliverable,
+  .reqx-agent-row { align-items: flex-start; flex-direction: column; }
 }
 .autop-empty { min-height: 230px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; border: 1px dashed var(--forge-border); }
 .autop-launch { position: sticky; top: 74px; }

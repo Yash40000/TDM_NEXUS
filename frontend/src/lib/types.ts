@@ -377,6 +377,9 @@ export type DataColumn = {
   size?: number | null;
   scale?: number | null;
   nullable?: boolean;
+  defaultValue?: string | null;
+  autoIncrement?: boolean;
+  generated?: boolean;
 };
 
 export type ColumnOverride = {

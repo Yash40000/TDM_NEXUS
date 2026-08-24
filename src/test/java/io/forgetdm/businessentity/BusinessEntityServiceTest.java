@@ -36,6 +36,8 @@ class BusinessEntityServiceTest {
         AuditService audit = mock(AuditService.class);
         AtomicReference<BusinessEntityDefinitionEntity> savedDef = new AtomicReference<>();
         AtomicReference<List<BusinessEntityMemberEntity>> savedMembers = new AtomicReference<>(List.of());
+        AtomicLong scopeIds = new AtomicLong(70L);
+        Map<Long, DataSetDefinitionEntity> savedScopes = new java.util.concurrent.ConcurrentHashMap<>();
 
         DataSourceEntity core = source(10L, "Core Banking");
         when(dataSources.findById(10L)).thenReturn(Optional.of(core));
@@ -54,9 +56,20 @@ class BusinessEntityServiceTest {
             savedMembers.set(rows);
             return rows;
         });
+        when(dataSetService.create(any())).thenAnswer(invocation -> {
+            DataSetDefinitionEntity scope = invocation.getArgument(0);
+            ReflectionTestUtils.setField(scope, "id", scopeIds.getAndIncrement());
+            savedScopes.put(scope.getId(), scope);
+            return scope;
+        });
+        when(dataSetService.get(anyLong())).thenAnswer(invocation -> savedScopes.get(invocation.getArgument(0)));
 
         BusinessEntityMemberEntity customer = architectureMember("core_customers", 10L, "CORE", "CUSTOMERS", "CUSTOMER_ID");
         BusinessEntityMemberEntity cardholder = architectureMember("cards_cardholders", 10L, "CARDS", "CARDHOLDERS", "CIF_ID");
+        customer.setApplicationId("core-app");
+        cardholder.setApplicationId("cards-app");
+        customer.setSystemName("Banking");
+        cardholder.setSystemName("Banking");
         cardholder.setJoinToRole("core_customers");
         cardholder.setRelationshipJson("{\"source\":\"ENTITY_CROSSWALK\"}");
         cardholder.setFieldRulesJson("[{\"column\":\"CIF_ID\",\"maskFunction\":\"FORMAT_PRESERVE\"}]");
@@ -72,6 +85,8 @@ class BusinessEntityServiceTest {
         assertEquals(2, detail.members().size());
         assertEquals("core_customers", detail.members().get(1).getJoinToRole());
         assertEquals(cardholder.getFieldRulesJson(), detail.members().get(1).getFieldRulesJson());
+        assertEquals(2, savedScopes.size(), "same data source and duplicate labels remain separate by application id/schema");
+        assertEquals(2, savedScopes.values().stream().map(DataSetDefinitionEntity::getName).distinct().count());
         verify(audit).log(any(), eq("BUSINESS_ENTITY_ARCHITECTURE_CREATE"),
                 contains("2 application scopes on 1 data sources"));
     }

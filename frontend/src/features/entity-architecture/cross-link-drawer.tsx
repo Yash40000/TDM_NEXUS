@@ -87,6 +87,8 @@ export function CrossLinkDrawer({ opened, applications, links, onClose, onChange
   const addLink = () => {
     if (!ready) return;
     const duplicate = links.some((link) =>
+      link.source !== 'DB_CATALOG'
+      &&
       link.parentSliceId === parentSliceId
       && normalize(link.parentTable) === normalize(parentTable)
       && normalize(link.parentColumn) === normalize(parentColumn)
@@ -106,7 +108,12 @@ export function CrossLinkDrawer({ opened, applications, links, onClose, onChange
       childSliceId,
       childTable,
       childColumn,
-      kind
+      kind,
+      source: 'TOOL_DEFINED',
+      preference: 'AUTO',
+      q1: true,
+      q2: true,
+      enabled: true
     };
     onChange([...links, next]);
     setChildTable('');
@@ -114,7 +121,7 @@ export function CrossLinkDrawer({ opened, applications, links, onClose, onChange
   };
 
   return (
-    <Drawer opened={opened} onClose={onClose} position="right" size="xl" title="Cross-database relationships">
+    <Drawer opened={opened} onClose={onClose} position="right" size="xl" title="Governed relationships">
       <Stack gap="lg">
         <Alert icon={<IconInfoCircle size={17} />} color="blue" variant="light">
           Define the authoritative relationship between selected tables. These links drive canvas tracing and are retained as business-entity relationship evidence.
@@ -128,6 +135,8 @@ export function CrossLinkDrawer({ opened, applications, links, onClose, onChange
               label="Application"
               data={applicationOptions}
               value={parentSliceId}
+              allowDeselect={false}
+              nothingFoundMessage="No applications match your search"
               onChange={(value) => {
                 setParentSliceId(value || '');
                 setParentTable('');
@@ -140,6 +149,8 @@ export function CrossLinkDrawer({ opened, applications, links, onClose, onChange
               data={parentTableOptions}
               value={parentTable || null}
               disabled={!parentApplication}
+              allowDeselect={false}
+              nothingFoundMessage="No tables match your search"
               onChange={(value) => {
                 setParentTable(value || '');
                 setParentColumn('');
@@ -152,6 +163,8 @@ export function CrossLinkDrawer({ opened, applications, links, onClose, onChange
               value={parentColumn || null}
               disabled={!parentTable || parentColumns.isLoading}
               placeholder={parentColumns.isLoading ? 'Loading columns...' : 'Select column'}
+              allowDeselect={false}
+              nothingFoundMessage="No columns match your search"
               onChange={(value) => setParentColumn(value || '')}
             />
           </Group>
@@ -167,6 +180,8 @@ export function CrossLinkDrawer({ opened, applications, links, onClose, onChange
               label="Application"
               data={applicationOptions}
               value={childSliceId}
+              allowDeselect={false}
+              nothingFoundMessage="No applications match your search"
               onChange={(value) => {
                 setChildSliceId(value || '');
                 setChildTable('');
@@ -179,6 +194,8 @@ export function CrossLinkDrawer({ opened, applications, links, onClose, onChange
               data={childTableOptions}
               value={childTable || null}
               disabled={!childApplication}
+              allowDeselect={false}
+              nothingFoundMessage="No tables match your search"
               onChange={(value) => {
                 setChildTable(value || '');
                 setChildColumn('');
@@ -191,6 +208,8 @@ export function CrossLinkDrawer({ opened, applications, links, onClose, onChange
               value={childColumn || null}
               disabled={!childTable || childColumns.isLoading}
               placeholder={childColumns.isLoading ? 'Loading columns...' : 'Select column'}
+              allowDeselect={false}
+              nothingFoundMessage="No columns match your search"
               onChange={(value) => setChildColumn(value || '')}
             />
           </Group>
@@ -201,6 +220,9 @@ export function CrossLinkDrawer({ opened, applications, links, onClose, onChange
               label="Relationship meaning"
               data={LINK_KINDS}
               value={kind}
+              searchable
+              allowDeselect={false}
+              nothingFoundMessage="No relationship meanings match your search"
               onChange={(value) => setKind((value as CrossDatabaseLinkKind) || 'PARENT_CHILD')}
             />
             <Button leftSection={<IconLink size={16} />} disabled={!ready} onClick={addLink}>Add relationship</Button>
@@ -230,7 +252,31 @@ export function CrossLinkDrawer({ opened, applications, links, onClose, onChange
                     <Text fw={700} size="sm">{child?.label || 'Missing application'}</Text>
                     <Text c="dimmed" size="xs">{link.childTable}.{link.childColumn}</Text>
                   </div>
-                  <Tooltip label="Remove relationship">
+                  <div className="entity-architecture-link-policy">
+                    <Select
+                      size="xs"
+                      aria-label={`Relationship source for ${link.parentTable} to ${link.childTable}`}
+                      searchable
+                      data={[
+                        { value: 'AUTO', label: 'Automatic source' },
+                        { value: link.source === 'DB_CATALOG' ? 'DB' : 'TOOL', label: link.source === 'DB_CATALOG' ? 'Database catalog' : 'Tool-defined' },
+                        { value: 'NONE', label: 'Use none' }
+                      ]}
+                      value={link.preference || 'AUTO'}
+                      allowDeselect={false}
+                      nothingFoundMessage="No relationship sources match your search"
+                      onChange={(value) => onChange(links.map((item) => item.id === link.id ? {
+                        ...item,
+                        preference: (value || 'AUTO') as CrossDatabaseLink['preference'],
+                        enabled: value !== 'NONE'
+                      } : item))}
+                    />
+                    <Group gap={4} wrap="nowrap">
+                      <Button size="compact-xs" variant={link.q1 !== false && link.enabled !== false ? 'filled' : 'default'} disabled={link.enabled === false || link.preference === 'NONE'} onClick={() => onChange(links.map((item) => item.id === link.id ? { ...item, q1: item.q1 === false } : item))}>Q1</Button>
+                      <Button size="compact-xs" color="green" variant={link.q2 !== false && link.enabled !== false ? 'filled' : 'default'} disabled={link.enabled === false || link.preference === 'NONE'} onClick={() => onChange(links.map((item) => item.id === link.id ? { ...item, q2: item.q2 === false } : item))}>Q2</Button>
+                    </Group>
+                  </div>
+                  <Tooltip label={link.source === 'DB_CATALOG' ? 'Reset catalog relationship choices' : 'Remove relationship'}>
                     <ActionIcon color="red" variant="subtle" aria-label="Remove cross-database relationship" onClick={() => onChange(links.filter((item) => item.id !== link.id))}>
                       <IconTrash size={16} />
                     </ActionIcon>

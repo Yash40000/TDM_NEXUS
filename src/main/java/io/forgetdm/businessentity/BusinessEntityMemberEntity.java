@@ -8,6 +8,7 @@ public class BusinessEntityMemberEntity {
     @Id @GeneratedValue(strategy = GenerationType.IDENTITY) private Long id;
     @Column(name = "entity_id", nullable = false) private Long entityId;
     @Column(name = "system_name") private String systemName;
+    @Column(name = "application_id") private String applicationId;
     @Column(name = "data_source_id") private Long dataSourceId;
     @Column(name = "schema_name") private String schemaName;
     @Column(name = "dataset_id") private Long datasetId;
@@ -20,6 +21,8 @@ public class BusinessEntityMemberEntity {
     @Column(name = "field_rules_json", columnDefinition = "text") private String fieldRulesJson;
     @Column(name = "selection_criteria_json", columnDefinition = "text") private String selectionCriteriaJson;
     @Column(name = "subset_where_clause", columnDefinition = "text") private String subsetWhereClause;
+    @Column(name = "compiled_filter_expr", columnDefinition = "text") private String compiledFilterExpr;
+    @Column(name = "traversal_strategy", nullable = false) private String traversalStrategy = "INHERIT";
     @Column(name = "traverse_parents", nullable = false) private boolean traverseParents = true;
     @Column(name = "traverse_children", nullable = false) private boolean traverseChildren = true;
     @Column(name = "include_in_subset", nullable = false) private boolean includeInSubset = true;
@@ -32,6 +35,8 @@ public class BusinessEntityMemberEntity {
     public void setEntityId(Long v) { entityId = v; }
     public String getSystemName() { return systemName; }
     public void setSystemName(String v) { systemName = v; }
+    public String getApplicationId() { return applicationId; }
+    public void setApplicationId(String v) { applicationId = v; }
     public Long getDataSourceId() { return dataSourceId; }
     public void setDataSourceId(Long v) { dataSourceId = v; }
     public String getSchemaName() { return schemaName; }
@@ -56,6 +61,10 @@ public class BusinessEntityMemberEntity {
     public void setSelectionCriteriaJson(String v) { selectionCriteriaJson = v; }
     public String getSubsetWhereClause() { return subsetWhereClause; }
     public void setSubsetWhereClause(String v) { subsetWhereClause = v; }
+    public String getCompiledFilterExpr() { return compiledFilterExpr; }
+    public void setCompiledFilterExpr(String v) { compiledFilterExpr = v; }
+    public String getTraversalStrategy() { return traversalStrategy; }
+    public void setTraversalStrategy(String v) { traversalStrategy = v; }
     public boolean isTraverseParents() { return traverseParents; }
     public void setTraverseParents(boolean v) { traverseParents = v; }
     public boolean isTraverseChildren() { return traverseChildren; }

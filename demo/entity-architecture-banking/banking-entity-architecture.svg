@@ -1,0 +1,410 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1100" viewBox="0 0 1600 1100"
+     role="img" aria-labelledby="diagram-title diagram-description">
+  <title id="diagram-title">ForgeTDM cross-engine retail banking Entity Architecture</title>
+  <desc id="diagram-description">
+    Two application groups show PostgreSQL core banking and Oracle card servicing tables.
+    Solid catalog relationships and dashed cross-database business-key relationships support
+    Q2 parent-to-child and Q1 child-to-parent traversal. A bottom flow shows discovery,
+    entity composition, policy design, per-application planning, provisioning, reconciliation,
+    and certification.
+  </desc>
+
+  <defs>
+    <filter id="soft-shadow" x="-10%" y="-10%" width="120%" height="130%">
+      <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#10233f" flood-opacity="0.10"/>
+    </filter>
+    <marker id="arrow-q2" markerWidth="8" markerHeight="8" refX="7" refY="4"
+            orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L8,4 L0,8 Z" fill="#2577d8"/>
+    </marker>
+    <marker id="arrow-q1" markerWidth="8" markerHeight="8" refX="7" refY="4"
+            orient="auto-start-reverse" markerUnits="strokeWidth">
+      <path d="M0,0 L8,4 L0,8 Z" fill="#13866f"/>
+    </marker>
+    <marker id="arrow-cross" markerWidth="8" markerHeight="8" refX="7" refY="4"
+            orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L8,4 L0,8 Z" fill="#bb5b13"/>
+    </marker>
+    <style>
+      .canvas { fill: #f5f7fb; }
+      .title { font: 700 27px Inter, Segoe UI, Arial, sans-serif; fill: #10233f; }
+      .subtitle { font: 400 14px Inter, Segoe UI, Arial, sans-serif; fill: #52647c; }
+      .group { fill: #ffffff; stroke: #c9d4e3; stroke-width: 1.5; }
+      .group-header-pg { fill: #eaf3ff; }
+      .group-header-oracle { fill: #fff1ea; }
+      .group-title { font: 700 18px Inter, Segoe UI, Arial, sans-serif; fill: #10233f; }
+      .group-meta { font: 500 12px Inter, Segoe UI, Arial, sans-serif; fill: #52647c; }
+      .engine-pg { fill: #dcecff; stroke: #8cb6ed; }
+      .engine-oracle { fill: #ffe2d5; stroke: #efaa88; }
+      .engine-text-pg { font: 700 11px Inter, Segoe UI, Arial, sans-serif; fill: #155caa; }
+      .engine-text-oracle { font: 700 11px Inter, Segoe UI, Arial, sans-serif; fill: #a84419; }
+      .table-card { fill: #ffffff; stroke: #aebdd0; stroke-width: 1.2; filter: url(#soft-shadow); }
+      .table-head { fill: #edf3fa; }
+      .table-head-pii { fill: #fff0f0; }
+      .table-name { font: 700 14px Inter, Segoe UI, Arial, sans-serif; fill: #10233f; }
+      .column { font: 500 11px Consolas, SFMono-Regular, monospace; fill: #263a55; }
+      .column-muted { font: 400 10px Inter, Segoe UI, Arial, sans-serif; fill: #6d7e94; }
+      .key-pk { fill: #dbeafe; stroke: #87b5ee; }
+      .key-fk { fill: #dcf7ef; stroke: #7fc9b6; }
+      .key-text-pk { font: 700 9px Inter, Segoe UI, Arial, sans-serif; fill: #155caa; }
+      .key-text-fk { font: 700 9px Inter, Segoe UI, Arial, sans-serif; fill: #08705d; }
+      .pii { fill: #ffe2e4; stroke: #f39ba2; }
+      .pii-text { font: 700 9px Inter, Segoe UI, Arial, sans-serif; fill: #bd2634; }
+      .catalog-edge { fill: none; stroke: #6c7f97; stroke-width: 1.8;
+                      marker-start: url(#arrow-q1); marker-end: url(#arrow-q2); }
+      .cross-edge { fill: none; stroke: #bb5b13; stroke-width: 2.3; stroke-dasharray: 7 5;
+                    marker-start: url(#arrow-q1); marker-end: url(#arrow-cross); }
+      .edge-label-bg { fill: #ffffff; stroke: #d5deea; }
+      .edge-label { font: 600 10px Inter, Segoe UI, Arial, sans-serif; fill: #445a75; }
+      .cross-label { font: 700 10px Inter, Segoe UI, Arial, sans-serif; fill: #9a4311; }
+      .legend { font: 500 11px Inter, Segoe UI, Arial, sans-serif; fill: #445a75; }
+      .section-title { font: 700 14px Inter, Segoe UI, Arial, sans-serif; fill: #10233f; }
+      .flow-node { fill: #ffffff; stroke: #aebdd0; stroke-width: 1.2; }
+      .flow-node-active { fill: #eaf3ff; stroke: #72a8e9; stroke-width: 1.4; }
+      .flow-title { font: 700 12px Inter, Segoe UI, Arial, sans-serif; fill: #10233f; }
+      .flow-meta { font: 400 10px Inter, Segoe UI, Arial, sans-serif; fill: #52647c; }
+      .flow-arrow { fill: none; stroke: #6c7f97; stroke-width: 1.8; marker-end: url(#arrow-q2); }
+      .root-badge { fill: #e8e1ff; stroke: #a995e9; }
+      .root-text { font: 700 9px Inter, Segoe UI, Arial, sans-serif; fill: #5e43ae; }
+    </style>
+  </defs>
+
+  <rect class="canvas" x="0" y="0" width="1600" height="1100"/>
+
+  <text class="title" x="40" y="43">Retail Banking Customer 360</text>
+  <text class="subtitle" x="40" y="69">
+    Governed cross-application entity • PostgreSQL core banking + Oracle card servicing
+  </text>
+
+  <g aria-label="Relationship legend">
+    <path class="catalog-edge" d="M950 42 H1028"/>
+    <text class="legend" x="1040" y="46">Catalog FK: Q1 ← child / parent → Q2</text>
+    <path class="cross-edge" d="M950 67 H1028"/>
+    <text class="legend" x="1040" y="71">Tool-defined cross-DB key: Q1 ← / → Q2</text>
+    <rect class="pii" x="1382" y="34" width="35" height="17" rx="8"/>
+    <text class="pii-text" x="1391" y="46">PII</text>
+    <text class="legend" x="1427" y="47">protected field</text>
+  </g>
+
+  <!-- PostgreSQL application/database group -->
+  <g aria-label="Core Banking PostgreSQL application">
+    <rect class="group" x="40" y="100" width="700" height="750" rx="14"/>
+    <path class="group-header-pg" d="M54 100 H726 A14 14 0 0 1 740 114 V150 H40 V114 A14 14 0 0 1 54 100 Z"/>
+    <text class="group-title" x="64" y="127">Core Banking</text>
+    <text class="group-meta" x="64" y="145">sourcedb / ftdm_bank_core • 5 tables</text>
+    <rect class="engine-pg" x="615" y="115" width="101" height="23" rx="11"/>
+    <text class="engine-text-pg" x="633" y="130">POSTGRESQL</text>
+
+    <g aria-label="customers table">
+      <rect class="table-card" x="70" y="170" width="300" height="190" rx="10"/>
+      <path class="table-head-pii" d="M80 170 H360 A10 10 0 0 1 370 180 V208 H70 V180 A10 10 0 0 1 80 170 Z"/>
+      <text class="table-name" x="88" y="195">customers</text>
+      <rect class="root-badge" x="253" y="181" width="48" height="17" rx="8"/>
+      <text class="root-text" x="262" y="193">ROOT</text>
+      <rect class="pii" x="309" y="181" width="43" height="17" rx="8"/>
+      <text class="pii-text" x="319" y="193">6 PII</text>
+      <text class="column" x="88" y="228">customer_id        bigint</text>
+      <rect class="key-pk" x="319" y="216" width="29" height="15" rx="7"/>
+      <text class="key-text-pk" x="326" y="227">PK</text>
+      <text class="column" x="88" y="252">customer_no        varchar(20)</text>
+      <text class="column" x="88" y="276">first_name         varchar(60)</text>
+      <rect class="pii" x="319" y="264" width="29" height="15" rx="7"/>
+      <text class="pii-text" x="325" y="275">PII</text>
+      <text class="column" x="88" y="300">last_name          varchar(60)</text>
+      <rect class="pii" x="319" y="288" width="29" height="15" rx="7"/>
+      <text class="pii-text" x="325" y="299">PII</text>
+      <text class="column" x="88" y="324">email / phone / DOB / tax_id</text>
+      <rect class="pii" x="319" y="312" width="29" height="15" rx="7"/>
+      <text class="pii-text" x="325" y="323">PII</text>
+      <text class="column-muted" x="88" y="347">+ status and audit timestamps</text>
+    </g>
+
+    <g aria-label="accounts table">
+      <rect class="table-card" x="430" y="170" width="280" height="190" rx="10"/>
+      <path class="table-head-pii" d="M440 170 H700 A10 10 0 0 1 710 180 V208 H430 V180 A10 10 0 0 1 440 170 Z"/>
+      <text class="table-name" x="448" y="195">accounts</text>
+      <rect class="pii" x="649" y="181" width="43" height="17" rx="8"/>
+      <text class="pii-text" x="659" y="193">1 PII</text>
+      <text class="column" x="448" y="228">account_id      bigint</text>
+      <rect class="key-pk" x="661" y="216" width="29" height="15" rx="7"/>
+      <text class="key-text-pk" x="668" y="227">PK</text>
+      <text class="column" x="448" y="252">customer_id     bigint</text>
+      <rect class="key-fk" x="661" y="240" width="29" height="15" rx="7"/>
+      <text class="key-text-fk" x="668" y="251">FK</text>
+      <text class="column" x="448" y="276">account_no      varchar(24)</text>
+      <rect class="pii" x="661" y="264" width="29" height="15" rx="7"/>
+      <text class="pii-text" x="667" y="275">PII</text>
+      <text class="column" x="448" y="300">account_type    varchar(20)</text>
+      <text class="column" x="448" y="324">balances        numeric(16,2)</text>
+      <text class="column-muted" x="448" y="347">+ currency, status, opened_on</text>
+    </g>
+
+    <g aria-label="account transactions table">
+      <rect class="table-card" x="430" y="410" width="280" height="145" rx="10"/>
+      <path class="table-head" d="M440 410 H700 A10 10 0 0 1 710 420 V448 H430 V420 A10 10 0 0 1 440 410 Z"/>
+      <text class="table-name" x="448" y="435">account_transactions</text>
+      <text class="column" x="448" y="468">transaction_id  bigint</text>
+      <rect class="key-pk" x="661" y="456" width="29" height="15" rx="7"/>
+      <text class="key-text-pk" x="668" y="467">PK</text>
+      <text class="column" x="448" y="492">account_id      bigint</text>
+      <rect class="key-fk" x="661" y="480" width="29" height="15" rx="7"/>
+      <text class="key-text-fk" x="668" y="491">FK</text>
+      <text class="column" x="448" y="516">amount          numeric(14,2)</text>
+      <text class="column-muted" x="448" y="540">+ ref, type, time, merchant, status</text>
+    </g>
+
+    <g aria-label="loans table">
+      <rect class="table-card" x="70" y="420" width="300" height="170" rx="10"/>
+      <path class="table-head" d="M80 420 H360 A10 10 0 0 1 370 430 V458 H70 V430 A10 10 0 0 1 80 420 Z"/>
+      <text class="table-name" x="88" y="445">loans</text>
+      <text class="column" x="88" y="478">loan_id                  bigint</text>
+      <rect class="key-pk" x="319" y="466" width="29" height="15" rx="7"/>
+      <text class="key-text-pk" x="326" y="477">PK</text>
+      <text class="column" x="88" y="502">customer_id              bigint</text>
+      <rect class="key-fk" x="319" y="490" width="29" height="15" rx="7"/>
+      <text class="key-text-fk" x="326" y="501">FK</text>
+      <text class="column" x="88" y="526">disbursement_account_id  bigint</text>
+      <rect class="key-fk" x="319" y="514" width="29" height="15" rx="7"/>
+      <text class="key-text-fk" x="326" y="525">FK</text>
+      <text class="column" x="88" y="550">principal / outstanding  numeric</text>
+      <text class="column-muted" x="88" y="576">+ loan number, type, rate, dates, status</text>
+    </g>
+
+    <g aria-label="loan payments table">
+      <rect class="table-card" x="70" y="645" width="300" height="135" rx="10"/>
+      <path class="table-head" d="M80 645 H360 A10 10 0 0 1 370 655 V683 H70 V655 A10 10 0 0 1 80 645 Z"/>
+      <text class="table-name" x="88" y="670">loan_payments</text>
+      <text class="column" x="88" y="703">payment_id       bigint</text>
+      <rect class="key-pk" x="319" y="691" width="29" height="15" rx="7"/>
+      <text class="key-text-pk" x="326" y="702">PK</text>
+      <text class="column" x="88" y="727">loan_id / from_account_id</text>
+      <rect class="key-fk" x="319" y="715" width="29" height="15" rx="7"/>
+      <text class="key-text-fk" x="326" y="726">FK</text>
+      <text class="column-muted" x="88" y="755">payment ref, amounts, time, status</text>
+    </g>
+  </g>
+
+  <!-- Oracle application/database group -->
+  <g aria-label="Card Servicing Oracle application">
+    <rect class="group" x="860" y="100" width="700" height="750" rx="14"/>
+    <path class="group-header-oracle" d="M874 100 H1546 A14 14 0 0 1 1560 114 V150 H860 V114 A14 14 0 0 1 874 100 Z"/>
+    <text class="group-title" x="884" y="127">Card Servicing</text>
+    <text class="group-meta" x="884" y="145">Oracle XE / FTDM_BANK_CARDS • 7 tables</text>
+    <rect class="engine-oracle" x="1446" y="115" width="90" height="23" rx="11"/>
+    <text class="engine-text-oracle" x="1466" y="130">ORACLE XE</text>
+
+    <g aria-label="card customers table">
+      <rect class="table-card" x="890" y="170" width="300" height="145" rx="10"/>
+      <path class="table-head-pii" d="M900 170 H1180 A10 10 0 0 1 1190 180 V208 H890 V180 A10 10 0 0 1 900 170 Z"/>
+      <text class="table-name" x="908" y="195">CARD_CUSTOMERS</text>
+      <rect class="pii" x="1129" y="181" width="43" height="17" rx="8"/>
+      <text class="pii-text" x="1139" y="193">5 PII</text>
+      <text class="column" x="908" y="228">CARD_CUSTOMER_ID  NUMBER(12)</text>
+      <rect class="key-pk" x="1141" y="216" width="29" height="15" rx="7"/>
+      <text class="key-text-pk" x="1148" y="227">PK</text>
+      <text class="column" x="908" y="252">CORE_CUSTOMER_NO  VARCHAR2(20)</text>
+      <text class="column" x="908" y="276">name / DOB / email / phone</text>
+      <rect class="pii" x="1141" y="264" width="29" height="15" rx="7"/>
+      <text class="pii-text" x="1147" y="275">PII</text>
+      <text class="column-muted" x="908" y="300">+ party ref, servicing status, audit</text>
+    </g>
+
+    <g aria-label="customer preferences table">
+      <rect class="table-card" x="1240" y="170" width="280" height="135" rx="10"/>
+      <path class="table-head" d="M1250 170 H1510 A10 10 0 0 1 1520 180 V208 H1240 V180 A10 10 0 0 1 1250 170 Z"/>
+      <text class="table-name" x="1258" y="195">CUSTOMER_PREFERENCES</text>
+      <text class="column" x="1258" y="228">CARD_CUSTOMER_ID  NUMBER(12)</text>
+      <rect class="key-pk" x="1453" y="216" width="29" height="15" rx="7"/>
+      <text class="key-text-pk" x="1460" y="227">PK</text>
+      <rect class="key-fk" x="1485" y="216" width="29" height="15" rx="7"/>
+      <text class="key-text-fk" x="1492" y="227">FK</text>
+      <text class="column" x="1258" y="252">alerts / language / consent</text>
+      <text class="column-muted" x="1258" y="280">statement delivery and updated_at</text>
+    </g>
+
+    <g aria-label="card accounts table">
+      <rect class="table-card" x="890" y="350" width="300" height="145" rx="10"/>
+      <path class="table-head-pii" d="M900 350 H1180 A10 10 0 0 1 1190 360 V388 H890 V360 A10 10 0 0 1 900 350 Z"/>
+      <text class="table-name" x="908" y="375">CARD_ACCOUNTS</text>
+      <rect class="pii" x="1129" y="361" width="43" height="17" rx="8"/>
+      <text class="pii-text" x="1139" y="373">1 PII</text>
+      <text class="column" x="908" y="408">CARD_ACCOUNT_ID   NUMBER(12)</text>
+      <rect class="key-pk" x="1141" y="396" width="29" height="15" rx="7"/>
+      <text class="key-text-pk" x="1148" y="407">PK</text>
+      <text class="column" x="908" y="432">CARD_CUSTOMER_ID  NUMBER(12)</text>
+      <rect class="key-fk" x="1141" y="420" width="29" height="15" rx="7"/>
+      <text class="key-text-fk" x="1148" y="431">FK</text>
+      <text class="column" x="908" y="456">CORE_ACCOUNT_NO   VARCHAR2(24)</text>
+      <rect class="pii" x="1141" y="444" width="29" height="15" rx="7"/>
+      <text class="pii-text" x="1147" y="455">PII</text>
+      <text class="column-muted" x="908" y="480">+ limit, balance, currency, billing day</text>
+    </g>
+
+    <g aria-label="payment cards table">
+      <rect class="table-card" x="1240" y="345" width="280" height="150" rx="10"/>
+      <path class="table-head-pii" d="M1250 345 H1510 A10 10 0 0 1 1520 355 V383 H1240 V355 A10 10 0 0 1 1250 345 Z"/>
+      <text class="table-name" x="1258" y="370">PAYMENT_CARDS</text>
+      <rect class="pii" x="1459" y="356" width="43" height="17" rx="8"/>
+      <text class="pii-text" x="1469" y="368">1 PII</text>
+      <text class="column" x="1258" y="403">PAYMENT_CARD_ID  NUMBER(12)</text>
+      <rect class="key-pk" x="1473" y="391" width="29" height="15" rx="7"/>
+      <text class="key-text-pk" x="1480" y="402">PK</text>
+      <text class="column" x="1258" y="427">CARD_ACCOUNT_ID  NUMBER(12)</text>
+      <rect class="key-fk" x="1473" y="415" width="29" height="15" rx="7"/>
+      <text class="key-text-fk" x="1480" y="426">FK</text>
+      <text class="column" x="1258" y="451">CARD_NUMBER      VARCHAR2(19)</text>
+      <rect class="pii" x="1473" y="439" width="29" height="15" rx="7"/>
+      <text class="pii-text" x="1479" y="450">PII</text>
+      <text class="column-muted" x="1258" y="478">+ token ref, type, expiry, status</text>
+    </g>
+
+    <g aria-label="card transactions table">
+      <rect class="table-card" x="890" y="540" width="300" height="145" rx="10"/>
+      <path class="table-head-pii" d="M900 540 H1180 A10 10 0 0 1 1190 550 V578 H890 V550 A10 10 0 0 1 900 540 Z"/>
+      <text class="table-name" x="908" y="565">CARD_TRANSACTIONS</text>
+      <rect class="pii" x="1129" y="551" width="43" height="17" rx="8"/>
+      <text class="pii-text" x="1139" y="563">1 PII</text>
+      <text class="column" x="908" y="598">CARD_TRANSACTION_ID NUMBER(14)</text>
+      <rect class="key-pk" x="1141" y="586" width="29" height="15" rx="7"/>
+      <text class="key-text-pk" x="1148" y="597">PK</text>
+      <text class="column" x="908" y="622">PAYMENT_CARD_ID     NUMBER(12)</text>
+      <rect class="key-fk" x="1141" y="610" width="29" height="15" rx="7"/>
+      <text class="key-text-fk" x="1148" y="621">FK</text>
+      <text class="column" x="908" y="646">CORE_ACCOUNT_NO     VARCHAR2(24)</text>
+      <rect class="pii" x="1141" y="634" width="29" height="15" rx="7"/>
+      <text class="pii-text" x="1147" y="645">PII</text>
+      <text class="column-muted" x="908" y="670">+ merchant, amount, time, channel, status</text>
+    </g>
+
+    <g aria-label="fraud cases table">
+      <rect class="table-card" x="1240" y="540" width="280" height="145" rx="10"/>
+      <path class="table-head" d="M1250 540 H1510 A10 10 0 0 1 1520 550 V578 H1240 V550 A10 10 0 0 1 1250 540 Z"/>
+      <text class="table-name" x="1258" y="565">FRAUD_CASES</text>
+      <text class="column" x="1258" y="598">FRAUD_CASE_ID       NUMBER(12)</text>
+      <rect class="key-pk" x="1473" y="586" width="29" height="15" rx="7"/>
+      <text class="key-text-pk" x="1480" y="597">PK</text>
+      <text class="column" x="1258" y="622">customer / card / transaction</text>
+      <rect class="key-fk" x="1473" y="610" width="29" height="15" rx="7"/>
+      <text class="key-text-fk" x="1480" y="621">FK</text>
+      <text class="column" x="1258" y="646">risk_score          NUMBER(5,2)</text>
+      <text class="column-muted" x="1258" y="670">+ reason, status, opened_at, investigator</text>
+    </g>
+
+    <g aria-label="card payments table">
+      <rect class="table-card" x="890" y="715" width="300" height="115" rx="10"/>
+      <path class="table-head-pii" d="M900 715 H1180 A10 10 0 0 1 1190 725 V753 H890 V725 A10 10 0 0 1 900 715 Z"/>
+      <text class="table-name" x="908" y="740">CARD_PAYMENTS</text>
+      <rect class="pii" x="1129" y="726" width="43" height="17" rx="8"/>
+      <text class="pii-text" x="1139" y="738">1 PII</text>
+      <text class="column" x="908" y="773">CARD_PAYMENT_ID / CARD_ACCOUNT_ID</text>
+      <rect class="key-fk" x="1141" y="761" width="29" height="15" rx="7"/>
+      <text class="key-text-fk" x="1148" y="772">FK</text>
+      <text class="column" x="908" y="797">SOURCE_ACCOUNT_NO   VARCHAR2(24)</text>
+      <rect class="pii" x="1141" y="785" width="29" height="15" rx="7"/>
+      <text class="pii-text" x="1147" y="796">PII</text>
+      <text class="column-muted" x="908" y="818">+ payment ref, amount, time, method, status</text>
+    </g>
+  </g>
+
+  <!-- Catalog relationships: start marker is Q1 child-to-parent; end marker is Q2 parent-to-child. -->
+  <g aria-label="Catalog foreign-key traversal">
+    <path class="catalog-edge" d="M370 244 H430"/>
+    <rect class="edge-label-bg" x="374" y="218" width="52" height="18" rx="8"/>
+    <text class="edge-label" x="384" y="231">FK  Q1/Q2</text>
+
+    <path class="catalog-edge" d="M570 360 V410"/>
+    <path class="catalog-edge" d="M220 360 V420"/>
+    <path class="catalog-edge" d="M430 315 C400 315 400 515 370 515"/>
+    <path class="catalog-edge" d="M220 590 V645"/>
+    <path class="catalog-edge" d="M510 360 C510 610 395 610 370 705"/>
+
+    <path class="catalog-edge" d="M1040 315 V350"/>
+    <path class="catalog-edge" d="M1190 235 H1240"/>
+    <path class="catalog-edge" d="M1190 420 H1240"/>
+    <path class="catalog-edge" d="M1240 452 C1210 452 1210 618 1190 618"/>
+    <path class="catalog-edge" d="M1040 495 V540"/>
+    <path class="catalog-edge" d="M1040 685 V715"/>
+    <path class="catalog-edge" d="M1190 270 C1220 270 1210 575 1240 575"/>
+    <path class="catalog-edge" d="M1380 495 V540"/>
+    <path class="catalog-edge" d="M1190 648 H1240"/>
+
+    <rect class="edge-label-bg" x="760" y="790" width="80" height="19" rx="9"/>
+    <text class="edge-label" x="772" y="803">catalog PK/FK</text>
+  </g>
+
+  <!-- Cross-database relationships authored in ForgeTDM. -->
+  <g aria-label="Tool-defined cross-database relationships">
+    <path class="cross-edge" d="M350 252 C500 118 760 118 890 252"/>
+    <rect class="edge-label-bg" x="554" y="112" width="198" height="21" rx="10"/>
+    <text class="cross-label" x="568" y="126">customer_no ↔ CORE_CUSTOMER_NO</text>
+
+    <path class="cross-edge" d="M710 276 C775 276 825 432 890 432"/>
+    <rect class="edge-label-bg" x="731" y="337" width="138" height="21" rx="10"/>
+    <text class="cross-label" x="744" y="351">account_no ↔ CORE_ACCOUNT_NO</text>
+
+    <path class="cross-edge" d="M710 292 C785 335 810 646 890 646"/>
+    <rect class="edge-label-bg" x="748" y="496" width="116" height="21" rx="10"/>
+    <text class="cross-label" x="760" y="510">account → card txn</text>
+
+    <path class="cross-edge" d="M710 310 C800 405 790 797 890 797"/>
+    <rect class="edge-label-bg" x="749" y="685" width="116" height="21" rx="10"/>
+    <text class="cross-label" x="761" y="699">account → payment</text>
+  </g>
+
+  <!-- Governed ForgeTDM flow -->
+  <g aria-label="Intended ForgeTDM governed delivery flow">
+    <text class="section-title" x="40" y="890">Intended ForgeTDM flow</text>
+
+    <rect class="flow-node" x="40" y="915" width="180" height="100" rx="10"/>
+    <text class="flow-title" x="60" y="945">1. Discover &amp; review</text>
+    <text class="flow-meta" x="60" y="968">Profile representative values</text>
+    <text class="flow-meta" x="60" y="986">Approve PII and key domains</text>
+
+    <path class="flow-arrow" d="M220 965 H250"/>
+
+    <rect class="flow-node-active" x="250" y="915" width="180" height="100" rx="10"/>
+    <text class="flow-title" x="270" y="945">2. Compose entity</text>
+    <text class="flow-meta" x="270" y="968">Add both applications</text>
+    <text class="flow-meta" x="270" y="986">Persist catalog + tool links</text>
+
+    <path class="flow-arrow" d="M430 965 H460"/>
+
+    <rect class="flow-node" x="460" y="915" width="180" height="100" rx="10"/>
+    <text class="flow-title" x="480" y="945">3. Criteria &amp; Q1/Q2</text>
+    <text class="flow-meta" x="480" y="968">Choose root and WHERE scope</text>
+    <text class="flow-meta" x="480" y="986">Review traversal steps</text>
+
+    <path class="flow-arrow" d="M640 965 H670"/>
+
+    <rect class="flow-node" x="670" y="915" width="180" height="100" rx="10"/>
+    <text class="flow-title" x="690" y="945">4. Field behavior</text>
+    <text class="flow-meta" x="690" y="968">Mask / generate / passthrough</text>
+    <text class="flow-meta" x="690" y="986">Resolve linked-key domains</text>
+
+    <path class="flow-arrow" d="M850 965 H880"/>
+
+    <rect class="flow-node" x="880" y="915" width="180" height="100" rx="10"/>
+    <text class="flow-title" x="900" y="945">5. Plan per application</text>
+    <text class="flow-meta" x="900" y="968">Independent targets + loaders</text>
+    <text class="flow-meta" x="900" y="986">Validate capabilities early</text>
+
+    <path class="flow-arrow" d="M1060 965 H1090"/>
+
+    <rect class="flow-node" x="1090" y="915" width="180" height="100" rx="10"/>
+    <text class="flow-title" x="1110" y="945">6. Coordinated run</text>
+    <text class="flow-meta" x="1110" y="968">One release ID, child runs</text>
+    <text class="flow-meta" x="1110" y="986">Honest partial-status tracking</text>
+
+    <path class="flow-arrow" d="M1270 965 H1300"/>
+
+    <rect class="flow-node" x="1300" y="915" width="260" height="100" rx="10"/>
+    <text class="flow-title" x="1320" y="945">7. Reconcile &amp; certify</text>
+    <text class="flow-meta" x="1320" y="968">Counts, RI, business keys, privacy</text>
+    <text class="flow-meta" x="1320" y="986">Certify, reserve, bookmark, release</text>
+  </g>
+
+  <text class="subtitle" x="40" y="1068">
+    Driver: Core Banking.customers • deterministic identity domains preserve customer and account keys across both engines
+  </text>
+</svg>

@@ -80,10 +80,12 @@ final class SyntheticRangeChecks {
                 }
                 case "SEQUENCE" -> {
                     if (!blank(c.param1())) break;   // prefixed sequences are strings, not numbers
-                    if (BigDecimal.valueOf(rows).compareTo(capacity) > 0) {
+                    BigDecimal offset = decimalOr(c.param2(), BigDecimal.ZERO).max(BigDecimal.ZERO);
+                    BigDecimal sequenceMax = offset.add(BigDecimal.valueOf(rows));
+                    if (sequenceMax.compareTo(capacity) > 0) {
                         boolean key = Boolean.TRUE.equals(c.primaryKey());
                         issues.add(new RangeIssue(t.name(), c.name(), key,
-                                t.name() + "." + c.name() + ": SEQUENCE reaches " + rows
+                                t.name() + "." + c.name() + ": SEQUENCE reaches " + sequenceMax.toPlainString()
                                         + " but the column holds at most " + capacity.toPlainString()
                                         + (key ? " — clamping a key column would create DUPLICATE KEYS. Reduce the row count or widen the column."
                                                : "; overflowing values will be clamped.")));

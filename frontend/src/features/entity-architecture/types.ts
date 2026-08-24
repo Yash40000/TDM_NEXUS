@@ -17,6 +17,9 @@ export type IdentityAnchor = {
 
 export type CrossDatabaseLinkKind = 'PARENT_CHILD' | 'SAME_AS' | 'REFERENCE';
 
+export type RelationshipSource = 'DB_CATALOG' | 'TOOL_DEFINED' | 'ENTITY_ARCHITECTURE' | 'ENTITY_CROSSWALK';
+export type RelationshipPreference = 'DB' | 'TOOL' | 'NONE' | 'AUTO';
+
 export type CrossDatabaseLink = {
   id: string;
   parentSliceId: string;
@@ -26,9 +29,17 @@ export type CrossDatabaseLink = {
   childTable: string;
   childColumn: string;
   kind: CrossDatabaseLinkKind;
+  source?: RelationshipSource;
+  preference?: RelationshipPreference;
+  q1?: boolean;
+  q2?: boolean;
+  enabled?: boolean;
 };
 
-export type ArchitectureModelStatus = 'DRAFT' | 'CREATED';
+export type ArchitectureModelStatus = 'DRAFT' | 'EDITING' | 'PUBLISHED' | 'CREATED' | 'ACTIVE';
+export type TraversalStrategy = 'INHERIT' | 'INDEPENDENT';
+export type FieldExecutionAction = 'MASK' | 'GENERATE' | 'PASSTHROUGH' | 'LOOKUP' | 'SUPPRESS';
+export type ArchitecturePlanMode = 'MASK' | 'GENERATE' | 'PASSTHROUGH' | 'MIXED';
 
 export type SelectionOperator =
   | 'EQ'
@@ -60,6 +71,7 @@ export type EntityTablePlan = {
   criteria: ColumnSelectionCriterion[];
   traverseParents: boolean;
   traverseChildren: boolean;
+  strategy?: TraversalStrategy;
   validatedAt?: string | null;
 };
 
@@ -68,7 +80,9 @@ export type ArchitectureFieldRule = {
   sliceId: string;
   table: string;
   column: string;
+  fieldPath?: string | null;
   dataType?: string | null;
+  executionAction?: FieldExecutionAction;
   classificationId?: number | null;
   piiType?: string | null;
   piiStatus?: string | null;
@@ -114,5 +128,56 @@ export type CreatedArchitecture = {
   entity?: {
     id?: number;
     name?: string;
+    status?: string | null;
   };
+};
+
+export type ArchitecturePosition = { x: number; y: number };
+
+export type ArchitectureLayout = {
+  nodes: Record<string, ArchitecturePosition>;
+  groups: Record<string, ArchitecturePosition>;
+};
+
+export type EntityArchitectureWorkspace = {
+  entityId?: number | null;
+  name: string;
+  description?: string | null;
+  domain?: string | null;
+  status?: ArchitectureModelStatus | string | null;
+  currentVersionNo?: number | null;
+  publishedVersionNo?: number | null;
+  primaryDatasetId?: number | null;
+  root: IdentityAnchor;
+  applications: ApplicationSlice[];
+  relationships: CrossDatabaseLink[];
+  fieldRules: ArchitectureFieldRule[];
+  tablePlans: EntityTablePlan[];
+  layout: ArchitectureLayout;
+  expandedTableIds: string[];
+  planMode: ArchitecturePlanMode;
+  changeReason?: string | null;
+  createdAt?: string | null;
+  updatedAt?: string | null;
+};
+
+export type EntityArchitectureSummary = {
+  entityId: number;
+  name: string;
+  domain?: string | null;
+  status?: ArchitectureModelStatus | string | null;
+  currentVersionNo?: number | null;
+  publishedVersionNo?: number | null;
+  applicationCount?: number | null;
+  tableCount?: number | null;
+  updatedAt?: string | null;
+};
+
+export type EntityArchitectureVersionSummary = {
+  versionNo: number;
+  status: string;
+  planMode: ArchitecturePlanMode | string;
+  changeReason?: string | null;
+  createdBy?: string | null;
+  createdAt?: string | null;
 };

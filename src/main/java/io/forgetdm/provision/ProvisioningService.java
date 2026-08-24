@@ -3,13 +3,16 @@ package io.forgetdm.provision;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.forgetdm.audit.AuditService;
+import io.forgetdm.businessentity.BusinessEntityExecutionLogService;
 import io.forgetdm.common.ApiException;
 import io.forgetdm.config.ForgeProps;
 import io.forgetdm.core.mask.MaskContext;
 import io.forgetdm.core.mask.MaskFunction;
 import io.forgetdm.core.mask.MaskingEngine;
 import io.forgetdm.core.mask.MaskingSemantics;
+import io.forgetdm.core.mask.StructuredMaskingCodec;
 import io.forgetdm.core.synth.Generators;
+import io.forgetdm.core.util.Determinism;
 import io.forgetdm.dataset.ColumnOverrideEntity;
 import io.forgetdm.dataset.DataSetDefinitionEntity;
 import io.forgetdm.dataset.DataSetService;
@@ -51,6 +54,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -95,8 +99,18 @@ public class ProvisioningService {
     private final io.forgetdm.security.GovernedReferenceGuard references;
     private final NativeLoadRegistry nativeLoaders;
     private final SchemaDriftService schemaDrift;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private BusinessEntityExecutionLogService executionLogs;
     private final ObjectMapper json = new ObjectMapper();
     private final ConcurrentMap<Long, Future<?>> runningJobs = new ConcurrentHashMap<>();
+    /** Explicit Entity Architecture field actions, scoped to one immutable provisioning attempt. */
+    private final ConcurrentMap<Long, Map<String, Map<String, List<EntityFieldAction>>>> entityFieldActions = new ConcurrentHashMap<>();
+    private record EntityFieldAction(String table, String column, String fieldPath, String dataType,
+                                     String action, String maskFunction, String maskParam1, String maskParam2,
+                                     String generator, String generatorParam1, String generatorParam2,
+                                     String dependencyGroup, long deterministicSeed) {}
+    private record ExplicitFieldCoverage(boolean configured, boolean hasProtectiveAction,
+                                         List<String> unprotectedApprovedPii) {}
     private final Set<Long> resumeRequested = ConcurrentHashMap.newKeySet();
     /** One in-flight provisioning job per target (dataSource + schema) — prevents concurrent loads from
      *  interleaving truncate/insert/in-place against the same schema and corrupting the target. */
@@ -201,6 +215,9 @@ public class ProvisioningService {
 
     private final ConcurrentMap<Long, ExecutionTelemetry> executionTelemetry = new ConcurrentHashMap<>();
     private final ConcurrentMap<Long, Long> telemetryLastWrite = new ConcurrentHashMap<>();
+    private record ExecutionLogContext(Long entityId, Long planId, String applicationSlice,
+                                       String applicationLabel, Long targetDataSourceId,
+                                       String targetSchema) {}
 
     private ExecutionTelemetry telemetry(ProvisionJobEntity job) {
         return executionTelemetry.computeIfAbsent(job.getId(), ignored -> new ExecutionTelemetry());
@@ -280,6 +297,14 @@ public class ProvisioningService {
             job.setFinishedAt(now);
         }
         jobs.saveAll(interrupted);
+        for (ProvisionJobEntity job : interrupted) {
+            boolean canceled = "CANCELED".equals(job.getStatus());
+            executionLog(job, canceled ? "APPLICATION_CANCELED" : "APPLICATION_FAILED",
+                    canceled ? "WARN" : "ERROR", job.getStatus(), job.getMessage(),
+                    canceled ? null : "PROVISION_INTERRUPTED",
+                    Map.of("jobId", job.getId(), "rowsProcessed", job.getRowsProcessed(),
+                            "phase", "RESTART_RECOVERY"));
+        }
     }
 
     public ProvisionJobEntity submit(ProvisionJobEntity job) {
@@ -300,6 +325,7 @@ public class ProvisioningService {
             throw ApiException.bad("jobType must be MASK_COPY, SUBSET_MASK or SYNTHETIC_LOAD");
         validateGovernedReferences(job);
         validateDataSourceCapabilities(job);
+        validateExplicitFieldContract(job);
         if (job.getDatasetId() != null && Set.of("MASK_COPY", "SUBSET_MASK").contains(job.getJobType())) {
             schemaDrift.assertProvisionAllowed(job.getDatasetId(), job.getSpecJson());
         }
@@ -325,6 +351,9 @@ public class ProvisioningService {
             audit.record(job.getCreatedBy(), "PROVISION_APPROVAL_REQUESTED", "APPROVAL", "provision-job",
                     String.valueOf(saved.getId()), saved.getName(), "SUCCESS",
                     "Provisioning approval requested", "{\"status\":\"AWAITING_APPROVAL\"}");
+            executionLog(saved, "APPLICATION_AWAITING_APPROVAL", "INFO", "AWAITING_APPROVAL",
+                    "Provisioning application is waiting for approval", null,
+                    Map.of("approvalStatus", "PENDING_APPROVAL", "jobId", saved.getId()));
             return saved;
         }
         job.setStatus("PENDING");
@@ -346,8 +375,11 @@ public class ProvisioningService {
         audit.record(saved.getCreatedBy(), "PROVISION_JOB_QUEUED", "PROVISIONING", "provision-job",
                 String.valueOf(saved.getId()), saved.getName(), "SUCCESS", "Provisioning job queued",
                 "{\"jobType\":\"" + saved.getJobType() + "\"}");
-        Future<?> future = executor.submit(() -> run(saved.getId()));
-        runningJobs.put(saved.getId(), future);
+        executionLog(saved, "APPLICATION_QUEUED", "INFO", "PENDING",
+                "Provisioning application queued", null,
+                Map.of("jobId", saved.getId(), "approvalStatus",
+                        saved.getApprovalStatus() == null ? "NOT_REQUIRED" : saved.getApprovalStatus()));
+        enqueue(saved.getId());
         return saved;
     }
 
@@ -372,6 +404,10 @@ public class ProvisioningService {
         if ("never".equalsIgnoreCase(mode)) return false;
         if ("always".equalsIgnoreCase(mode)) return true;
         if (isProdSource(job)) return true;   // prod-only (default)
+        if (props.getGovernance().isRequireApprovalOnUnmaskedPii()) {
+            ExplicitFieldCoverage explicit = explicitFieldCoverage(job);
+            if (explicit.configured()) return !explicit.unprotectedApprovedPii().isEmpty();
+        }
         if (props.getGovernance().isRequireApprovalOnUnmaskedPii() && job.getDatasetId() != null) {
             try {
                 Object un = datasets.piiCoverage(job.getDatasetId(), job.getPolicyId()).get("unmaskedApproved");
@@ -392,6 +428,19 @@ public class ProvisioningService {
         if (!props.getGovernance().isBlockUnmaskedProdCopy()) return;
         if (!Set.of("MASK_COPY", "SUBSET_MASK").contains(job.getJobType())) return;
         if (!isProdSource(job)) return;
+        ExplicitFieldCoverage explicit = explicitFieldCoverage(job);
+        if (explicit.configured()) {
+            if (!explicit.unprotectedApprovedPii().isEmpty()) {
+                throw ApiException.bad("Blocked: approved PII fields resolve to PASSTHROUGH in the explicit "
+                        + "Entity Architecture contract: " + explicit.unprotectedApprovedPii());
+            }
+            if (!explicit.hasProtectiveAction()) {
+                throw ApiException.bad("Blocked: the PROD source has an explicit Entity Architecture contract, "
+                        + "but every configured field resolves to PASSTHROUGH. Configure MASK, GENERATE, LOOKUP, "
+                        + "or SUPPRESS for protected data before provisioning.");
+            }
+            return;
+        }
         boolean hasPolicy = job.getPolicyId() != null;
         if (!hasPolicy && job.getDatasetId() != null) {
             try {
@@ -432,8 +481,10 @@ public class ProvisioningService {
         audit.record(p.username(), "PROVISION_APPROVED", "APPROVAL", "provision-job",
                 String.valueOf(saved.getId()), saved.getName(), "SUCCESS", "Provisioning request approved",
                 "{\"decision\":\"APPROVED\",\"comment\":\"" + jsonSafe(note.trim()) + "\"}");
-        Future<?> future = executor.submit(() -> run(saved.getId()));
-        runningJobs.put(saved.getId(), future);
+        executionLog(saved, "APPLICATION_APPROVED", "INFO", "PENDING",
+                "Provisioning application approved and queued", null,
+                Map.of("jobId", saved.getId(), "approvalStatus", "APPROVED"));
+        enqueue(saved.getId());
         return saved;
     }
 
@@ -472,6 +523,9 @@ public class ProvisioningService {
         audit.record(p.username(), "PROVISION_REJECTED", "APPROVAL", "provision-job",
                 String.valueOf(saved.getId()), saved.getName(), "SUCCESS", "Provisioning request rejected",
                 "{\"decision\":\"REJECTED\",\"comment\":\"" + jsonSafe(note.trim()) + "\"}");
+        executionLog(saved, "APPLICATION_REJECTED", "WARN", "REJECTED",
+                "Provisioning application was rejected", null,
+                Map.of("jobId", saved.getId(), "approvalStatus", "REJECTED"));
         return saved;
     }
 
@@ -486,6 +540,9 @@ public class ProvisioningService {
             audit.record(currentActor(), "PROVISION_JOB_CANCEL_REQUESTED", "CANCEL", "provision-job",
                     String.valueOf(jobId), job.getName(), "SUCCESS", "Approval request withdrawal requested", null);
             auditTerminal(job);
+            executionLog(job, "APPLICATION_CANCELED", "WARN", "CANCELED",
+                    "Provisioning approval request was withdrawn", null,
+                    Map.of("jobId", job.getId(), "rowsProcessed", job.getRowsProcessed()));
             return job;
         }
         if (!Set.of("PENDING", "RUNNING", "CANCEL_REQUESTED").contains(job.getStatus())) return job;
@@ -503,7 +560,16 @@ public class ProvisioningService {
         jobs.save(job);
         audit.record(currentActor(), "PROVISION_JOB_CANCEL_REQUESTED", "CANCEL", "provision-job",
                 String.valueOf(jobId), job.getName(), "SUCCESS", "Provisioning cancellation requested", null);
-        if ("CANCELED".equals(job.getStatus())) auditTerminal(job);
+        if ("CANCELED".equals(job.getStatus())) {
+            auditTerminal(job);
+            executionLog(job, "APPLICATION_CANCELED", "WARN", "CANCELED",
+                    "Provisioning application was canceled before execution started", null,
+                    Map.of("jobId", job.getId(), "rowsProcessed", job.getRowsProcessed()));
+        } else {
+            executionLog(job, "APPLICATION_CANCEL_REQUESTED", "WARN", "CANCEL_REQUESTED",
+                    "Provisioning cancellation requested", null,
+                    Map.of("jobId", job.getId(), "rowsProcessed", job.getRowsProcessed()));
+        }
         return job;
     }
 
@@ -546,11 +612,28 @@ public class ProvisioningService {
         job.setConflictJson(null);
         jobs.save(job);
         resumeRequested.add(jobId);
-        Future<?> future = executor.submit(() -> run(jobId));
-        runningJobs.put(jobId, future);
+        executionLog(job, "APPLICATION_RESUME_REQUESTED", "INFO", "PENDING",
+                "Provisioning application resume requested from its committed checkpoint", null,
+                Map.of("jobId", job.getId(), "rowsProcessed", job.getRowsProcessed(), "resume", true));
+        enqueue(jobId);
         audit.record(currentActor(), "PROVISION_JOB_RESUMED", "PROVISIONING", "provision-job",
                 String.valueOf(jobId), job.getName(), "SUCCESS", "Resuming from committed chunk", null);
         return job;
+    }
+
+    /** Register the cancellable handle before execution can start, avoiding a fast-worker put/remove race. */
+    private void enqueue(Long jobId) {
+        FutureTask<Void> task = new FutureTask<>(() -> {
+            run(jobId);
+            return null;
+        });
+        runningJobs.put(jobId, task);
+        try {
+            executor.execute(task);
+        } catch (RuntimeException rejected) {
+            runningJobs.remove(jobId, task);
+            throw rejected;
+        }
     }
 
     public List<ProvisionChunkEntity> listChunks(Long jobId) {
@@ -678,6 +761,9 @@ public class ProvisioningService {
             jobs.save(job);
             runningJobs.remove(jobId);
             auditTerminal(job);
+            executionLog(job, "APPLICATION_CANCELED", "WARN", "CANCELED",
+                    "Provisioning application was canceled before execution started", null,
+                    Map.of("jobId", job.getId(), "rowsProcessed", job.getRowsProcessed()));
             return;
         }
         String lockKey = provisionLockKey(job);
@@ -691,6 +777,8 @@ public class ProvisioningService {
                 jobs.save(job);
                 runningJobs.remove(jobId);
                 auditTerminal(job);
+                executionLog(job, "APPLICATION_FAILED", "ERROR", "FAILED", job.getMessage(),
+                        "TARGET_BUSY", Map.of("jobId", job.getId(), "rowsProcessed", job.getRowsProcessed()));
                 return;
             }
         }
@@ -700,6 +788,9 @@ public class ProvisioningService {
         persistTelemetry(job, true);
         audit.record(job.getCreatedBy(), "PROVISION_JOB_STARTED", "PROVISIONING", "provision-job",
                 String.valueOf(job.getId()), job.getName(), "SUCCESS", "Provisioning execution started", null);
+        executionLog(job, "APPLICATION_STARTED", "INFO", "RUNNING",
+                "Provisioning application started", null,
+                Map.of("jobId", job.getId(), "rowsProcessed", job.getRowsProcessed()));
         try {
             boolean exchange = !"SYNTHETIC_LOAD".equals(job.getJobType()) && spec(job).hasNonNull("exchangePartition");
             long rows = exchange ? runPartitionExchange(job) : switch (job.getJobType()) {
@@ -728,6 +819,7 @@ public class ProvisioningService {
             }
         } finally {
             runningJobs.remove(jobId);
+            entityFieldActions.remove(jobId);
             if (lockKey != null) activeProvisionTargets.remove(lockKey, jobId);
             jobTableStates.remove(jobId);
             tableRowProgress.remove(jobId);
@@ -739,6 +831,12 @@ public class ProvisioningService {
         job.setFinishedAt(Instant.now());
         persistTelemetry(job, true);
         jobs.save(job);
+        String terminalLevel = "FAILED".equalsIgnoreCase(job.getStatus()) ? "ERROR"
+                : "CANCELED".equalsIgnoreCase(job.getStatus()) ? "WARN" : "INFO";
+        executionLog(job, "APPLICATION_" + String.valueOf(job.getStatus()).toUpperCase(Locale.ROOT),
+                terminalLevel, job.getStatus(), job.getMessage(),
+                "FAILED".equalsIgnoreCase(job.getStatus()) ? "PROVISION_FAILED" : null,
+                terminalExecutionContext(job));
         executionTelemetry.remove(jobId);
         telemetryLastWrite.remove(jobId);
         auditTerminal(job);
@@ -750,6 +848,96 @@ public class ProvisioningService {
         audit.record(job.getCreatedBy(), "PROVISION_JOB_" + status, "PROVISIONING", "provision-job",
                 String.valueOf(job.getId()), job.getName(), outcome,
                 "rows=" + job.getRowsProcessed(), "{\"status\":\"" + status + "\"}");
+    }
+
+    private void executionLog(ProvisionJobEntity job, String eventType, String level, String status,
+                              String message, String errorCode, Map<String, ?> context) {
+        appendExecutionLog(job, null, "APPLICATION", eventType, level, status, message, errorCode, context);
+    }
+
+    private void executionLog(ProvisionJobEntity job, String table, String eventType, String level,
+                              String status, String message, String errorCode, Map<String, ?> context) {
+        appendExecutionLog(job, table, "TABLE", eventType, level, status, message, errorCode, context);
+    }
+
+    private void appendExecutionLog(ProvisionJobEntity job, String table, String scope, String eventType,
+                                    String level, String status, String message, String errorCode,
+                                    Map<String, ?> context) {
+        BusinessEntityExecutionLogService logger = executionLogs;
+        if (logger == null || job == null || job.getId() == null) return;
+        ExecutionLogContext correlation = executionLogContext(job);
+        if (correlation == null) return; // Standalone provisioning jobs are not Business Entity runs.
+        Map<String, Object> safeContext = new LinkedHashMap<>();
+        if (context != null) safeContext.putAll(context);
+        safeContext.put("jobId", job.getId());
+        if (correlation.applicationLabel() != null) {
+            safeContext.put("applicationLabel", correlation.applicationLabel());
+        }
+        if (correlation.targetDataSourceId() != null) {
+            safeContext.put("targetDataSourceId", correlation.targetDataSourceId());
+        }
+        if (correlation.targetSchema() != null) safeContext.put("targetSchema", correlation.targetSchema());
+        String phase = jobPhaseMap.get(job.getId());
+        if (phase != null) safeContext.put("phase", phase);
+        logger.append(correlation.entityId(), correlation.planId(), null,
+                "DATASCOPE", String.valueOf(job.getId()), scope, correlation.applicationSlice(), table,
+                eventType, level, status, message, errorCode, safeContext);
+    }
+
+    private ExecutionLogContext executionLogContext(ProvisionJobEntity job) {
+        try {
+            JsonNode runSpec = spec(job);
+            JsonNode entityNode = runSpec.get("businessEntityId");
+            JsonNode planNode = runSpec.get("executionPlanId");
+            if (entityNode == null || entityNode.isNull() || planNode == null || planNode.isNull()) return null;
+            long entityId = entityNode.asLong(0L);
+            long planId = planNode.asLong(0L);
+            if (entityId <= 0 || planId <= 0) return null;
+            String applicationSlice = textOrNull(runSpec, "applicationSlice");
+            String applicationLabel = textOrNull(runSpec, "applicationSliceLabel");
+            Long targetDataSourceId = runSpec.hasNonNull("targetDataSourceId")
+                    ? runSpec.path("targetDataSourceId").asLong() : job.getTargetId();
+            String targetSchema = textOrNull(runSpec, "targetSchema");
+            ExecutionLogContext resolved = new ExecutionLogContext(entityId, planId, applicationSlice,
+                    applicationLabel, targetDataSourceId, targetSchema);
+            return resolved;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private Map<String, Object> terminalExecutionContext(ProvisionJobEntity job) {
+        Map<String, Object> context = new LinkedHashMap<>();
+        context.put("jobId", job.getId());
+        context.put("rowsProcessed", job.getRowsProcessed());
+        ExecutionTelemetry metrics = executionTelemetry.get(job.getId());
+        if (metrics != null) {
+            context.put("rowsRead", metrics.rowsRead.get());
+            context.put("rowsWritten", metrics.rowsWritten.get());
+            context.put("rowsRejected", metrics.nativeRowsRejected);
+            context.put("loaderStrategy", metrics.loaderStrategy);
+        }
+        return context;
+    }
+
+    private Map<String, Object> tableExecutionContext(ProvisionJobEntity job, String table) {
+        Map<String, Object> context = new LinkedHashMap<>();
+        context.put("jobId", job.getId());
+        Map<String, long[]> progress = tableRowProgress.get(job.getId());
+        long[] tableProgress = progress == null || table == null
+                ? null : progress.get(table.toLowerCase(Locale.ROOT));
+        if (tableProgress != null) {
+            context.put("tableRowsDone", tableProgress[0]);
+            context.put("tableRowsTotal", tableProgress[1]);
+            context.put("rowsWritten", tableProgress[0]);
+        }
+        ExecutionTelemetry metrics = executionTelemetry.get(job.getId());
+        if (metrics != null) {
+            context.put("loaderStrategy", metrics.loaderStrategy);
+            context.put("rowsRead", metrics.rowsRead.get());
+            context.put("rowsRejected", metrics.nativeRowsRejected);
+        }
+        return context;
     }
 
     private static String currentActor() {
@@ -790,7 +978,8 @@ public class ProvisioningService {
 
     private void setTableState(ProvisionJobEntity job, String table, String state) {
         LinkedHashMap<String, String> m = jobTableStates.computeIfAbsent(job.getId(), k -> new LinkedHashMap<>());
-        synchronized (m) { m.put(table, state); }   // workers may update different tables concurrently
+        String previous;
+        synchronized (m) { previous = m.put(table, state); }   // workers may update different tables concurrently
         if ("RUNNING".equals(state)) {
             // Record when this table started (for ETA calculation in the UI)
             Map<String, long[]> rp = tableRowProgress.get(job.getId());
@@ -800,12 +989,25 @@ public class ProvisioningService {
             }
         }
         persistTableStates(job);
+        if (!Objects.equals(previous, state)) {
+            Map<String, Object> context = tableExecutionContext(job, table);
+            String level = "FAILED".equalsIgnoreCase(state) ? "ERROR" : "INFO";
+            String logStatus = "DONE".equalsIgnoreCase(state) ? "COMPLETED" : state;
+            executionLog(job, table, "TABLE_" + String.valueOf(state).toUpperCase(Locale.ROOT), level,
+                    logStatus, table + " is " + String.valueOf(state).toLowerCase(Locale.ROOT),
+                    "FAILED".equalsIgnoreCase(state) ? "TABLE_FAILED" : null, context);
+        }
     }
 
     /** Set the job-level pipeline phase (EXTRACT | PROVISION) visible in the live progress panel. */
     private void setJobPhase(ProvisionJobEntity job, String phase) {
-        jobPhaseMap.put(job.getId(), phase);
+        String previous = jobPhaseMap.put(job.getId(), phase);
         persistTableStates(job);
+        if (!Objects.equals(previous, phase)) {
+            executionLog(job, "APPLICATION_PHASE_CHANGED", "INFO", "RUNNING",
+                    "Provisioning entered " + String.valueOf(phase).toLowerCase(Locale.ROOT) + " phase",
+                    null, Map.of("jobId", job.getId(), "phase", phase));
+        }
     }
 
     /** Update per-table row progress from inside copyTable; throttled to avoid flooding the DB. */
@@ -830,8 +1032,21 @@ public class ProvisioningService {
     private void markRunningTablesFailed(ProvisionJobEntity job) {
         LinkedHashMap<String, String> m = jobTableStates.get(job.getId());
         if (m == null) return;
-        synchronized (m) { m.replaceAll((k, v) -> "RUNNING".equals(v) ? "FAILED" : v); }
+        List<String> failed = new ArrayList<>();
+        synchronized (m) {
+            m.replaceAll((k, v) -> {
+                if ("RUNNING".equals(v)) {
+                    failed.add(k);
+                    return "FAILED";
+                }
+                return v;
+            });
+        }
         persistTableStates(job);
+        for (String table : failed) {
+            executionLog(job, table, "TABLE_FAILED", "ERROR", "FAILED",
+                    table + " failed before completion", "TABLE_FAILED", tableExecutionContext(job, table));
+        }
     }
 
     private void persistTableStates(ProvisionJobEntity job) {
@@ -888,13 +1103,15 @@ public class ProvisioningService {
         String targetSchema = textOrNull(spec, "targetSchema");
         DataSourceEntity src = dataSources.get(req(job.getSourceId(), "sourceId"));
         DataSourceEntity tgt = dataSources.get(req(job.getTargetId(), "targetId"));
-        Map<String, List<MaskingRuleEntity>> ruleMap = rulesByTable(job.getPolicyId());
+        Map<String, List<MaskingRuleEntity>> ruleMap = fieldRulesForAttempt(
+                job, spec, rulesByTable(job.getPolicyId()));
         LoadOptions load = loadOptions(spec, "REPLACE");
         MaskingEngine eng = engineFor(spec, job);
         // Column overrides from Access Definition (if one is attached)
         List<TableProfileEntity> tableProfiles =
                 job.getDatasetId() != null ? datasets.listProfiles(job.getDatasetId()) : List.of();
-        Map<String, String> targetTableMap = targetTableMap(tableProfiles);
+        Map<String, String> targetTableMap = overlayTargetTableMappings(targetTableMap(tableProfiles), spec);
+        TargetColumnProjection targetColumnProjection = targetColumnProjection(spec, targetTableMap);
         Map<String, Map<String, ColumnOverrideEntity>> colOverrideMap =
                 job.getDatasetId() != null ? datasets.overrideMap(job.getDatasetId()) : Map.of();
         Map<String, String> customPkMap =
@@ -924,6 +1141,7 @@ public class ProvisioningService {
             persistTelemetry(job, true);
             checkCancelled(job);
             List<String> toCopy = referentialLoadOrder(in, sourceSchema, tables.isEmpty() ? allTables(in, sourceSchema) : tables);
+            requireTargetColumnMappingsForTables(targetColumnProjection, toCopy);
             Map<String, String> sharedSalts = buildKeyConsistencySalts(collectKeyEdges(in, sourceSchema, toCopy, null));   // FK-consistent key masking
             keySaltTL.set(sharedSalts);
             if (load.isInPlace()) {
@@ -977,7 +1195,8 @@ public class ProvisioningService {
                 Map<String, ColumnOverrideEntity> tableOverrides = colOverrideMap.getOrDefault(table.toLowerCase(Locale.ROOT), Map.of());
                 String targetTable = targetTableFor(table, targetTableMap);
                 total += copyTable(eng, in, sourceSchema, out, targetSchema, table, targetTable, null, null,
-                        rulesFor(ruleMap, sourceSchema, table), job, null, null, load, tableOverrides, customPkMap);
+                        rulesFor(ruleMap, sourceSchema, table), job, null, null, load, tableOverrides, customPkMap,
+                        targetColumnProjection.forSourceTable(table));
                 out.commit();
                 setTableState(job, table, "DONE");
             }
@@ -1052,7 +1271,7 @@ public class ProvisioningService {
                 Map<String, String> customPk = job.getDatasetId() != null ? datasets.customPkMap(job.getDatasetId()) : Map.of();
                 progressMessage(job, "Loading + masking partition '" + partition + "' of " + tableF + " into staging");
                 rows = copyTable(eng, in, sourceSchema, out, targetSchema, tableF, stg, null, null,
-                        rulesFor(ruleMap, sourceSchema, tableF), job, filter, null, load, overrides, customPk);
+                        rulesFor(ruleMap, sourceSchema, tableF), job, filter, null, load, overrides, customPk, null);
                 out.commit();
                 progressMessage(job, "Exchanging partition '" + partition + "' (" + rows + " rows)");
                 try (Statement st = out.createStatement()) {
@@ -1086,7 +1305,8 @@ public class ProvisioningService {
         LoadOptions load = loadOptions(spec, "REPLACE");
         DataSourceEntity src = dataSources.get(req(job.getSourceId(), "sourceId"));
         DataSourceEntity tgt = dataSources.get(req(job.getTargetId(), "targetId"));
-        Map<String, List<MaskingRuleEntity>> ruleMap = rulesByTable(job.getPolicyId());
+        Map<String, List<MaskingRuleEntity>> ruleMap = fieldRulesForAttempt(
+                job, spec, rulesByTable(job.getPolicyId()));
         MaskingEngine eng = engineFor(spec, job);
 
         SubsetService.SubsetPlan plan;
@@ -1112,12 +1332,19 @@ public class ProvisioningService {
             if (targetSchema == null || targetSchema.isBlank()) targetSchema = def.getTargetSchemaName();
             int maxRows = spec.path("maxDriverRows").asInt(0);
             List<TableProfileEntity>                          tableProfiles  = datasets.listProfiles(job.getDatasetId());
+            if (spec.path("explicitFieldActionContract").asBoolean(false)) {
+                // Entity Architecture actions are authoritative for this immutable run. Prevent a
+                // table-profile policy from silently reintroducing masks on fields resolved as PASSTHROUGH.
+                for (TableProfileEntity profile : tableProfiles) {
+                    if (profile.getPolicyId() != null) profileRuleCache.put(profile.getPolicyId(), ruleMap);
+                }
+            }
             List<UserDefinedRelationshipEntity>              userRels       = datasets.listUserRels(job.getDatasetId());
             List<RelationshipTraversalRuleEntity>            tRules         = datasets.listTraversalRules(job.getDatasetId());
             List<SubsetService.TableDirective>               directives     = datasets.toDirectives(tableProfiles);
             List<SubsetService.UserRelEdge>                  userEdges      = datasets.toUserEdges(userRels);
             Map<String, String>                              travDirections  = datasets.toTraversalDirectionMap(tRules);
-            targetTableMap = targetTableMap(tableProfiles);
+            targetTableMap = overlayTargetTableMappings(targetTableMap(tableProfiles), spec);
             profileByTable = profileByTable(tableProfiles);
             includedTableNames = tableProfiles.stream().filter(TableProfileEntity::isIncluded)
                     .map(TableProfileEntity::getTableName).toList();
@@ -1217,6 +1444,7 @@ public class ProvisioningService {
                     includeRelated, includeParents, includeChildren, tableCriteria(spec));
         }
 
+        TargetColumnProjection targetColumnProjection = targetColumnProjection(spec, targetTableMap);
         boolean resume = resumeRequested.contains(job.getId());
         long total = resume ? chunks.findByJobIdOrderByTableNameAscChunkNoAsc(job.getId()).stream()
                 .filter(chunk -> "COMMITTED".equals(chunk.getState()))
@@ -1295,6 +1523,7 @@ public class ProvisioningService {
             } else {
                 rejectSelfMappedTables(src, tgt, sourceSchema, targetSchema, plan.loadOrder, tableMapForLoad);
                 List<String> copyTables = plan.loadOrder.stream().filter(t -> plan.slices.get(t) != null).toList();
+                requireTargetColumnMappingsForTables(targetColumnProjection, copyTables);
                 rejectDuplicateTargets(copyTables,
                         targetSchema, tableMapForLoad);
                 if (!resume) {
@@ -1340,7 +1569,8 @@ public class ProvisioningService {
                     List<KeyEdge> copyEdges = collectKeyEdges(in, sourceSchema, copyTables, softEdges);
                     total += copyTablesParallel(copyTables, plan, copyEdges, Math.min(copyParallel, copyTables.size()),
                             src, tgt, sourceSchema, targetSchema, eng, job, resolvedRules, colOverrideMap,
-                            targetTableMap, rowLimitByTable, customPkMap, load, sharedSalts);
+                            targetTableMap, rowLimitByTable, customPkMap, load, sharedSalts,
+                            targetColumnProjection);
                 } else {
                 for (String table : copyTables) {
                     checkCancelled(job);
@@ -1362,10 +1592,12 @@ public class ProvisioningService {
                     if (slice.keyless()) {
                         Integer lim = perTableLimit != null ? perTableLimit : slice.rowLimit();
                         total += copyTable(eng, in, sourceSchema, out, targetSchema, table, targetTable, null, null,
-                                tableRules, job, slice.filter(), lim, load, tableOverrides, customPkMap);
+                                tableRules, job, slice.filter(), lim, load, tableOverrides, customPkMap,
+                                targetColumnProjection.forSourceTable(table));
                     } else if (!slice.pkValues().isEmpty()) {
                         total += copyTable(eng, in, sourceSchema, out, targetSchema, table, targetTable, slice.pkColumn(), slice.pkValues(),
-                                tableRules, job, null, perTableLimit, load, tableOverrides, customPkMap);
+                                tableRules, job, null, perTableLimit, load, tableOverrides, customPkMap,
+                                targetColumnProjection.forSourceTable(table));
                     }
                     out.commit();   // commit each table so a late failure doesn't roll back a huge multi-table load
                     setTableState(job, table, "DONE");
@@ -1396,11 +1628,19 @@ public class ProvisioningService {
 
         Map<String, Map<String, ColumnOverrideEntity>> colOverrideMap = datasets.overrideMap(job.getDatasetId());
         Map<String, String> customPkMap = datasets.customPkMap(job.getDatasetId());
-        Map<String, String> targetTableMap = targetTableMap(tableProfiles);
+        Map<String, String> targetTableMap = overlayTargetTableMappings(targetTableMap(tableProfiles), spec);
+        TargetColumnProjection targetColumnProjection = targetColumnProjection(spec, targetTableMap);
         // Top-level job/blueprint policy = the default for every table (per-table policies override it),
         // exactly like the single-source path. (Previously this path passed an empty map → nothing masked.)
-        Map<String, List<MaskingRuleEntity>> ruleMap = rulesByTable(job.getPolicyId());
+        Map<String, List<MaskingRuleEntity>> ruleMap = fieldRulesForAttempt(
+                job, spec, rulesByTable(job.getPolicyId()));
+        boolean explicitContract = spec.path("explicitFieldActionContract").asBoolean(false);
         Map<Long, Map<String, List<MaskingRuleEntity>>> profileRuleCache = new HashMap<>();
+        if (explicitContract) {
+            for (TableProfileEntity profile : tableProfiles) {
+                if (profile.getPolicyId() != null) profileRuleCache.put(profile.getPolicyId(), ruleMap);
+            }
+        }
         Map<String, String> sourceSchemaByTable = new HashMap<>();
         Map<String, DataSourceEntity> sourceByTable = new HashMap<>();
 
@@ -1427,6 +1667,7 @@ public class ProvisioningService {
             }
 
             List<String> allTableNames = included.stream().map(TableProfileEntity::getTableName).toList();
+            requireTargetColumnMappingsForTables(targetColumnProjection, allTableNames);
             rejectDuplicateTargets(allTableNames, targetSchema, targetTableMap);
             prepareTargets(out, targetSchema, targetTablesFor(allTableNames, targetTableMap), load);
             if (load.truncateOnly()) {
@@ -1458,7 +1699,8 @@ public class ProvisioningService {
                 try (Connection in = connections.openForBulk(src)) {
                     total += copyTable(eng, in, sourceSchema, out, targetSchema, table, targetTable, null, null,
                             tableRules, job,
-                            profile.getFilterExpr(), profile.getRowLimit(), load, tableOverrides, customPkMap);
+                            profile.getFilterExpr(), profile.getRowLimit(), load, tableOverrides, customPkMap,
+                            targetColumnProjection.forSourceTable(table));
                 }
                 out.commit();
                 setTableState(job, table, "DONE");
@@ -1539,7 +1781,7 @@ public class ProvisioningService {
 
     // -------------------- shared copy/mask plumbing --------------------
 
-    private record ColumnShape(int sqlType, int size, int scale) {
+    record ColumnShape(int sqlType, int size, int scale) {
         static ColumnShape varchar() { return new ColumnShape(Types.VARCHAR, 0, -1); }
     }
 
@@ -1612,7 +1854,8 @@ public class ProvisioningService {
             Map<String, List<MaskingRuleEntity>> resolvedRules,
             Map<String, Map<String, ColumnOverrideEntity>> colOverrideMap,
             Map<String, String> targetTableMap, Map<String, Integer> rowLimitByTable,
-            Map<String, String> customPkMap, LoadOptions load, Map<String, String> sharedSalts) throws Exception {
+            Map<String, String> customPkMap, LoadOptions load, Map<String, String> sharedSalts,
+            TargetColumnProjection targetColumnProjection) throws Exception {
         Map<String, Integer> levels = fkLevels(tables, edges);
         java.util.TreeMap<Integer, List<String>> byLevel = new java.util.TreeMap<>();
         for (String t : tables)
@@ -1635,7 +1878,8 @@ public class ProvisioningService {
                         progressSinkTL.set(sink); keySaltTL.set(sharedSalts);
                         try {
                             copyOneSubsetTable(table, plan, src, tgt, sourceSchema, targetSchema, eng, job,
-                                    resolvedRules, colOverrideMap, targetTableMap, rowLimitByTable, customPkMap, load, total);
+                                    resolvedRules, colOverrideMap, targetTableMap, rowLimitByTable, customPkMap, load, total,
+                                    targetColumnProjection);
                         } finally { progressSinkTL.remove(); keySaltTL.remove(); }
                         return null;
                     }));
@@ -1661,7 +1905,8 @@ public class ProvisioningService {
             Map<String, List<MaskingRuleEntity>> resolvedRules,
             Map<String, Map<String, ColumnOverrideEntity>> colOverrideMap,
             Map<String, String> targetTableMap, Map<String, Integer> rowLimitByTable,
-            Map<String, String> customPkMap, LoadOptions load, AtomicLong total) throws SQLException {
+            Map<String, String> customPkMap, LoadOptions load, AtomicLong total,
+            TargetColumnProjection targetColumnProjection) throws SQLException {
         SubsetService.TableSlice slice = plan.slices.get(table);
         if (slice == null) return;
         checkCancelled(job);
@@ -1680,10 +1925,12 @@ public class ProvisioningService {
             if (slice.keyless()) {
                 Integer lim = perTableLimit != null ? perTableLimit : slice.rowLimit();
                 n = copyTable(eng, in, inSchema, out, outSchema, table, targetTable, null, null,
-                        tableRules, job, slice.filter(), lim, load, tableOverrides, customPkMap);
+                        tableRules, job, slice.filter(), lim, load, tableOverrides, customPkMap,
+                        targetColumnProjection.forSourceTable(table));
             } else if (!slice.pkValues().isEmpty()) {
                 n = copyTable(eng, in, inSchema, out, outSchema, table, targetTable, slice.pkColumn(), slice.pkValues(),
-                        tableRules, job, null, perTableLimit, load, tableOverrides, customPkMap);
+                        tableRules, job, null, perTableLimit, load, tableOverrides, customPkMap,
+                        targetColumnProjection.forSourceTable(table));
             }
             out.commit();
             total.addAndGet(n);
@@ -1702,13 +1949,20 @@ public class ProvisioningService {
                            List<MaskingRuleEntity> tableRules, ProvisionJobEntity job,
                            String rowFilter, Integer rowLimit, LoadOptions load,
                            Map<String, ColumnOverrideEntity> colOverrides,
-                           Map<String, String> customPkMap) throws SQLException {
+                           Map<String, String> customPkMap,
+                           Map<String, String> targetColumnMappings) throws SQLException {
         SubsetService.guardFilter(rowFilter);
         List<String> sourceCols = columnsOf(in, sourceSchema, sourceTable);
         if (sourceCols.isEmpty()) return 0;
 
         List<String> targetCols = columnsOf(out, targetSchema, targetTable);
         if (targetCols.isEmpty()) {
+            if (targetColumnMappings != null) {
+                throw ApiException.bad("The approved physical column mapping targets " + targetTable
+                        + ", but that target table has no visible columns. Rebuild the execution plan after "
+                        + "restoring the table or choosing another physical target.");
+            }
+            assertOracleTargetAutoCreateAllowed(out, targetSchema, targetTable);
             // Target table doesn't exist yet — auto-create it from the source structure, then re-read.
             createTargetLikeSource(in, sourceSchema, sourceTable, out, targetSchema, targetTable);
             targetCols = columnsOf(out, targetSchema, targetTable);
@@ -1721,8 +1975,16 @@ public class ProvisioningService {
         Map<String, ColumnShape> targetShapes = columnShapes(out, targetSchema, targetTable);
         Map<String, Integer> targetTypes = columnTypes(targetShapes);
         List<ColumnPlan> columnPlans = buildColumnPlans(sourceTable, targetTable, sourceCols, targetCols,
-                targetShapes, colOverrides);
-        if (columnPlans.isEmpty()) return 0;
+                targetShapes, colOverrides, targetColumnMappings).stream()
+                .filter(plan -> !explicitlySuppressed(job, sourceTable, plan.sourceColumn(), plan.targetColumn()))
+                .toList();
+        if (columnPlans.isEmpty()) {
+            if (targetColumnMappings != null) {
+                throw ApiException.bad("The approved physical column mapping produced no writable columns for "
+                        + sourceTable + " -> " + targetTable + ". Rebuild the execution plan.");
+            }
+            return 0;
+        }
 
         List<String> writerCols = columnPlans.stream().map(ColumnPlan::targetColumn).toList();
         List<String> selectCols = distinctTables(columnPlans.stream()
@@ -1905,6 +2167,14 @@ public class ProvisioningService {
                                     values[i] = override.getLiteralValue();
                                 } else if ("NULL_OUT".equals(overrideType)) {
                                     values[i] = null;
+                                } else if ("GENERATE".equals(explicitScalarAction(job, sourceTable,
+                                        plan.sourceColumn(), plan.targetColumn()).map(EntityFieldAction::action).orElse(null))) {
+                                    EntityFieldAction action = explicitScalarAction(job, sourceTable,
+                                            plan.sourceColumn(), plan.targetColumn()).orElseThrow();
+                                    String sourceKey = plan.sourceColumn() == null
+                                            ? null : plan.sourceColumn().toLowerCase(Locale.ROOT);
+                                    values[i] = generateEntityValue(action, committedBefore + rows,
+                                            sourceKey == null ? null : textBySource.get(sourceKey));
                                 } else if (plan.sourceColumn() == null) {
                                     values[i] = null;
                                 } else {
@@ -1953,6 +2223,51 @@ public class ProvisioningService {
             throw failure;
         }
         return writtenThisRun.get();
+    }
+
+    /**
+     * Oracle hides cross-schema objects from JDBC metadata when the connected user lacks object grants.
+     * An empty column list therefore cannot safely be treated as proof that the target table is absent:
+     * falling through to {@code CREATE TABLE other_schema.table} would require CREATE ANY TABLE and masks
+     * the real target-routing/privilege defect. Same-owner Oracle targets retain the existing auto-create
+     * behavior, as do all non-Oracle targets.
+     */
+    static void assertOracleTargetAutoCreateAllowed(Connection target, String targetSchema,
+                                                    String targetTable) {
+        if (SqlDialect.fromConnection(target) != SqlDialect.ORACLE
+                || targetSchema == null || targetSchema.isBlank()) {
+            return;
+        }
+        String connectedOwner = null;
+        try {
+            connectedOwner = target.getMetaData().getUserName();
+        } catch (SQLException ignored) {
+            // Some pooled/proxy drivers do not expose the authenticated username. Fall back to current schema.
+        }
+        if (connectedOwner == null || connectedOwner.isBlank()) {
+            connectedOwner = DataSourceService.schemaOf(target);
+        }
+        connectedOwner = unquoteIdentifier(connectedOwner);
+        String requestedOwner = unquoteIdentifier(targetSchema);
+        if (connectedOwner != null && connectedOwner.equalsIgnoreCase(requestedOwner)) return;
+
+        String connectedLabel = connectedOwner == null ? "the current target user" : "target user " + connectedOwner;
+        throw ApiException.bad("[PRIVILEGE] Oracle target " + requestedOwner + "." + targetTable
+                + " returned no visible columns for " + connectedLabel + ". ForgeTDM will not auto-create "
+                + "a table in another Oracle schema because a missing table is indistinguishable from missing "
+                + "object privileges. Rebuild the execution plan with a target connection authenticated as schema "
+                + "owner " + requestedOwner + ", or grant the current target connection per-table SELECT, INSERT, "
+                + "and DELETE privileges (plus UPDATE for update/upsert loads)."
+        );
+    }
+
+    private static String unquoteIdentifier(String value) {
+        if (value == null) return null;
+        String normalized = value.trim();
+        if (normalized.length() >= 2 && normalized.startsWith("\"") && normalized.endsWith("\"")) {
+            normalized = normalized.substring(1, normalized.length() - 1);
+        }
+        return normalized.isBlank() ? null : normalized;
     }
 
     private String stableResumeColumn(Connection source, String schema, String table, List<String> sourceColumns,
@@ -2093,6 +2408,14 @@ public class ProvisioningService {
                                 || writeFailure instanceof NativeLoadException) break;
                         if (attempt < load.chunkRetryLimit()) {
                             metrics.chunkRetries.incrementAndGet();
+                            executionLog(job, sourceTable, "CHUNK_RETRY", "WARN", "RETRYING",
+                                    "Retrying a failed load checkpoint for " + sourceTable,
+                                    "CHUNK_RETRY", Map.of(
+                                            "jobId", job.getId(),
+                                            "chunkNo", checkpoint.getChunkNo(),
+                                            "attempt", attempt,
+                                            "rowsRead", batch.rows().size(),
+                                            "loaderStrategy", String.valueOf(metrics.loaderStrategy)));
                             TimeUnit.MILLISECONDS.sleep(Math.min(2_000, 250L * attempt));
                         }
                     }
@@ -2102,6 +2425,14 @@ public class ProvisioningService {
                     checkpoint.setErrorMessage(lastFailure == null ? "Chunk load failed" : lastFailure.getMessage());
                     checkpoint.setFinishedAt(Instant.now());
                     chunks.save(checkpoint);
+                    executionLog(job, sourceTable, "CHUNK_FAILED", "ERROR", "FAILED",
+                            lastFailure == null ? "Load checkpoint failed" : lastFailure.getMessage(),
+                            "CHUNK_FAILED", Map.of(
+                                    "jobId", job.getId(),
+                                    "chunkNo", checkpoint.getChunkNo(),
+                                    "attemptCount", checkpoint.getAttempts(),
+                                    "rowsRead", checkpoint.getRowsRead(),
+                                    "loaderStrategy", String.valueOf(metrics.loaderStrategy)));
                     if (lastFailure instanceof SQLException sql && job.getConflictJson() == null) {
                         String diag = buildConflictDiagnostic(sql, out, targetSchema, targetTable, writerCols,
                                 batch.rows(), load.action());
@@ -2689,7 +3020,7 @@ public class ProvisioningService {
         Map<String, ColumnShape> shapes = columnShapes(in, schema, table);
         Map<String, Integer> types = columnTypes(shapes);
 
-        List<ColumnPlan> plans = buildColumnPlans(table, table, sourceCols, sourceCols, shapes, colOverrides);
+        List<ColumnPlan> plans = buildColumnPlans(table, table, sourceCols, sourceCols, shapes, colOverrides, null);
         if (plans.isEmpty()) return 0;
 
         List<String> joinKeys = inPlaceJoinKeysOrEmpty(out, schema, table, sourceCols, customPkMap, spec);
@@ -3563,19 +3894,31 @@ public class ProvisioningService {
         // blueprint's Table Map is intentionally ignored here, so it does not block an in-place run.
     }
 
-    private List<ColumnPlan> buildColumnPlans(String sourceTable, String targetTable,
-                                              List<String> sourceCols, List<String> targetCols,
-                                              Map<String, ColumnShape> targetShapes,
-                                              Map<String, ColumnOverrideEntity> overrides) {
+    static List<ColumnPlan> buildColumnPlans(String sourceTable, String targetTable,
+                                             List<String> sourceCols, List<String> targetCols,
+                                             Map<String, ColumnShape> targetShapes,
+                                             Map<String, ColumnOverrideEntity> overrides,
+                                             Map<String, String> targetColumnMappings) {
         Map<String, String> sourceByLower = canonicalColumns(sourceCols);
+        Map<String, String> explicitSources = targetColumnMappings == null
+                ? Map.of()
+                : resolveExplicitTargetColumns(sourceTable, targetTable, sourceCols, targetCols,
+                        targetColumnMappings);
         List<ColumnPlan> plans = new ArrayList<>();
         for (String targetCol : targetCols) {
+            if (targetColumnMappings != null && !explicitSources.containsKey(targetCol.toLowerCase(Locale.ROOT))) {
+                // An approved mapping is an allow-list. Never fall back to same-name matching for an
+                // unmapped target column, because that would silently change the reviewed projection.
+                continue;
+            }
             ColumnOverrideEntity override = overrides.get(targetCol.toLowerCase(Locale.ROOT));
             String overrideType = override == null ? "USE_POLICY" : override.getOverrideType();
             if ("SUPPRESS".equals(overrideType)) continue;
 
             String sourceCol = null;
-            if (override != null && override.getSourceColumnName() != null && !override.getSourceColumnName().isBlank()) {
+            if (targetColumnMappings != null) {
+                sourceCol = explicitSources.get(targetCol.toLowerCase(Locale.ROOT));
+            } else if (override != null && override.getSourceColumnName() != null && !override.getSourceColumnName().isBlank()) {
                 sourceCol = sourceByLower.get(override.getSourceColumnName().toLowerCase(Locale.ROOT));
                 if (sourceCol == null) {
                     throw ApiException.bad("Mapped source column " + override.getSourceColumnName()
@@ -3594,6 +3937,37 @@ public class ProvisioningService {
                     shape.sqlType(), shape.size(), shape.scale()));
         }
         return plans;
+    }
+
+    /**
+     * Resolve a reviewed source-column -> target-column projection against the live columns opened by
+     * the provisioning worker. The approved mapping is authoritative: target columns outside this map
+     * are not written, even when they happen to share a source name.
+     */
+    static Map<String, String> resolveExplicitTargetColumns(String sourceTable,
+                                                            String targetTable,
+                                                            List<String> sourceCols,
+                                                            List<String> targetCols,
+                                                            Map<String, String> targetToSource) {
+        Map<String, String> sources = canonicalColumns(sourceCols);
+        Map<String, String> targets = canonicalColumns(targetCols);
+        Map<String, String> resolved = new LinkedHashMap<>();
+        for (Map.Entry<String, String> entry : targetToSource.entrySet()) {
+            String requestedTarget = entry.getKey();
+            String requestedSource = entry.getValue();
+            String target = requestedTarget == null ? null : targets.get(requestedTarget.toLowerCase(Locale.ROOT));
+            String source = requestedSource == null ? null : sources.get(requestedSource.toLowerCase(Locale.ROOT));
+            if (target == null) {
+                throw ApiException.bad("Approved target column " + targetTable + "." + requestedTarget
+                        + " is no longer visible. Rebuild the execution plan.");
+            }
+            if (source == null) {
+                throw ApiException.bad("Approved source column " + sourceTable + "." + requestedSource
+                        + " is no longer visible. Rebuild the execution plan.");
+            }
+            resolved.put(target.toLowerCase(Locale.ROOT), source);
+        }
+        return Map.copyOf(resolved);
     }
 
     private static Map<String, String> canonicalColumns(List<String> columns) {
@@ -5065,6 +5439,365 @@ public class ProvisioningService {
         return text;
     }
 
+    private void validateExplicitFieldContract(ProvisionJobEntity job) {
+        try {
+            JsonNode spec = spec(job);
+            if (!spec.path("explicitFieldActionContract").asBoolean(false)) return;
+            Set<String> allowed = Set.of("MASK", "GENERATE", "PASSTHROUGH", "LOOKUP", "SUPPRESS");
+            String loadAction = textOrNull(spec, "loadAction");
+            Map<String, Set<String>> pathsByColumn = new HashMap<>();
+            for (JsonNode rule : spec.path("fieldRules")) {
+                String table = requiredText(rule, "table", "field rule table");
+                String column = requiredText(rule, "column", "field rule column");
+                String path = textOrNull(rule, "fieldPath");
+                String action = upper(textOrNull(rule, "executionAction"), "PASSTHROUGH");
+                if (!allowed.contains(action)) throw ApiException.bad("Unsupported executionAction " + action
+                        + " for " + table + "." + column);
+                String columnKey = table.toLowerCase(Locale.ROOT) + "." + column.toLowerCase(Locale.ROOT);
+                String pathKey = path == null ? "<scalar>" : path.toLowerCase(Locale.ROOT);
+                if (!pathsByColumn.computeIfAbsent(columnKey, ignored -> new HashSet<>()).add(pathKey)) {
+                    throw ApiException.bad("Duplicate field action for " + table + "." + column
+                            + (path == null ? "" : " at " + path));
+                }
+                if ("MASK".equals(action)) {
+                    parseMaskFunction(requiredText(rule, "maskFunction", "MASK function for " + table + "." + column));
+                }
+                if ("LOOKUP".equals(action)) {
+                    String fn = upper(textOrNull(rule, "maskFunction"), "DIRECT_LOOKUP");
+                    if (!Set.of("DIRECT_LOOKUP", "HASH_LOOKUP", "SECURE_LOOKUP", "HASH_LOV").contains(fn)) {
+                        throw ApiException.bad("LOOKUP action for " + table + "." + column
+                                + " requires DIRECT_LOOKUP, HASH_LOOKUP, SECURE_LOOKUP, or HASH_LOV.");
+                    }
+                    MaskFunction lookupFunction = parseMaskFunction(fn);
+                    if (lookupFunction != MaskFunction.HASH_LOV) {
+                        try {
+                            engine.validateLookupConfiguration(lookupFunction,
+                                    textOrNull(rule, "maskParam1"), textOrNull(rule, "maskParam2"));
+                        } catch (RuntimeException lookupError) {
+                            throw ApiException.bad("Invalid LOOKUP configuration for " + table + "." + column
+                                    + ": " + lookupError.getMessage());
+                        }
+                    }
+                }
+                if ("GENERATE".equals(action)) {
+                    String generator = requiredText(rule, "generator", "generator for " + table + "." + column);
+                    if ("API".equalsIgnoreCase(generator)) {
+                        throw ApiException.bad("API generators are not allowed inside an entity copy run; use a governed lookup or a saved synthetic job.");
+                    }
+                    if (path != null && maskFunctionForGenerator(generator) == null) {
+                        throw ApiException.bad("Structured subfield generation currently requires a deterministic mask-compatible generator; '"
+                                + generator + "' cannot be applied safely at " + table + "." + column + " " + path);
+                    }
+                    Generators.of(generator, textOrNull(rule, "generatorParam1"),
+                            textOrNull(rule, "generatorParam2"), 1L, columnKey);
+                    if ("IN_PLACE".equalsIgnoreCase(loadAction)) {
+                        throw ApiException.bad("GENERATE field actions are not supported for IN_PLACE loads. Choose a separate target.");
+                    }
+                }
+            }
+        } catch (ApiException e) {
+            throw e;
+        } catch (Exception e) {
+            throw ApiException.bad("Invalid explicit field-action contract: " + e.getMessage());
+        }
+    }
+
+    private Map<String, Map<String, List<EntityFieldAction>>> parseEntityFieldActions(JsonNode spec) {
+        Map<String, Map<String, List<EntityFieldAction>>> out = new LinkedHashMap<>();
+        String seedText = spec.path("maskingSeed").asText("entity-" + spec.path("businessEntityId").asText("default"));
+        for (JsonNode rule : spec.path("fieldRules")) {
+            String table = textOrNull(rule, "table");
+            String column = textOrNull(rule, "column");
+            if (table == null || column == null) continue;
+            String dependencyGroup = textOrNull(rule, "dependencyGroup");
+            String domain = dependencyGroup == null ? table + "." + column : dependencyGroup;
+            long deterministicSeed = Objects.hash(seedText, domain.toLowerCase(Locale.ROOT));
+            EntityFieldAction action = new EntityFieldAction(table, column, textOrNull(rule, "fieldPath"),
+                    textOrNull(rule, "dataType"), upper(textOrNull(rule, "executionAction"), "PASSTHROUGH"),
+                    textOrNull(rule, "maskFunction"), textOrNull(rule, "maskParam1"), textOrNull(rule, "maskParam2"),
+                    textOrNull(rule, "generator"), textOrNull(rule, "generatorParam1"), textOrNull(rule, "generatorParam2"),
+                    dependencyGroup, deterministicSeed);
+            out.computeIfAbsent(table.toLowerCase(Locale.ROOT), ignored -> new LinkedHashMap<>())
+                    .computeIfAbsent(column.toLowerCase(Locale.ROOT), ignored -> new ArrayList<>()).add(action);
+        }
+        return out;
+    }
+
+    private Map<String, List<MaskingRuleEntity>> fieldRulesForAttempt(
+            ProvisionJobEntity job, JsonNode spec, Map<String, List<MaskingRuleEntity>> policyRules) {
+        if (!spec.path("explicitFieldActionContract").asBoolean(false)) return policyRules;
+        Map<String, Map<String, List<EntityFieldAction>>> explicit = entityFieldActions.computeIfAbsent(
+                job.getId(), ignored -> parseEntityFieldActions(spec));
+        // The published architecture is authoritative for this immutable attempt. Starting
+        // from an empty rule set prevents a job or per-table policy from silently masking
+        // fields whose resolved action is PASSTHROUGH.
+        return explicitMaskingRules(Map.of(), explicit);
+    }
+
+    private Map<String, List<MaskingRuleEntity>> explicitMaskingRules(
+            Map<String, List<MaskingRuleEntity>> ignoredPolicyRules,
+            Map<String, Map<String, List<EntityFieldAction>>> actions) {
+        Map<String, List<MaskingRuleEntity>> out = new LinkedHashMap<>();
+        for (Map.Entry<String, Map<String, List<EntityFieldAction>>> tableEntry : actions.entrySet()) {
+            List<MaskingRuleEntity> tableRules = new ArrayList<>();
+            for (List<EntityFieldAction> columnActions : tableEntry.getValue().values()) {
+                List<EntityFieldAction> nested = columnActions.stream().filter(action -> action.fieldPath() != null).toList();
+                EntityFieldAction scalar = columnActions.stream().filter(action -> action.fieldPath() == null).findFirst().orElse(null);
+                if (scalar != null && !nested.isEmpty()) {
+                    throw ApiException.bad("A field cannot have both a whole-column action and subfield actions: "
+                            + scalar.table() + "." + scalar.column());
+                }
+                if (scalar != null && Set.of("MASK", "LOOKUP").contains(scalar.action())) {
+                    tableRules.add(maskingRuleFor(scalar, false));
+                } else if (!nested.isEmpty()) {
+                    List<StructuredMaskingCodec.RuleSpec> specs = new ArrayList<>();
+                    for (EntityFieldAction action : nested) {
+                        if ("PASSTHROUGH".equals(action.action())) continue;
+                        String function = switch (action.action()) {
+                            case "SUPPRESS" -> "NULLIFY";
+                            case "LOOKUP" -> upper(action.maskFunction(), "DIRECT_LOOKUP");
+                            case "MASK" -> upper(action.maskFunction(), null);
+                            case "GENERATE" -> maskFunctionForGenerator(action.generator());
+                            default -> null;
+                        };
+                        if (function == null) continue;
+                        String param1 = "GENERATE".equals(action.action()) ? action.generatorParam1() : action.maskParam1();
+                        String param2 = "GENERATE".equals(action.action()) ? action.generatorParam2() : action.maskParam2();
+                        specs.add(new StructuredMaskingCodec.RuleSpec(action.fieldPath(), function,
+                                action.dependencyGroup(), param1, param2));
+                    }
+                    if (!specs.isEmpty()) {
+                        EntityFieldAction first = nested.get(0);
+                        MaskingRuleEntity rule = new MaskingRuleEntity();
+                        rule.setTableName(first.table());
+                        rule.setColumnName(first.column());
+                        rule.setFunction("PASSTHROUGH");
+                        rule.setSemanticSalt(first.dependencyGroup());
+                        rule.setStructuredConfig(StructuredMaskingCodec.encode(structuredFormat(first), specs));
+                        rule.setDeterministic(true);
+                        tableRules.add(rule);
+                    }
+                }
+            }
+            if (!tableRules.isEmpty()) out.put(tableEntry.getKey(), List.copyOf(tableRules));
+        }
+        return out;
+    }
+
+    private static MaskingRuleEntity maskingRuleFor(EntityFieldAction action, boolean structured) {
+        MaskingRuleEntity rule = new MaskingRuleEntity();
+        rule.setTableName(action.table());
+        rule.setColumnName(action.column());
+        String function = "LOOKUP".equals(action.action())
+                ? upper(action.maskFunction(), "DIRECT_LOOKUP") : upper(action.maskFunction(), "PASSTHROUGH");
+        parseMaskFunction(function);
+        rule.setFunction(function);
+        rule.setParam1(action.maskParam1());
+        rule.setParam2(action.maskParam2());
+        rule.setSemanticSalt(action.dependencyGroup());
+        rule.setDeterministic(true);
+        return rule;
+    }
+
+    private boolean explicitlySuppressed(ProvisionJobEntity job, String table, String sourceColumn, String targetColumn) {
+        return explicitScalarAction(job, table, sourceColumn, targetColumn)
+                .map(action -> "SUPPRESS".equals(action.action())).orElse(false);
+    }
+
+    private Optional<EntityFieldAction> explicitScalarAction(ProvisionJobEntity job, String table,
+                                                              String sourceColumn, String targetColumn) {
+        Map<String, Map<String, List<EntityFieldAction>>> byTable = entityFieldActions.get(job.getId());
+        if (byTable == null) return Optional.empty();
+        Map<String, List<EntityFieldAction>> byColumn = byTable.getOrDefault(table.toLowerCase(Locale.ROOT), Map.of());
+        List<EntityFieldAction> actions = sourceColumn == null ? null : byColumn.get(sourceColumn.toLowerCase(Locale.ROOT));
+        if ((actions == null || actions.isEmpty()) && targetColumn != null) {
+            actions = byColumn.get(targetColumn.toLowerCase(Locale.ROOT));
+        }
+        if (actions == null) return Optional.empty();
+        return actions.stream().filter(action -> action.fieldPath() == null).findFirst();
+    }
+
+    private Object generateEntityValue(EntityFieldAction action, long rowIndex, String sourceIdentity) {
+        String generator = action.generator();
+        if (generator == null) throw ApiException.bad("GENERATE action has no generator for "
+                + action.table() + "." + action.column());
+        String domain = action.dependencyGroup() == null
+                ? action.table() + "." + action.column() : action.dependencyGroup();
+        long identityIndex = rowIndex;
+        if (action.dependencyGroup() != null && sourceIdentity != null) {
+            // Linked business keys must not depend on table order or cardinality. Derive the
+            // generator index and PRNG from the original identity so the same key receives the
+            // same generated value in every table/application that shares this dependency group.
+            identityIndex = Determinism.hashLong(String.valueOf(action.deterministicSeed()), domain, sourceIdentity);
+        }
+        BiFunction<Long, Random, String> fn = Generators.of(generator, action.generatorParam1(),
+                action.generatorParam2(), action.deterministicSeed(), domain);
+        return fn.apply(identityIndex,
+                new Random(action.deterministicSeed() ^ Long.rotateLeft(identityIndex, 17)));
+    }
+
+    private ExplicitFieldCoverage explicitFieldCoverage(ProvisionJobEntity job) {
+        try {
+            JsonNode contract = spec(job);
+            if (!contract.path("explicitFieldActionContract").asBoolean(false)) {
+                return new ExplicitFieldCoverage(false, false, List.of());
+            }
+            boolean protective = false;
+            List<String> unprotected = new ArrayList<>();
+            for (JsonNode rule : contract.path("fieldRules")) {
+                String action = upper(textOrNull(rule, "executionAction"), "PASSTHROUGH");
+                if (Set.of("MASK", "GENERATE", "LOOKUP", "SUPPRESS").contains(action)) protective = true;
+                String piiStatus = upper(textOrNull(rule, "piiStatus"), "");
+                String piiType = textOrNull(rule, "piiType");
+                boolean approvedPii = Set.of("APPROVED", "ACCEPTED", "CONFIRMED", "MANUAL").contains(piiStatus)
+                        || (piiStatus.isEmpty() && piiType != null);
+                if (approvedPii && "PASSTHROUGH".equals(action)) {
+                    unprotected.add(requiredText(rule, "table", "field rule table") + "."
+                            + requiredText(rule, "column", "field rule column")
+                            + (textOrNull(rule, "fieldPath") == null ? "" : " " + textOrNull(rule, "fieldPath")));
+                }
+            }
+            return new ExplicitFieldCoverage(true, protective, List.copyOf(unprotected));
+        } catch (ApiException e) {
+            throw e;
+        } catch (Exception e) {
+            throw ApiException.bad("Invalid explicit field-action governance contract: " + e.getMessage());
+        }
+    }
+
+    private static String structuredFormat(EntityFieldAction action) {
+        String type = upper(action.dataType(), "");
+        if (type.contains("XML")) return "XML";
+        if (type.contains("JSON")) return "JSON";
+        String path = action.fieldPath() == null ? "" : action.fieldPath();
+        return path.startsWith("$.") || path.startsWith("/") ? "JSON" : "TEMENOS";
+    }
+
+    private static String maskFunctionForGenerator(String generator) {
+        if (generator == null) return null;
+        String normalized = upper(generator, null);
+        if ("LITERAL".equals(normalized)) return "FIXED";
+        if ("NULL".equals(normalized)) return "NULLIFY";
+        try { return MaskFunction.valueOf(normalized).name(); }
+        catch (Exception ignored) { return null; }
+    }
+
+    private static MaskFunction parseMaskFunction(String value) {
+        try { return MaskFunction.valueOf(upper(value, "")); }
+        catch (Exception e) { throw ApiException.bad("Unknown masking function: " + value); }
+    }
+
+    private static String requiredText(JsonNode node, String field, String label) {
+        String value = textOrNull(node, field);
+        if (value == null) throw ApiException.bad(label + " is required");
+        return value;
+    }
+
+    private static String upper(String value, String fallback) {
+        String normalized = value == null || value.isBlank() ? fallback : value.trim();
+        return normalized == null ? null : normalized.toUpperCase(Locale.ROOT);
+    }
+
+    private static Map<String, String> overlayTargetTableMappings(Map<String, String> existing, JsonNode spec) {
+        Map<String, String> out = new LinkedHashMap<>(existing == null ? Map.of() : existing);
+        JsonNode mappings = spec.path("targetTableMappings");
+        if (mappings.isObject()) {
+            mappings.fields().forEachRemaining(entry -> {
+                String target = entry.getValue().asText(null);
+                if (target != null && !target.isBlank()) out.put(entry.getKey().toLowerCase(Locale.ROOT), target.trim());
+            });
+        }
+        return Map.copyOf(out);
+    }
+
+    /**
+     * Frozen Entity Architecture column projection. A null result from {@link #forSourceTable}
+     * means the job predates the explicit contract; an empty map means the contract is present but
+     * omitted that table and is therefore invalid.
+     */
+    private record TargetColumnProjection(boolean explicit,
+                                          Map<String, Map<String, String>> bySourceTable) {
+        Map<String, String> forSourceTable(String sourceTable) {
+            if (!explicit) return null;
+            return bySourceTable.getOrDefault(sourceTable.toLowerCase(Locale.ROOT), Map.of());
+        }
+    }
+
+    private static TargetColumnProjection targetColumnProjection(JsonNode spec,
+                                                                 Map<String, String> targetTableMappings) {
+        JsonNode rows = spec == null ? null : spec.get("targetColumnMappings");
+        if (rows == null || rows.isNull() || (rows.isArray() && rows.isEmpty())) {
+            return new TargetColumnProjection(false, Map.of());
+        }
+        if (!rows.isArray()) {
+            throw ApiException.bad("targetColumnMappings must be an array of "
+                    + "{sourceTable,targetTable,sourceColumn,targetColumn,mappingAction} values.");
+        }
+
+        Map<String, Map<String, String>> mutable = new LinkedHashMap<>();
+        Set<String> sourceKeys = new LinkedHashSet<>();
+        for (JsonNode row : rows) {
+            String sourceTable = requiredText(row, "sourceTable", "targetColumnMappings sourceTable").trim();
+            String targetTable = requiredText(row, "targetTable", "targetColumnMappings targetTable").trim();
+            String sourceColumn = requiredText(row, "sourceColumn", "targetColumnMappings sourceColumn").trim();
+            DataSourceService.validateMetadataReference(null, sourceTable, sourceColumn);
+
+            String expectedTargetTable = targetTableFor(sourceTable,
+                    targetTableMappings == null ? Map.of() : targetTableMappings);
+            if (!expectedTargetTable.equalsIgnoreCase(targetTable)) {
+                throw ApiException.bad("Approved column mapping for " + sourceTable + "." + sourceColumn
+                        + " targets table " + targetTable + ", but the approved physical table is "
+                        + expectedTargetTable + ". Rebuild the execution plan.");
+            }
+
+            String sourceKey = sourceTable.toLowerCase(Locale.ROOT) + "\u0000"
+                    + sourceColumn.toLowerCase(Locale.ROOT);
+            if (!sourceKeys.add(sourceKey)) {
+                throw ApiException.bad("Approved source column " + sourceTable + "." + sourceColumn
+                        + " has more than one mapping decision.");
+            }
+
+            String action = row.path("mappingAction").asText("MAP").trim().toUpperCase(Locale.ROOT);
+            if (action.isBlank()) action = "MAP";
+            if ("OMIT_DEFAULT".equals(action)) {
+                if (row.hasNonNull("targetColumn") && !row.path("targetColumn").asText("").isBlank()) {
+                    throw ApiException.bad("Omitted source column " + sourceTable + "." + sourceColumn
+                            + " must not name a target column.");
+                }
+                continue;
+            }
+            if (!"MAP".equals(action)) {
+                throw ApiException.bad("targetColumnMappings mappingAction must be MAP or OMIT_DEFAULT.");
+            }
+
+            String targetColumn = requiredText(row, "targetColumn", "targetColumnMappings targetColumn").trim();
+            DataSourceService.validateMetadataReference(null, targetTable, targetColumn);
+            Map<String, String> table = mutable.computeIfAbsent(
+                    sourceTable.toLowerCase(Locale.ROOT), ignored -> new LinkedHashMap<>());
+            String prior = table.putIfAbsent(targetColumn.toLowerCase(Locale.ROOT), sourceColumn);
+            if (prior != null) {
+                throw ApiException.bad("Approved target column " + targetTable + "." + targetColumn
+                        + " receives more than one source column.");
+            }
+        }
+        Map<String, Map<String, String>> frozen = new LinkedHashMap<>();
+        mutable.forEach((table, mappings) -> frozen.put(table, Map.copyOf(mappings)));
+        return new TargetColumnProjection(true, Map.copyOf(frozen));
+    }
+
+    private static void requireTargetColumnMappingsForTables(TargetColumnProjection projection,
+                                                             Collection<String> sourceTables) {
+        if (projection == null || !projection.explicit()) return;
+        List<String> missing = sourceTables == null ? List.of() : sourceTables.stream()
+                .filter(Objects::nonNull)
+                .filter(table -> projection.forSourceTable(table).isEmpty())
+                .toList();
+        if (!missing.isEmpty()) {
+            throw ApiException.bad("The approved physical column mapping is missing table(s): "
+                    + String.join(", ", missing) + ". Rebuild the execution plan before provisioning.");
+        }
+    }
+
     private JsonNode spec(ProvisionJobEntity job) throws Exception {
         return json.readTree(job.getSpecJson() == null || job.getSpecJson().isBlank() ? "{}" : job.getSpecJson());
     }
@@ -5181,7 +5914,25 @@ public class ProvisioningService {
     }
 
     private void progressMessage(ProvisionJobEntity job, String message) {
-        synchronized (job) { job.setMessage(message); jobs.save(job); }
+        String previous;
+        synchronized (job) {
+            previous = job.getMessage();
+            job.setMessage(message);
+            jobs.save(job);
+        }
+        if (!Objects.equals(previous, message)) {
+            String phase = jobPhaseMap.get(job.getId());
+            Map<String, Object> context = new LinkedHashMap<>();
+            context.put("jobId", job.getId());
+            if (phase != null) context.put("phase", phase);
+            ExecutionTelemetry metrics = executionTelemetry.get(job.getId());
+            if (metrics != null) {
+                context.put("rowsRead", metrics.rowsRead.get());
+                context.put("rowsWritten", metrics.rowsWritten.get());
+                context.put("loaderStrategy", metrics.loaderStrategy);
+            }
+            executionLog(job, "APPLICATION_PROGRESS", "INFO", "RUNNING", message, null, context);
+        }
     }
 
     private void checkCancelled(ProvisionJobEntity job) {

@@ -86,6 +86,28 @@ class GeneratorsTest {
         assertEquals(a, b);
     }
 
+    @Test void sequenceSupportsAnInternalNumericStartOffsetWithoutChangingLegacyOutput() {
+        assertEquals("ACC-1", Generators.of("SEQUENCE", "ACC-", null)
+                .apply(1L, new Random(7)));
+        assertEquals("ACC-1", Generators.of("SEQUENCE", "ACC-", "")
+                .apply(1L, new Random(7)));
+        assertEquals("ACC-1001", Generators.of("SEQUENCE", "ACC-", "1000")
+                .apply(1L, new Random(7)));
+        assertEquals("ACC-2001", Generators.of("SEQUENCE", "ACC-", null,
+                        1L, "accounts.account_id", 2000L)
+                .apply(1L, new Random(7)));
+    }
+
+    @Test void paddedSequenceSupportsAFrozenAppendOffsetWithoutChangingItsWidthOrPrefix() {
+        var append = Generators.of("PADDED_SEQUENCE", "9", "TST-",
+                1L, "customers.tax_identifier", 1_000L);
+
+        assertEquals("TST-000001001", append.apply(1L, new Random(7)));
+        assertEquals("TST-000001002", append.apply(2L, new Random(99)));
+        assertEquals("TST-000000001", Generators.of("PADDED_SEQUENCE", "9", "TST-")
+                .apply(1L, new Random(7)));
+    }
+
     @Test void phoneGeneratorNameProducesSafePhoneInsteadOfFallbackText() {
         var phone = Generators.of("PHONE", null, null, 42L, "customers.phone");
         String value = phone.apply(1L, new Random(7));

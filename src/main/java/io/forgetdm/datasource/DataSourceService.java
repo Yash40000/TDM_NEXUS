@@ -11,6 +11,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.HashSet;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -19,6 +20,14 @@ import java.util.Set;
 
 @Service
 public class DataSourceService {
+    public record ResolvedTableMetadata(Map<String, Object> reference,
+                                        List<Map<String, Object>> columns) {
+        public ResolvedTableMetadata {
+            reference = Collections.unmodifiableMap(new LinkedHashMap<>(reference));
+            columns = List.copyOf(columns);
+        }
+    }
+
     private final DataSourceRepository repo;
     private final ConnectionFactory connections;
     private final AuditService audit;
@@ -281,8 +290,15 @@ public class DataSourceService {
         while (root.getCause() != null && root.getCause() != root) root = root.getCause();
 
         String sqlState = null;
+        boolean oracleInsufficientPrivileges = false;
         for (Throwable t = e; t != null && t.getCause() != t; t = t.getCause()) {
-            if (t instanceof java.sql.SQLException sqlEx && sqlEx.getSQLState() != null) { sqlState = sqlEx.getSQLState(); break; }
+            if (t instanceof java.sql.SQLException sqlEx) {
+                if (sqlState == null && sqlEx.getSQLState() != null) sqlState = sqlEx.getSQLState();
+                if (sqlEx.getErrorCode() == 1031
+                        || String.valueOf(sqlEx.getMessage()).toUpperCase(java.util.Locale.ROOT).contains("ORA-01031")) {
+                    oracleInsufficientPrivileges = true;
+                }
+            }
         }
         String host = hostOf(ds.getJdbcUrl());
         String state = sqlState == null ? "" : sqlState;
@@ -296,7 +312,7 @@ public class DataSourceService {
         if ("3D000".equals(state)) {
             return "[DATABASE_MISSING] The database named in the JDBC URL does not exist on " + host + ".";
         }
-        if ("42501".equals(state)) {
+        if ("42501".equals(state) || oracleInsufficientPrivileges) {
             return "[PRIVILEGE] Connected, but the account lacks the required privileges.";
         }
         // TLS must fail closed and say so - never silently downgrade.
@@ -451,36 +467,64 @@ public class DataSourceService {
      * a typed schema/table/column names one physical object before a preview, save, or worker launch starts.
      */
     public Map<String, Object> resolveMetadataReference(Long id, String schemaName, String tableName, String columnName) {
-        if (tableName == null || tableName.isBlank()) throw ApiException.bad("Table name is required");
-        rejectUnsafeMetadataIdentifier("schema", schemaName);
-        rejectUnsafeMetadataIdentifier("table", tableName);
-        rejectUnsafeMetadataIdentifier("column", columnName);
-
+        validateMetadataReference(schemaName, tableName, columnName);
         DataSourceEntity ds = get(id);
         try (Connection c = connections.openPooled(ds)) {
-            String schema = resolveSchema(c, ds, schemaName);
-            Map<String, Object> table = resolveOne("table", tables(id, schema), "table", tableName,
-                    "No table or view named \"" + tableName + "\" exists in schema \"" + schema + "\".");
-            Map<String, Object> out = new LinkedHashMap<>();
-            out.put("dataSourceId", ds.getId());
-            out.put("dataSourceName", ds.getName());
-            out.put("schema", table.getOrDefault("schema", schema));
-            out.put("table", table.get("table"));
-            out.put("tableType", table.get("type"));
-            if (columnName != null && !columnName.isBlank()) {
-                Map<String, Object> column = resolveOne("column", columns(id, String.valueOf(out.get("schema")), String.valueOf(table.get("table"))),
-                        "column", columnName,
-                        "No column named \"" + columnName + "\" exists on table \"" + table.get("table") + "\".");
-                out.put("column", column.get("column"));
-                out.put("columnType", column.get("type"));
-                out.put("jdbcType", column.get("jdbcType"));
-                out.put("size", column.get("size"));
-                out.put("scale", column.get("scale"));
-                out.put("nullable", column.get("nullable"));
-            }
-            return out;
+            return resolveMetadataReference(c, ds, schemaName, tableName, columnName);
         } catch (ApiException e) { throw e; }
         catch (Exception e) { throw ApiException.bad("Failed resolving metadata reference: " + e.getMessage()); }
+    }
+
+    /**
+     * Resolve a target table and its columns through a caller-owned JDBC connection. This retains
+     * the same tenancy gate and physical case/schema rules as the browse APIs without borrowing a
+     * hidden second connection. The caller owns the connection lifecycle.
+     */
+    public ResolvedTableMetadata resolveTableMetadata(Long id, Connection connection,
+                                                      String schemaName, String tableName) {
+        if (connection == null) throw ApiException.bad("Metadata connection is required");
+        validateMetadataReference(schemaName, tableName, null);
+        DataSourceEntity ds = get(id);
+        try {
+            Map<String, Object> reference = resolveMetadataReference(
+                    connection, ds, schemaName, tableName, null);
+            String schema = reference.get("schema") == null ? null : String.valueOf(reference.get("schema"));
+            String table = String.valueOf(reference.get("table"));
+            return new ResolvedTableMetadata(reference, columns(connection, ds, schema, table));
+        } catch (ApiException e) { throw e; }
+        catch (Exception e) { throw ApiException.bad("Failed resolving table metadata: " + e.getMessage()); }
+    }
+
+    private Map<String, Object> resolveMetadataReference(Connection c, DataSourceEntity ds,
+                                                         String schemaName, String tableName,
+                                                         String columnName) throws Exception {
+        validateMetadataReference(schemaName, tableName, columnName);
+
+        String schema = resolveSchema(c, ds, schemaName);
+        Map<String, Object> table = resolveOne("table", tables(c, ds, schema), "table", tableName,
+                "No table or view named \"" + tableName + "\" exists in schema \"" + schema + "\".");
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("dataSourceId", ds.getId());
+        out.put("dataSourceName", ds.getName());
+        Object physicalSchema = table.get("schema");
+        out.put("schema", physicalSchema == null && schemaName != null && !schemaName.isBlank()
+                ? schema : physicalSchema);
+        out.put("table", table.get("table"));
+        out.put("tableType", table.get("type"));
+        if (columnName != null && !columnName.isBlank()) {
+            String resolvedSchema = out.get("schema") == null ? null : String.valueOf(out.get("schema"));
+            Map<String, Object> column = resolveOne("column",
+                    columns(c, ds, resolvedSchema, String.valueOf(table.get("table"))),
+                    "column", columnName,
+                    "No column named \"" + columnName + "\" exists on table \"" + table.get("table") + "\".");
+            out.put("column", column.get("column"));
+            out.put("columnType", column.get("type"));
+            out.put("jdbcType", column.get("jdbcType"));
+            out.put("size", column.get("size"));
+            out.put("scale", column.get("scale"));
+            out.put("nullable", column.get("nullable"));
+        }
+        return out;
     }
 
     /** Tables of the default schema with row-count estimates skipped (cheap metadata only). */
@@ -521,30 +565,36 @@ public class DataSourceService {
     /** Tables of the selected schema with row-count estimates skipped (cheap metadata only). */
     public List<Map<String, Object>> tables(Long id, String schemaName) {
         DataSourceEntity ds = get(id);
-        List<Map<String, Object>> out = new ArrayList<>();
         try (Connection c = connections.openPooled(ds)) {
-            String schema = normalizeSchema(c, schemaName);
-            SqlDialect dialect = SqlDialect.of(ds);
-            assertSchemaExists(c, dialect, schema);
-            if (isPostgres(ds)) return postgresTables(c, schema);
-            String catalog = dialect == SqlDialect.MYSQL ? (schema == null ? c.getCatalog() : schema) : null;
-            String schemaPattern = dialect == SqlDialect.MYSQL ? null : schema;
-            try (ResultSet rs = c.getMetaData().getTables(catalog, schemaPattern, "%", new String[]{"TABLE", "VIEW"})) {
-                while (rs.next()) {
-                    String name = rs.getString("TABLE_NAME");
-                    if (SqlDialect.isSystemTable(name)) continue; // e.g. Oracle recycle-bin BIN$ tables
-                    Map<String, Object> t = new LinkedHashMap<>();
-                    t.put("table", name);
-                    t.put("schema", rs.getString("TABLE_SCHEM"));
-                    t.put("type", rs.getString("TABLE_TYPE"));
-                    t.put("remarks", rs.getString("REMARKS"));
-                    out.add(t);
-                }
-            }
-            out.sort((a, b) -> String.valueOf(a.get("table")).compareToIgnoreCase(String.valueOf(b.get("table"))));
-            return out;
+            return tables(c, ds, schemaName);
         } catch (ApiException e) { throw e; }
         catch (Exception e) { throw ApiException.bad("Failed listing tables: " + e.getMessage()); }
+    }
+
+    private static List<Map<String, Object>> tables(Connection c, DataSourceEntity ds,
+                                                    String schemaName) throws Exception {
+        List<Map<String, Object>> out = new ArrayList<>();
+        String schema = normalizeSchema(c, schemaName);
+        SqlDialect dialect = SqlDialect.of(ds);
+        assertSchemaExists(c, dialect, schema);
+        if (isPostgres(ds)) return postgresTables(c, schema);
+        String catalog = dialect == SqlDialect.MYSQL ? (schema == null ? c.getCatalog() : schema) : null;
+        String schemaPattern = dialect == SqlDialect.MYSQL ? null : schema;
+        try (ResultSet rs = c.getMetaData().getTables(catalog, schemaPattern, "%", new String[]{"TABLE", "VIEW"})) {
+            while (rs.next()) {
+                String name = rs.getString("TABLE_NAME");
+                if (SqlDialect.isSystemTable(name)) continue; // e.g. Oracle recycle-bin BIN$ tables
+                Map<String, Object> table = new LinkedHashMap<>();
+                table.put("table", name);
+                table.put("schema", dialect == SqlDialect.MYSQL
+                        ? rs.getString("TABLE_CAT") : rs.getString("TABLE_SCHEM"));
+                table.put("type", rs.getString("TABLE_TYPE"));
+                table.put("remarks", rs.getString("REMARKS"));
+                out.add(table);
+            }
+        }
+        out.sort((a, b) -> String.valueOf(a.get("table")).compareToIgnoreCase(String.valueOf(b.get("table"))));
+        return out;
     }
 
     public List<Map<String, Object>> columns(Long id, String table) {
@@ -552,49 +602,57 @@ public class DataSourceService {
     }
 
     public List<Map<String, Object>> columns(Long id, String schemaName, String table) {
-        DataSourceEntity ds = get(id);
+        if (table == null || table.isBlank()) throw ApiException.bad("Table name is required");
+        rejectUnsafeMetadataIdentifier("schema", schemaName);
         rejectUnsafeMetadataIdentifier("table", table);
-        List<Map<String, Object>> out = new ArrayList<>();
+        DataSourceEntity ds = get(id);
         try (Connection c = connections.openPooled(ds)) {
-            String schema = normalizeSchema(c, schemaName);
-            SqlDialect dialect = SqlDialect.of(ds);
-            assertSchemaExists(c, dialect, schema);
-            assertTableExists(c, ds, schema, table);
-            if (isPostgres(ds)) return postgresColumns(c, schema, table);
-            String catalog = dialect == SqlDialect.MYSQL ? (schema == null ? c.getCatalog() : schema) : null;
-            String schemaPattern = dialect == SqlDialect.MYSQL ? null : schema;
-            try (ResultSet rs = c.getMetaData().getColumns(catalog, schemaPattern, table, "%")) {
-                while (rs.next()) {
-                    // Oracle exposes COLUMN_DEF as a streamed metadata value. Read JDBC metadata
-                    // in ordinal order so later fields do not close that stream prematurely.
-                    String columnName = rs.getString("COLUMN_NAME");       // 4
-                    int jdbcType = rs.getInt("DATA_TYPE");                // 5
-                    String typeName = rs.getString("TYPE_NAME");          // 6
-                    int size = rs.getInt("COLUMN_SIZE");                  // 7
-                    int scale = rs.getInt("DECIMAL_DIGITS");              // 9
-                    boolean nullable = rs.getInt("NULLABLE") == DatabaseMetaData.columnNullable; // 11
-                    String defaultValue = rs.getString("COLUMN_DEF");      // 13
-                    int ordinal = rs.getInt("ORDINAL_POSITION");           // 17
-                    boolean autoIncrement = "YES".equalsIgnoreCase(safeString(rs, "IS_AUTOINCREMENT")); // 23
-                    boolean generated = "YES".equalsIgnoreCase(safeString(rs, "IS_GENERATEDCOLUMN"));   // 24
-
-                    Map<String, Object> col = new LinkedHashMap<>();
-                    col.put("column", columnName);
-                    col.put("type", typeName);
-                    col.put("jdbcType", jdbcType);
-                    col.put("size", size);
-                    col.put("scale", scale);
-                    col.put("ordinal", ordinal);
-                    col.put("nullable", nullable);
-                    col.put("defaultValue", defaultValue);
-                    col.put("autoIncrement", autoIncrement);
-                    col.put("generated", generated);
-                    out.add(col);
-                }
-            }
-            return out;
+            return columns(c, ds, schemaName, table);
         } catch (ApiException e) { throw e; }
         catch (Exception e) { throw ApiException.bad("Failed listing columns: " + e.getMessage()); }
+    }
+
+    private static List<Map<String, Object>> columns(Connection c, DataSourceEntity ds,
+                                                     String schemaName, String table) throws Exception {
+        rejectUnsafeMetadataIdentifier("table", table);
+        List<Map<String, Object>> out = new ArrayList<>();
+        String schema = normalizeSchema(c, schemaName);
+        SqlDialect dialect = SqlDialect.of(ds);
+        assertSchemaExists(c, dialect, schema);
+        assertTableExists(c, ds, schema, table);
+        if (isPostgres(ds)) return postgresColumns(c, schema, table);
+        String catalog = dialect == SqlDialect.MYSQL ? (schema == null ? c.getCatalog() : schema) : null;
+        String schemaPattern = dialect == SqlDialect.MYSQL ? null : schema;
+        try (ResultSet rs = c.getMetaData().getColumns(catalog, schemaPattern, table, "%")) {
+            while (rs.next()) {
+                // Oracle exposes COLUMN_DEF as a streamed metadata value. Read JDBC metadata
+                // in ordinal order so later fields do not close that stream prematurely.
+                String columnName = rs.getString("COLUMN_NAME");       // 4
+                int jdbcType = rs.getInt("DATA_TYPE");                // 5
+                String typeName = rs.getString("TYPE_NAME");          // 6
+                int size = rs.getInt("COLUMN_SIZE");                  // 7
+                int scale = rs.getInt("DECIMAL_DIGITS");              // 9
+                boolean nullable = rs.getInt("NULLABLE") == DatabaseMetaData.columnNullable; // 11
+                String defaultValue = rs.getString("COLUMN_DEF");      // 13
+                int ordinal = rs.getInt("ORDINAL_POSITION");           // 17
+                boolean autoIncrement = "YES".equalsIgnoreCase(safeString(rs, "IS_AUTOINCREMENT")); // 23
+                boolean generated = "YES".equalsIgnoreCase(safeString(rs, "IS_GENERATEDCOLUMN"));   // 24
+
+                Map<String, Object> column = new LinkedHashMap<>();
+                column.put("column", columnName);
+                column.put("type", typeName);
+                column.put("jdbcType", jdbcType);
+                column.put("size", size);
+                column.put("scale", scale);
+                column.put("ordinal", ordinal);
+                column.put("nullable", nullable);
+                column.put("defaultValue", defaultValue);
+                column.put("autoIncrement", autoIncrement);
+                column.put("generated", generated);
+                out.add(column);
+            }
+        }
+        return out;
     }
 
     public static String schemaOf(Connection c) {
@@ -694,6 +752,13 @@ public class DataSourceService {
                 || lower.contains("/*") || lower.contains("*/")) {
             throw ApiException.bad(label + " name contains unsupported delimiter or SQL comment characters");
         }
+    }
+
+    public static void validateMetadataReference(String schemaName, String tableName, String columnName) {
+        if (tableName == null || tableName.isBlank()) throw ApiException.bad("Table name is required");
+        rejectUnsafeMetadataIdentifier("schema", schemaName);
+        rejectUnsafeMetadataIdentifier("table", tableName);
+        rejectUnsafeMetadataIdentifier("column", columnName);
     }
 
     private static boolean isPostgres(DataSourceEntity ds) {

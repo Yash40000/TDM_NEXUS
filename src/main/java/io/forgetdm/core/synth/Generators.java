@@ -139,7 +139,7 @@ public final class Generators {
     }
 
     public static BiFunction<Long, Random, String> of(String name, String p1, String p2) {
-        return of(name, p1, p2, 0L, "standalone");
+        return of(name, p1, p2, 0L, "standalone", null);
     }
 
     /**
@@ -148,6 +148,16 @@ public final class Generators {
      */
     public static BiFunction<Long, Random, String> of(String name, String p1, String p2,
                                                        long seed, String namespace) {
+        return of(name, p1, p2, seed, namespace, null);
+    }
+
+    /**
+     * Seeded generator factory with an optional, internally resolved append offset. The offset is kept
+     * separate from user-facing parameters because PADDED_SEQUENCE already uses both parameters for width
+     * and prefix. Governed INSERT runs freeze this value in their execution plan so retries remain stable.
+     */
+    public static BiFunction<Long, Random, String> of(String name, String p1, String p2,
+                                                       long seed, String namespace, Long sequenceOffset) {
         switch (String.valueOf(name).toUpperCase(Locale.ROOT)) {
             case "FIRST_NAME":
             case "FIRST_NAME_BY_LOCALE": return firstName(p1, p2);
@@ -217,7 +227,11 @@ public final class Generators {
             case "LOREM_SENTENCE": return (i, r) -> sentence(r, intOr(p1, 8));
 
             case "UUID":  return (i, r) -> UUID.nameUUIDFromBytes(("fg" + i + r.nextLong()).getBytes(StandardCharsets.UTF_8)).toString();
-            case "SEQUENCE": return (i, r) -> (p1 == null ? "" : p1) + i;
+            // param2 remains a compatibility fallback for plans materialized before sequenceOffset existed.
+            case "SEQUENCE": {
+                long offset = sequenceOffset == null ? longOr(p2, 0L) : Math.max(0L, sequenceOffset);
+                return (i, r) -> (p1 == null ? "" : p1) + Math.addExact(offset, i);
+            }
             case "LITERAL": return (i, r) -> p1 == null ? "" : p1;
             case "NULL": return (i, r) -> null;
             case "API": return (i, r) -> null;   // resolved live by SyntheticGenService (HTTP); blank in pure preview
@@ -242,7 +256,11 @@ public final class Generators {
             case "NORMAL_INT": return (i, r) -> String.valueOf((int) Math.round(doubleOr(p1, 0) + r.nextGaussian() * doubleOr(p2, 1)));
             case "NORMAL_DECIMAL": return (i, r) -> String.format(Locale.US, "%.2f", doubleOr(p1, 0) + r.nextGaussian() * doubleOr(p2, 1));
             case "WEIGHTED": return (i, r) -> weighted(r, (p1 == null || p1.isBlank()) ? "A:1" : p1);
-            case "PADDED_SEQUENCE": return (i, r) -> { int w = Math.max(1, intOr(p1, 8)); return (p2 == null ? "" : p2) + String.format("%0" + w + "d", i); };
+            case "PADDED_SEQUENCE": return (i, r) -> {
+                int w = Math.max(1, intOr(p1, 8));
+                long offset = sequenceOffset == null ? 0L : Math.max(0L, sequenceOffset);
+                return (p2 == null ? "" : p2) + String.format("%0" + w + "d", Math.addExact(offset, i));
+            };
             // Derived (row-aware) generators are resolved by SyntheticGenService against the in-progress row.
             case "TEMPLATE":
             case "COPY":
@@ -375,6 +393,10 @@ public final class Generators {
 
     private static int intOr(String s, int d) {
         try { return s == null || s.isBlank() ? d : Integer.parseInt(s.trim()); } catch (Exception e) { return d; }
+    }
+
+    private static long longOr(String s, long d) {
+        try { return s == null || s.isBlank() ? d : Long.parseLong(s.trim()); } catch (Exception e) { return d; }
     }
 
     private static double doubleOr(String s, double d) {

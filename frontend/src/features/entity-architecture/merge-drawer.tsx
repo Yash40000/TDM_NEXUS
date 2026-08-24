@@ -52,7 +52,7 @@ export function MergeDrawer({ opened, applications, initialAnchors, saving, onCl
   };
 
   return (
-    <Drawer opened={opened} onClose={onClose} position="right" size="lg" title="Merge as one business entity">
+    <Drawer opened={opened} onClose={onClose} position="right" size="lg" title="Create entity application">
       <Stack gap="lg">
         <Alert icon={<IconInfoCircle size={17} />} color="blue" variant="light">
           Map each application&apos;s authoritative identity key. ForgeTDM will not assume that similarly named columns represent the same customer.
@@ -74,6 +74,9 @@ export function MergeDrawer({ opened, applications, initialAnchors, saving, onCl
             description="Owns the canonical root and business key."
             data={appOptions}
             value={primarySliceId}
+            searchable
+            allowDeselect={false}
+            nothingFoundMessage="No applications match your search"
             onChange={(value) => setPrimarySliceId(value || '')}
           />
         </Group>
@@ -111,7 +114,7 @@ export function MergeDrawer({ opened, applications, initialAnchors, saving, onCl
               anchors
             })}
           >
-            Create business entity
+            Create draft
           </Button>
         </Group>
       </Stack>
@@ -152,6 +155,8 @@ function IdentityAnchorEditor({ application, anchor, primary, onChange }: {
           label="Root table"
           data={tableOptions}
           value={table}
+          allowDeselect={false}
+          nothingFoundMessage="No tables match your search"
           onChange={(value) => onChange({ sliceId: application.id, table: value || '', column: '' })}
         />
         <Select
@@ -161,8 +166,9 @@ function IdentityAnchorEditor({ application, anchor, primary, onChange }: {
           data={columnOptions}
           value={anchor?.column || null}
           disabled={!table || columns.isLoading}
+          allowDeselect={false}
           onChange={(value) => onChange({ sliceId: application.id, table, column: value || '' })}
-          nothingFoundMessage="No columns found"
+          nothingFoundMessage="No columns match your search"
         />
       </Group>
     </div>

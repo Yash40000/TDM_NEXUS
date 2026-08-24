@@ -67,6 +67,16 @@ class ConnectionFailureClassificationTest {
     }
 
     @Test
+    void classifiesOracleInsufficientPrivilegesByVendorCode() throws Exception {
+        DataSourceEntity oracle = source();
+        oracle.setKind("ORACLE");
+        oracle.setJdbcUrl("jdbc:oracle:thin:@db.internal:1521:XE");
+
+        assertCategory("[PRIVILEGE]",
+                new SQLException("ORA-01031: insufficient privileges", "72000", 1031), oracle, 125);
+    }
+
+    @Test
     void classifiesPoolWrappedAuthenticationFailureWhenSqlStateIsNotExposed() throws Exception {
         RuntimeException pooled = new RuntimeException(
                 "Cannot connect to 'DSRC-002': Wrong user name or password [28000-224]");
