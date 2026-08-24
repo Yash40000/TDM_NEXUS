@@ -1,5 +1,6 @@
 package io.forgetdm.ai.requirement.connector;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.net.InetAddress;
@@ -27,6 +28,7 @@ public interface RequirementConnectorDnsResolver {
         private final ExecutorService executor;
         private final Lookup lookup;
 
+        @Autowired
         public SystemResolver(RequirementConnectorProperties properties) {
             this(properties, LOOKUPS, InetAddress::getAllByName);
         }
