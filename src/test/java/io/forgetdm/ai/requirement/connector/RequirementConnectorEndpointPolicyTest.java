@@ -4,6 +4,7 @@ import io.forgetdm.common.ApiException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 
 import java.net.InetAddress;
 import java.net.URI;
@@ -15,12 +16,24 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 class RequirementConnectorEndpointPolicyTest {
+
+    @Test
+    void systemDnsResolverIsConstructibleBySpring() {
+        try (AnnotationConfigApplicationContext context = new AnnotationConfigApplicationContext()) {
+            context.registerBean(RequirementConnectorProperties.class);
+            context.register(RequirementConnectorDnsResolver.SystemResolver.class);
+            context.refresh();
+
+            assertNotNull(context.getBean(RequirementConnectorDnsResolver.class));
+        }
+    }
 
     @ParameterizedTest
     @ValueSource(strings = {"127.0.0.1", "10.0.0.1", "169.254.169.254", "172.16.1.1",
