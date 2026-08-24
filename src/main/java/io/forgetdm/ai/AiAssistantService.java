@@ -6,6 +6,7 @@ import io.forgetdm.audit.AuditService;
 import io.forgetdm.common.ApiException;
 import org.springframework.stereotype.Service;
 
+import java.net.URI;
 import java.util.*;
 
 /**
@@ -88,6 +89,64 @@ public class AiAssistantService {
         messages.add(Map.of("role", "user", "content", user));
         JsonNode msg = llm.chat(provider, model, messages, null, schema);
         return msg.path("content").asText("");
+    }
+
+    /**
+     * Exact, local-only model selection for sensitive requirement snapshots. Unlike the general
+     * assistant resolver this method never falls back from an unknown client-supplied provider id
+     * and never accepts an arbitrary model override.
+     */
+    public Optional<PrivateModelSelection> privateModelSelection(String providerId, String requestedModel) {
+        Map<String, AiProperties.Provider> providers = props.effectiveProviders();
+        String exactId = providerId == null || providerId.isBlank()
+                ? props.resolveDefaultId(providers) : providerId.trim();
+        if (exactId == null) return Optional.empty();
+        AiProperties.Provider provider = providers.get(exactId);
+        if (provider == null || !provider.configured() || !provider.isLocal()
+                || !literalPrivateEndpoint(provider.getBaseUrl())) return Optional.empty();
+        LlmClient.ModelRuntime runtime = llm.runtime(provider);
+        if (!runtime.reachable() || runtime.autoSelected() || runtime.model() == null || runtime.model().isBlank()
+                || !runtime.model().equals(provider.getModel())) return Optional.empty();
+        if (requestedModel != null && !requestedModel.isBlank()
+                && !requestedModel.trim().equals(runtime.model())) return Optional.empty();
+        return Optional.of(new PrivateModelSelection(exactId, runtime.model()));
+    }
+
+    public String completeStructuredPrivate(String system, String user, String providerId,
+                                            String requestedModel, JsonNode schema) {
+        PrivateModelSelection selection = privateModelSelection(providerId, requestedModel)
+                .orElseThrow(() -> ApiException.bad(
+                        "The selected private model is unavailable; requirement content was not sent to another provider"));
+        AiProperties.Provider provider = props.effectiveProviders().get(selection.providerId());
+        List<Object> messages = new ArrayList<>();
+        messages.add(Map.of("role", "system", "content", system));
+        messages.add(Map.of("role", "user", "content", user));
+        JsonNode msg = llm.chat(provider, selection.modelName(), messages, null, schema);
+        return msg.path("content").asText("");
+    }
+
+    public record PrivateModelSelection(String providerId, String modelName) {}
+
+    /** Requirement snapshots only use literal loopback/RFC1918/ULA endpoints; no DNS is resolved here. */
+    private static boolean literalPrivateEndpoint(String rawUrl) {
+        try {
+            URI uri = URI.create(rawUrl);
+            if (!Set.of("http", "https").contains(String.valueOf(uri.getScheme()).toLowerCase(Locale.ROOT))
+                    || uri.getUserInfo() != null || uri.getQuery() != null || uri.getFragment() != null) return false;
+            String host = uri.getHost();
+            if (host == null) return false;
+            host = host.toLowerCase(Locale.ROOT);
+            if ("localhost".equals(host)) return true;
+            String ipv6 = host.replace("[", "").replace("]", "");
+            if (ipv6.contains(":") && ipv6.matches("[0-9a-f:]+")
+                    && ("::1".equals(ipv6) || ipv6.startsWith("fc") || ipv6.startsWith("fd"))) return true;
+            if (!host.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")) return false;
+            String[] parts = host.split("\\.");
+            int a = Integer.parseInt(parts[0]); int b = Integer.parseInt(parts[1]);
+            for (String part : parts) if (Integer.parseInt(part) > 255) return false;
+            return a == 10 || a == 127 || (a == 172 && b >= 16 && b <= 31)
+                    || (a == 192 && b == 168);
+        } catch (Exception ignored) { return false; }
     }
 
     /** Whether any AI provider is configured (the agent needs one). */

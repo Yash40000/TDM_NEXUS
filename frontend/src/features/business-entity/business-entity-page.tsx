@@ -9,6 +9,7 @@ import {
   IconMinimize, IconRocket, IconShieldCheck, IconTable, IconX
 } from '@tabler/icons-react';
 import { useQueryClient } from '@tanstack/react-query';
+import Link from 'next/link';
 
 import { ErrorBoundary } from '@/components/error-boundary';
 import { useConfirm } from '@/components/confirm';
@@ -287,6 +288,17 @@ export function BusinessEntityPage() {
                           </Text>
                         </div>
                         <Group gap="xs" wrap="nowrap">
+                          {detail.entity.id ? (
+                            <Button
+                              component={Link}
+                              href={`/entity-architecture?entityId=${detail.entity.id}`}
+                              size="xs"
+                              variant="default"
+                              leftSection={<IconTable size={15} />}
+                            >
+                              Open in Entity Architecture
+                            </Button>
+                          ) : null}
                           <Button size="xs" variant="light" rightSection={<IconArrowRight size={15} />} onClick={() => openWorkspace(activeTab || 'model')}>
                             Open workspace
                           </Button>

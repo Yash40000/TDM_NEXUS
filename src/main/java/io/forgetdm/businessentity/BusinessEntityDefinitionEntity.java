@@ -19,6 +19,15 @@ public class BusinessEntityDefinitionEntity {
     @Column(name = "root_table") private String rootTable;
     @Column(name = "business_key_columns", columnDefinition = "text") private String businessKeyColumns;
     @Column(nullable = false) private String status = "ACTIVE";
+    @Column(name = "architecture_json", columnDefinition = "text") private String architectureJson;
+    @Column(name = "architecture_graph_json", columnDefinition = "text") private String architectureGraphJson;
+    @Column(name = "architecture_layout_json", columnDefinition = "text") private String architectureLayoutJson;
+    @Column(name = "architecture_expanded_json", columnDefinition = "text") private String architectureExpandedJson;
+    @Column(name = "architecture_plan_mode") private String architecturePlanMode;
+    @Column(name = "root_application_id") private String rootApplicationId;
+    @Column(name = "current_version_no", nullable = false) private int currentVersionNo;
+    @Column(name = "published_version_no") private Integer publishedVersionNo;
+    @Column(name = "published_at") private Instant publishedAt;
     @Column(name = "created_at") private Instant createdAt = Instant.now();
     @Column(name = "updated_at") private Instant updatedAt = Instant.now();
 
@@ -47,6 +56,24 @@ public class BusinessEntityDefinitionEntity {
     public void setBusinessKeyColumns(String v) { businessKeyColumns = v; }
     public String getStatus() { return status; }
     public void setStatus(String v) { status = v; }
+    public String getArchitectureJson() { return architectureJson; }
+    public void setArchitectureJson(String v) { architectureJson = v; }
+    public String getArchitectureGraphJson() { return architectureGraphJson; }
+    public void setArchitectureGraphJson(String v) { architectureGraphJson = v; }
+    public String getArchitectureLayoutJson() { return architectureLayoutJson; }
+    public void setArchitectureLayoutJson(String v) { architectureLayoutJson = v; }
+    public String getArchitectureExpandedJson() { return architectureExpandedJson; }
+    public void setArchitectureExpandedJson(String v) { architectureExpandedJson = v; }
+    public String getArchitecturePlanMode() { return architecturePlanMode; }
+    public void setArchitecturePlanMode(String v) { architecturePlanMode = v; }
+    public String getRootApplicationId() { return rootApplicationId; }
+    public void setRootApplicationId(String v) { rootApplicationId = v; }
+    public int getCurrentVersionNo() { return currentVersionNo; }
+    public void setCurrentVersionNo(int v) { currentVersionNo = v; }
+    public Integer getPublishedVersionNo() { return publishedVersionNo; }
+    public void setPublishedVersionNo(Integer v) { publishedVersionNo = v; }
+    public Instant getPublishedAt() { return publishedAt; }
+    public void setPublishedAt(Instant v) { publishedAt = v; }
     public Instant getCreatedAt() { return createdAt; }
     public void setCreatedAt(Instant v) { createdAt = v; }
     public Instant getUpdatedAt() { return updatedAt; }

@@ -1,7 +1,11 @@
 package io.forgetdm.core.mask;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.forgetdm.core.temenos.TemenosCodec;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
@@ -19,6 +23,8 @@ import javax.xml.transform.dom.DOMSource;
 import javax.xml.transform.stream.StreamResult;
 import java.io.StringReader;
 import java.io.StringWriter;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -27,7 +33,7 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
 
-/** Applies semantic masking rules to leaves embedded in Temenos dynamic arrays or XML columns. */
+/** Applies semantic masking rules to leaves embedded in Temenos, XML, or JSON columns. */
 public final class StructuredMaskingCodec {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final Map<String, Config> CACHE = new ConcurrentHashMap<>();
@@ -72,7 +78,192 @@ public final class StructuredMaskingCodec {
             if (!value.stripLeading().startsWith("<")) return maskUnstructuredScalar(engine, config, value, context);
             return maskXml(engine, config, value, context);
         }
+        if ("JSON".equals(format) || "JSONB".equals(format)) {
+            return maskJson(engine, config, value, context);
+        }
         return maskTemenos(engine, config, value, context);
+    }
+
+    private static String maskJson(MaskingEngine engine, Config config, String value, MaskContext context) {
+        JsonNode root;
+        try {
+            root = JSON.readTree(value);
+        } catch (JsonProcessingException e) {
+            String leading = value.stripLeading();
+            if (!leading.startsWith("{") && !leading.startsWith("[") && !leading.startsWith("\"")) {
+                return maskUnstructuredScalar(engine, config, value, context);
+            }
+            throw new IllegalArgumentException("Structured JSON masking failed: " + e.getOriginalMessage(), e);
+        }
+        if (root == null) return value;
+        for (RuleSpec rule : config.rules()) {
+            root = maskJsonNode(engine, rule, root, jsonSelectorTokens(rule.selector()), 0, context);
+        }
+        try {
+            return JSON.writeValueAsString(root);
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException("Structured JSON masking could not preserve the document", e);
+        }
+    }
+
+    private static JsonNode maskJsonNode(MaskingEngine engine, RuleSpec rule, JsonNode node,
+                                         List<String> tokens, int offset, MaskContext context) {
+        if (node == null || node.isMissingNode()) return node;
+        if (offset == tokens.size()) {
+            if (node.isContainerNode() || node.isNull()) return node;
+            return jsonScalar(apply(engine, rule, node.asText(), context), node);
+        }
+        String token = tokens.get(offset);
+        if (node instanceof ObjectNode object) {
+            if ("*".equals(token)) {
+                List<String> fields = new ArrayList<>();
+                object.fieldNames().forEachRemaining(fields::add);
+                for (String field : fields) {
+                    object.set(field, maskJsonNode(engine, rule, object.get(field), tokens, offset + 1, context));
+                }
+            } else if (object.has(token)) {
+                object.set(token, maskJsonNode(engine, rule, object.get(token), tokens, offset + 1, context));
+            }
+            return object;
+        }
+        if (node instanceof ArrayNode array) {
+            if ("*".equals(token)) {
+                for (int i = 0; i < array.size(); i++) {
+                    array.set(i, maskJsonNode(engine, rule, array.get(i), tokens, offset + 1, context));
+                }
+                return array;
+            }
+            int index = arrayIndex(token);
+            if (index >= 0 && index < array.size()) {
+                array.set(index, maskJsonNode(engine, rule, array.get(index), tokens, offset + 1, context));
+            }
+        }
+        return node;
+    }
+
+    private static JsonNode jsonScalar(String masked, JsonNode original) {
+        if (masked == null) return JsonNodeFactory.instance.nullNode();
+        String value = masked.trim();
+        try {
+            if (original.isIntegralNumber()) {
+                return JsonNodeFactory.instance.numberNode(new BigInteger(value));
+            }
+            if (original.isFloatingPointNumber()) {
+                return JsonNodeFactory.instance.numberNode(new BigDecimal(value));
+            }
+            if (original.isBoolean() && ("true".equalsIgnoreCase(value) || "false".equalsIgnoreCase(value))) {
+                return JsonNodeFactory.instance.booleanNode(Boolean.parseBoolean(value));
+            }
+        } catch (NumberFormatException ignored) {
+            // A masking function can intentionally change a scalar's representation. Preserve the
+            // original JSON type when compatible and use a JSON string when it is not.
+        }
+        return JsonNodeFactory.instance.textNode(masked);
+    }
+
+    /**
+     * Convert JSONPath (`$.party.name`, `$['party'].phones[*]`), JSON Pointer
+     * (`/party/phones/0`) or dotted (`party.phones[0]`) selectors to traversal tokens.
+     */
+    private static List<String> jsonSelectorTokens(String selector) {
+        if (selector == null || selector.isBlank()) throw new IllegalArgumentException("JSON selector is empty");
+        String value = selector.trim();
+        if (value.startsWith("/")) return jsonPointerTokens(value);
+        int offset = value.startsWith("$") ? 1 : 0;
+        if (offset == value.length()) return List.of();
+        List<String> tokens = new ArrayList<>();
+        while (offset < value.length()) {
+            char current = value.charAt(offset);
+            if (current == '.') {
+                offset++;
+                if (offset >= value.length() || value.charAt(offset) == '.') invalidJsonSelector(selector);
+                continue;
+            }
+            if (current == '[') {
+                int close = closingBracket(value, offset, selector);
+                String token = bracketToken(value.substring(offset + 1, close).trim(), selector);
+                tokens.add(token);
+                offset = close + 1;
+                continue;
+            }
+            int end = offset;
+            while (end < value.length() && value.charAt(end) != '.' && value.charAt(end) != '[') end++;
+            String token = value.substring(offset, end).trim();
+            if (token.isEmpty()) invalidJsonSelector(selector);
+            tokens.add(token);
+            offset = end;
+        }
+        return List.copyOf(tokens);
+    }
+
+    private static List<String> jsonPointerTokens(String selector) {
+        String[] raw = selector.substring(1).split("/", -1);
+        List<String> tokens = new ArrayList<>(raw.length);
+        for (String token : raw) tokens.add(unescapePointer(token, selector));
+        return List.copyOf(tokens);
+    }
+
+    private static String unescapePointer(String token, String selector) {
+        StringBuilder out = new StringBuilder(token.length());
+        for (int i = 0; i < token.length(); i++) {
+            char ch = token.charAt(i);
+            if (ch != '~') {
+                out.append(ch);
+                continue;
+            }
+            if (i + 1 >= token.length()) invalidJsonSelector(selector);
+            char escaped = token.charAt(++i);
+            if (escaped == '0') out.append('~');
+            else if (escaped == '1') out.append('/');
+            else invalidJsonSelector(selector);
+        }
+        return out.toString();
+    }
+
+    private static int closingBracket(String value, int open, String selector) {
+        char quote = 0;
+        boolean escaped = false;
+        for (int i = open + 1; i < value.length(); i++) {
+            char ch = value.charAt(i);
+            if (escaped) { escaped = false; continue; }
+            if (ch == '\\') { escaped = true; continue; }
+            if (quote != 0) {
+                if (ch == quote) quote = 0;
+                continue;
+            }
+            if (ch == '\'' || ch == '"') { quote = ch; continue; }
+            if (ch == ']') return i;
+        }
+        invalidJsonSelector(selector);
+        return -1;
+    }
+
+    private static String bracketToken(String raw, String selector) {
+        if (raw.isEmpty()) invalidJsonSelector(selector);
+        if ((raw.startsWith("\"") && raw.endsWith("\""))
+                || (raw.startsWith("'") && raw.endsWith("'"))) {
+            if (raw.length() < 2) invalidJsonSelector(selector);
+            if (raw.charAt(0) == '"') {
+                try {
+                    return JSON.readValue(raw, String.class);
+                } catch (JsonProcessingException e) {
+                    throw new IllegalArgumentException("Invalid JSON selector " + selector, e);
+                }
+            }
+            return raw.substring(1, raw.length() - 1).replace("\\'", "'").replace("\\\\", "\\");
+        }
+        if (raw.indexOf('"') >= 0 || raw.indexOf('\'') >= 0) invalidJsonSelector(selector);
+        return raw;
+    }
+
+    private static int arrayIndex(String token) {
+        if (!token.matches("0|[1-9]\\d*")) return -1;
+        try { return Integer.parseInt(token); }
+        catch (NumberFormatException ignored) { return -1; }
+    }
+
+    private static void invalidJsonSelector(String selector) {
+        throw new IllegalArgumentException("Invalid JSON selector " + selector);
     }
 
     private static String maskTemenos(MaskingEngine engine, Config config, String value, MaskContext context) {

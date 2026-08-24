@@ -10,6 +10,7 @@ import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -26,6 +27,26 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class Rbac001RoutePermissionMatrixTest {
+
+    @Test
+    void encodedBackslashAndDotApiPathsAreRejectedBeforePermissionFallback() {
+        assertFalse(AccessControlFilter.unsafeApiPath(
+                "/api/agent/requirements/%63onnectors/validate"));
+        assertEquals("/api/agent/requirements/connectors/validate",
+                AccessControlFilter.authorizationPath("/api/agent/requirements/%63onnectors/validate"));
+        assertEquals("/api/agent/requirements/connectors/validate",
+                AccessControlFilter.authorizationPath("/%61pi/agent/requirements/connectors/validate"));
+        assertTrue(AccessControlFilter.unsafeApiPath(
+                "/api/agent/requirements/connectors%5cvalidate"));
+        assertTrue(AccessControlFilter.unsafeApiPath(
+                "/api/agent/requirements/../requirements/connectors"));
+        assertFalse(AccessControlFilter.unsafeApiPath(
+                "/api/agent/requirements/connectors/validate"));
+        assertFalse(AccessControlFilter.unsafeApiPath("/api/datasources/table%20name"));
+        assertTrue(AccessControlFilter.unsafeApiPath("/api/agent/requirements/%2563onnectors"));
+        assertTrue(AccessControlFilter.unsafeApiPath("/api/agent//requirements/connectors"));
+        assertTrue(AccessControlFilter.unsafeApiPath("//api/agent/requirements/connectors"));
+    }
 
     private static final Set<String> KNOWN_PERMISSIONS = Set.of(
             "admin.all", "security.admin", "dashboard.read",
@@ -127,6 +148,135 @@ class Rbac001RoutePermissionMatrixTest {
         assertEquals(EXPECTED_ROLE_PERMISSIONS, actual, "built-in role permissions are a versioned RBAC contract");
     }
 
+    @Test
+    void releaseSamplesRequireBothProvisionReadAndQueryRun() throws Exception {
+        String path = "/api/business-entities/execution-plans/42/samples";
+
+        Result allowed = execute("GET", path, Set.of("provision.read", "query.run"));
+        assertEquals(1, allowed.chainCalls());
+        assertEquals(200, allowed.response().getStatus());
+
+        Result missingQuery = execute("GET", path, Set.of("provision.read"));
+        assertEquals(0, missingQuery.chainCalls());
+        assertEquals(403, missingQuery.response().getStatus());
+        assertTrue(missingQuery.response().getContentAsString().contains("query.run"));
+
+        Result missingProvision = execute("GET", path, Set.of("query.run"));
+        assertEquals(0, missingProvision.chainCalls());
+        assertEquals(403, missingProvision.response().getStatus());
+        assertTrue(missingProvision.response().getContentAsString().contains("provision.read"));
+
+        Result admin = execute("GET", path, Set.of("admin.all"));
+        assertEquals(1, admin.chainCalls());
+        assertEquals(200, admin.response().getStatus());
+    }
+
+    @Test
+    void releaseSamplesWithMatrixParametersKeepBothPermissions() throws Exception {
+        String path = "/api/business-entities/execution-plans/42/samples;x=1";
+
+        Result allowed = execute("GET", path, Set.of("provision.read", "query.run"));
+        assertEquals(1, allowed.chainCalls());
+
+        Result missingQuery = execute("GET", path, Set.of("provision.read"));
+        assertEquals(0, missingQuery.chainCalls());
+        assertEquals(403, missingQuery.response().getStatus());
+        assertTrue(missingQuery.response().getContentAsString().contains("query.run"));
+
+        Result missingProvision = execute("GET", path, Set.of("query.run"));
+        assertEquals(0, missingProvision.chainCalls());
+        assertEquals(403, missingProvision.response().getStatus());
+        assertTrue(missingProvision.response().getContentAsString().contains("provision.read"));
+    }
+
+    @Test
+    void executionLogsRequireProvisionReadWithoutQueryRun() throws Exception {
+        for (String path : List.of(
+                "/api/business-entities/execution-plans/42/logs",
+                "/api/business-entities/execution-plans/42/logs;x=1")) {
+            Result allowed = execute("GET", path, Set.of("provision.read"));
+            assertEquals(1, allowed.chainCalls(), "provision.read should allow sanitized execution logs");
+            assertEquals(200, allowed.response().getStatus());
+
+            Result queryOnly = execute("GET", path, Set.of("query.run"));
+            assertEquals(0, queryOnly.chainCalls(), "query.run alone must not expose execution logs");
+            assertEquals(403, queryOnly.response().getStatus());
+            assertTrue(queryOnly.response().getContentAsString().contains("provision.read"));
+
+            Result datascopeOnly = execute("GET", path, Set.of("datascope.read"));
+            assertEquals(0, datascopeOnly.chainCalls(), "the broader Business Entity read permission is insufficient");
+            assertEquals(403, datascopeOnly.response().getStatus());
+            assertTrue(datascopeOnly.response().getContentAsString().contains("provision.read"));
+
+            Result admin = execute("GET", path, Set.of("admin.all"));
+            assertEquals(1, admin.chainCalls());
+            assertEquals(200, admin.response().getStatus());
+        }
+    }
+
+    @Test
+    void executionArtifactMetadataRequiresProvisionReadWithoutRowDataPermission() throws Exception {
+        for (String path : List.of(
+                "/api/business-entities/execution-plans/42/artifacts",
+                "/api/business-entities/execution-plans/42/artifacts;x=1")) {
+            Result allowed = execute("GET", path, Set.of("provision.read"));
+            assertEquals(1, allowed.chainCalls(), "artifact metadata should be visible to run monitors");
+            assertEquals(200, allowed.response().getStatus());
+
+            Result queryOnly = execute("GET", path, Set.of("query.run"));
+            assertEquals(0, queryOnly.chainCalls());
+            assertEquals(403, queryOnly.response().getStatus());
+            assertTrue(queryOnly.response().getContentAsString().contains("provision.read"));
+
+            Result admin = execute("GET", path, Set.of("admin.all"));
+            assertEquals(1, admin.chainCalls());
+            assertEquals(200, admin.response().getStatus());
+        }
+    }
+
+    @Test
+    void requirementDecisionsRequireAssistantUseAndProvisionApprove() throws Exception {
+        for (String path : List.of(
+                "/api/agent/requirements/42/approve",
+                "/api/agent/requirements/42/reject")) {
+            Result allowed = execute("POST", path, Set.of("assistant.use", "provision.approve"));
+            assertEquals(1, allowed.chainCalls());
+
+            Result approverOnly = execute("POST", path, Set.of("provision.approve"));
+            assertEquals(0, approverOnly.chainCalls());
+            assertTrue(approverOnly.response().getContentAsString().contains("assistant.use"));
+
+            Result assistantOnly = execute("POST", path, Set.of("assistant.use"));
+            assertEquals(0, assistantOnly.chainCalls());
+            assertTrue(assistantOnly.response().getContentAsString().contains("provision.approve"));
+        }
+    }
+
+    @Test
+    void executionArtifactDownloadRequiresBothProvisionReadAndQueryRun() throws Exception {
+        for (String path : List.of(
+                "/api/business-entities/execution-plans/42/artifacts/7/download",
+                "/api/business-entities/execution-plans/42/artifacts/7/download;x=1")) {
+            Result allowed = execute("GET", path, Set.of("provision.read", "query.run"));
+            assertEquals(1, allowed.chainCalls());
+            assertEquals(200, allowed.response().getStatus());
+
+            Result metadataOnly = execute("GET", path, Set.of("provision.read"));
+            assertEquals(0, metadataOnly.chainCalls(), "metadata readers must not receive output rows");
+            assertEquals(403, metadataOnly.response().getStatus());
+            assertTrue(metadataOnly.response().getContentAsString().contains("query.run"));
+
+            Result queryOnly = execute("GET", path, Set.of("query.run"));
+            assertEquals(0, queryOnly.chainCalls());
+            assertEquals(403, queryOnly.response().getStatus());
+            assertTrue(queryOnly.response().getContentAsString().contains("provision.read"));
+
+            Result admin = execute("GET", path, Set.of("admin.all"));
+            assertEquals(1, admin.chainCalls());
+            assertEquals(200, admin.response().getStatus());
+        }
+    }
+
     private static Stream<Arguments> protectedRoutes() {
         return Stream.of(
                 route("GET", "/api/security/users", "security.admin"),
@@ -175,8 +325,15 @@ class Rbac001RoutePermissionMatrixTest {
                 route("POST", "/api/datasets/42/drift/accept", "provision.approve"),
                 route("GET", "/api/datascope/blueprints", "datascope.read"),
                 route("POST", "/api/datascope/blueprints", "datascope.manage"),
+                route("GET", "/api/entity-architectures", "datascope.read"),
+                route("POST", "/api/entity-architectures", "datascope.manage"),
                 route("GET", "/api/business-entities", "datascope.read"),
                 route("POST", "/api/business-entities", "datascope.manage"),
+                route("GET", "/api/business-entities/execution-plans/42", "datascope.read"),
+                route("GET", "/api/business-entities/execution-plans/42/status", "datascope.read"),
+                route("POST", "/api/business-entities/execution-plans/42/launch", "datascope.manage"),
+                route("GET", "/api/business-entities/execution-plans/42/logs", "provision.read"),
+                route("GET", "/api/business-entities/execution-plans/42/artifacts", "provision.read"),
                 route("POST", "/api/business-entities/1/governance-requests/2/approve", "provision.approve"),
                 route("POST", "/api/subset/preview", "datascope.manage"),
                 route("GET", "/api/jobs", "provision.read"),
@@ -231,6 +388,24 @@ class Rbac001RoutePermissionMatrixTest {
                 route("GET", "/api/mainframe/copybooks", "mainframe.read"),
                 route("POST", "/api/copybook/parse", "mainframe.manage"),
                 route("POST", "/api/mainframe/jobs", "mainframe.manage"),
+                route("GET", "/api/agent/requirements", "assistant.use"),
+                route("POST", "/api/agent/requirements", "assistant.use"),
+                route("GET", "/api/agent/requirements/42", "assistant.use"),
+                route("POST", "/api/agent/requirements/42/analyze", "assistant.use"),
+                route("POST", "/api/agent/requirements/42/clarify", "assistant.use"),
+                route("POST", "/api/agent/requirements/42/feedback", "assistant.use"),
+                route("GET", "/api/agent/requirements/connectors/catalog", "assistant.use"),
+                route("GET", "/api/agent/requirements/connectors", "assistant.use"),
+                route("POST", "/api/agent/requirements/connectors/42/preview", "assistant.use"),
+                route("POST", "/api/agent/requirements/connectors/normalized/preview", "assistant.use"),
+                route("POST", "/api/agent/requirements/connectors/import", "assistant.use"),
+                route("POST", "/api/agent/requirements/connectors/validate", "assistant.manage"),
+                route("POST", "/api/agent/requirements/connectors", "assistant.manage"),
+                route("PUT", "/api/agent/requirements/connectors/42", "assistant.manage"),
+                route("POST", "/api/agent/requirements/connectors/42/disable", "assistant.manage"),
+                route("GET", "/api/agent/requirements/learning-candidates", "assistant.manage"),
+                route("POST", "/api/agent/requirements/learning-candidates/42/promote", "assistant.manage"),
+                route("POST", "/api/agent/requirements/learning-candidates/42/reject", "assistant.manage"),
                 route("GET", "/api/agent/data-store/catalog", "assistant.use"),
                 route("POST", "/api/agent/data-store/sync", "assistant.manage"),
                 route("POST", "/api/agent/runs/42/approve-plan", "provision.approve"),

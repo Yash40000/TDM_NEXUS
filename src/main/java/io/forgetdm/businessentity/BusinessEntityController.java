@@ -1,8 +1,13 @@
 package io.forgetdm.businessentity;
 
 import jakarta.transaction.Transactional;
+import org.springframework.http.CacheControl;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 import java.util.List;
 import java.util.Map;
@@ -14,6 +19,7 @@ public class BusinessEntityController {
     private final BusinessEntitySnapshotService snapshots;
     private final BusinessEntityReservationService reservations;
     private final BusinessEntityEnterpriseService enterprise;
+    private final BusinessEntityReleasePreviewService releasePreview;
     private final BusinessEntityFlowService flows;
     private final BusinessEntityIdentityService identities;
     private final BusinessEntitySyncService sync;
@@ -23,6 +29,7 @@ public class BusinessEntityController {
                                     BusinessEntitySnapshotService snapshots,
                                     BusinessEntityReservationService reservations,
                                     BusinessEntityEnterpriseService enterprise,
+                                    BusinessEntityReleasePreviewService releasePreview,
                                     BusinessEntityFlowService flows,
                                     BusinessEntityIdentityService identities,
                                     BusinessEntitySyncService sync,
@@ -31,6 +38,7 @@ public class BusinessEntityController {
         this.snapshots = snapshots;
         this.reservations = reservations;
         this.enterprise = enterprise;
+        this.releasePreview = releasePreview;
         this.flows = flows;
         this.identities = identities;
         this.sync = sync;
@@ -356,15 +364,81 @@ public class BusinessEntityController {
         return enterprise.executionStatus(planId);
     }
 
+    @GetMapping("/execution-plans/{planId}/logs")
+    public ResponseEntity<java.util.Map<String, Object>> executionLogs(
+            @PathVariable Long planId,
+            @RequestParam(required = false) Long afterId,
+            @RequestParam(required = false) Long beforeId,
+            @RequestParam(required = false) Integer limit,
+            @RequestParam(required = false) String scope,
+            @RequestParam(required = false) String applicationSlice,
+            @RequestParam(required = false) String table,
+            @RequestParam(required = false) String engine,
+            @RequestParam(required = false) String level,
+            @RequestParam(required = false) String status,
+            @RequestParam(required = false) String q,
+            @RequestParam(required = false) String from,
+            @RequestParam(required = false) String to) {
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .body(enterprise.executionLogs(planId, new BusinessEntityExecutionLogService.Filter(
+                        afterId, beforeId, limit, scope, applicationSlice, table, engine, level, status, q, from, to)));
+    }
+
+    @GetMapping("/execution-plans/{planId}/artifacts")
+    public ResponseEntity<java.util.Map<String, Object>> executionArtifacts(@PathVariable Long planId) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(enterprise.executionArtifacts(planId));
+    }
+
+    @GetMapping("/execution-plans/{planId}/artifacts/{artifactId}/download")
+    public ResponseEntity<StreamingResponseBody> downloadExecutionArtifact(
+            @PathVariable Long planId, @PathVariable Long artifactId) {
+        BusinessEntityExecutionOutputService.Download file =
+                enterprise.downloadExecutionArtifact(planId, artifactId);
+        StreamingResponseBody body = output -> {
+            try (var input = file.stream()) { input.transferTo(output); }
+        };
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .header("X-Content-Type-Options", "nosniff")
+                .header(HttpHeaders.CONTENT_DISPOSITION,
+                        "attachment; filename=\"" + file.filename().replace("\"", "") + "\"")
+                .contentLength(file.sizeBytes())
+                .contentType(MediaType.parseMediaType(file.contentType()))
+                .body(body);
+    }
+
+    @GetMapping("/execution-plans/{planId}/samples")
+    public ResponseEntity<java.util.Map<String, Object>> executionSamples(
+            @PathVariable Long planId,
+            @RequestParam(required = false) Integer limit) {
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .body(releasePreview.samples(planId, limit));
+    }
+
+    @PostMapping("/execution-plans/{planId}/retry")
+    public java.util.Map<String, Object> retryExecution(
+            @PathVariable Long planId,
+            @RequestBody(required = false) BusinessEntityEnterpriseService.RetryRequest body) {
+        return enterprise.retryExecution(planId, body);
+    }
+
     @PostMapping("/execution-plans/{planId}/reconcile")
     public java.util.Map<String, Object> reconcileExecution(@PathVariable Long planId) {
         return enterprise.reconcileExecution(planId);
     }
 
     @PostMapping("/execution-plans/{planId}/certify")
-    public java.util.Map<String, Object> certifyExecution(@PathVariable Long planId) {
+    public java.util.Map<String, Object> certifyExecution(
+            @PathVariable Long planId,
+            @RequestBody(required = false) CertificationReviewRequest body) {
+        releasePreview.assertCertificationReview(planId, body == null ? null : body.reviewToken());
         return enterprise.certifyExecution(planId);
     }
+
+    public record CertificationReviewRequest(String reviewToken) {}
 
     @PostMapping("/{id}/operational-packages")
     public java.util.Map<String, Object> createOperationalPackage(

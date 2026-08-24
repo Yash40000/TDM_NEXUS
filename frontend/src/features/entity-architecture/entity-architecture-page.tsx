@@ -1,16 +1,17 @@
 'use client';
 
-import { useMemo, useState } from 'react';
-import { ActionIcon, Badge, Button, Group, Modal, Stack, Text, TextInput, Tooltip } from '@mantine/core';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ActionIcon, Alert, Badge, Button, Group, Loader, Modal, ScrollArea, Stack, Text, TextInput, Tooltip, UnstyledButton } from '@mantine/core';
 import { useDisclosure, useLocalStorage } from '@mantine/hooks';
 import { notifications } from '@mantine/notifications';
-import { IconEdit, IconGitMerge, IconLink, IconLock, IconPlus, IconRoute, IconShieldSearch, IconTablePlus, IconTrash } from '@tabler/icons-react';
-import { useMutation, useQueries, useQueryClient } from '@tanstack/react-query';
+import { IconEdit, IconFolderOpen, IconGitMerge, IconHistory, IconLink, IconLock, IconPlus, IconRefresh, IconRoute, IconSearch, IconShieldSearch, IconTablePlus, IconTrash } from '@tabler/icons-react';
+import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import Link from 'next/link';
 
-import { apiFetch, apiPost } from '@/lib/api';
+import { useConfirm } from '@/components/confirm';
+import { apiFetch, apiPost, apiPut } from '@/lib/api';
 import { keys } from '@/lib/keys';
-import type { DiscoveryGraph, DiscoveryGraphEdge } from '@/features/pii-discovery/types';
+import type { DiscoveryGraph } from '@/features/pii-discovery/types';
 import { ApplicationDrawer } from './application-drawer';
 import { ArchitectureCanvas } from './architecture-canvas';
 import { CrossLinkDrawer } from './cross-link-drawer';
@@ -21,10 +22,13 @@ import { emptyPlan, TablePlanningWorkspace } from './table-planning-workspace';
 import type {
   ApplicationSlice,
   ArchitectureFieldRule,
+  ArchitectureLayout,
   ArchitectureModelStatus,
-  BusinessEntityMemberRequest,
   CreatedArchitecture,
   CrossDatabaseLink,
+  EntityArchitectureSummary,
+  EntityArchitectureWorkspace,
+  EntityArchitectureVersionSummary,
   EntityTablePlan,
   IdentityAnchor,
   LoadedApplication
@@ -36,6 +40,15 @@ const FIELD_RULE_STORAGE_KEY = 'forgetdm.entity-architecture.field-rules';
 const TABLE_PLAN_STORAGE_KEY = 'forgetdm.entity-architecture.table-plans';
 const MODEL_STATUS_STORAGE_KEY = 'forgetdm.entity-architecture.model-status';
 const MODEL_NAME_STORAGE_KEY = 'forgetdm.entity-architecture.model-name';
+const MODEL_DESCRIPTION_STORAGE_KEY = 'forgetdm.entity-architecture.model-description';
+const MODEL_DOMAIN_STORAGE_KEY = 'forgetdm.entity-architecture.model-domain';
+const ENTITY_ID_STORAGE_KEY = 'forgetdm.entity-architecture.entity-id';
+const ANCHOR_STORAGE_KEY = 'forgetdm.entity-architecture.anchors';
+const LAYOUT_STORAGE_KEY = 'forgetdm.entity-architecture.layout';
+const EXPANDED_STORAGE_KEY = 'forgetdm.entity-architecture.expanded-tables';
+const PLAN_MODE_STORAGE_KEY = 'forgetdm.entity-architecture.plan-mode';
+const DIRTY_STORAGE_KEY = 'forgetdm.entity-architecture.dirty';
+const HISTORY_SELECTION_KEY = 'forgetdmEntityArchitectureSelection';
 
 export function EntityArchitecturePage() {
   const queryClient = useQueryClient();
@@ -45,24 +58,234 @@ export function EntityArchitecturePage() {
   const [tablePlans, setTablePlans] = useLocalStorage<EntityTablePlan[]>({ key: TABLE_PLAN_STORAGE_KEY, defaultValue: [] });
   const [modelStatus, setModelStatus] = useLocalStorage<ArchitectureModelStatus>({ key: MODEL_STATUS_STORAGE_KEY, defaultValue: 'DRAFT' });
   const [modelName, setModelName] = useLocalStorage<string>({ key: MODEL_NAME_STORAGE_KEY, defaultValue: '' });
-  const [anchors, setAnchors] = useState<IdentityAnchor[]>([]);
-  const [entity, setEntity] = useState<CreatedArchitecture['entity'] | null>(null);
+  const [modelDescription, setModelDescription] = useLocalStorage<string>({ key: MODEL_DESCRIPTION_STORAGE_KEY, defaultValue: '' });
+  const [modelDomain, setModelDomain] = useLocalStorage<string>({ key: MODEL_DOMAIN_STORAGE_KEY, defaultValue: '' });
+  const [storedEntityId, setStoredEntityId] = useLocalStorage<number | null>({ key: ENTITY_ID_STORAGE_KEY, defaultValue: null });
+  const [anchors, setAnchors] = useLocalStorage<IdentityAnchor[]>({ key: ANCHOR_STORAGE_KEY, defaultValue: [] });
+  const [layout, setLayout] = useLocalStorage<ArchitectureLayout>({ key: LAYOUT_STORAGE_KEY, defaultValue: { nodes: {}, groups: {} } });
+  const [expandedTableIds, setExpandedTableIds] = useLocalStorage<string[]>({ key: EXPANDED_STORAGE_KEY, defaultValue: [] });
+  const [planMode, setPlanMode] = useLocalStorage<EntityArchitectureWorkspace['planMode']>({ key: PLAN_MODE_STORAGE_KEY, defaultValue: 'PASSTHROUGH' });
+  const [workspaceDirty, setWorkspaceDirty] = useLocalStorage<boolean>({ key: DIRTY_STORAGE_KEY, defaultValue: false });
+  const { confirm, confirmElement } = useConfirm();
   const [editing, setEditing] = useState<ApplicationSlice | null>(null);
   const [focusedFieldTable, setFocusedFieldTable] = useState<{ sliceId: string; table: string } | null>(null);
   const [focusedPlanTable, setFocusedPlanTable] = useState<{ sliceId: string; table: string } | null>(null);
-  const [modelNameDraft, setModelNameDraft] = useState('');
   const [applicationOpened, applicationDrawer] = useDisclosure(false);
   const [crossLinkOpened, crossLinkDrawer] = useDisclosure(false);
   const [mergeOpened, mergeDrawer] = useDisclosure(false);
   const [fieldWorkspaceOpened, fieldWorkspace] = useDisclosure(false);
   const [tablePlanOpened, tablePlanWorkspace] = useDisclosure(false);
-  const [createModelOpened, createModel] = useDisclosure(false);
   const [operationOpened, operationWorkspace] = useDisclosure(false);
-  const readOnly = modelStatus === 'CREATED';
+  const [versionsOpened, versionsModal] = useDisclosure(false);
+  const [entityPickerOpened, entityPicker] = useDisclosure(false);
+  const [entitySearch, setEntitySearch] = useState('');
+  const [openingEntityId, setOpeningEntityId] = useState<number | null>(null);
+  const [loadedEntityId, setLoadedEntityId] = useState<number | null>(null);
+  const pendingHydrationRef = useRef<string | null>(null);
+  const [urlSelection, setUrlSelection] = useState<{
+    resolved: boolean;
+    present: boolean;
+    historyBound: boolean;
+    entityId: number | null;
+    error: string | null;
+  }>({ resolved: false, present: false, historyBound: false, entityId: null, error: null });
+  const entityId = urlSelection.resolved
+    ? (urlSelection.present || urlSelection.historyBound ? urlSelection.entityId : storedEntityId)
+    : null;
+  const localDraftSelected = workspaceDirty && entityId === storedEntityId;
+  const readOnly = ['PUBLISHED', 'CREATED', 'ACTIVE'].includes(String(modelStatus).toUpperCase());
+  const entity: CreatedArchitecture['entity'] | null = entityId && (loadedEntityId === entityId || localDraftSelected)
+    ? { id: entityId, name: modelName, status: modelStatus }
+    : null;
   const totalTables = applications.reduce((count, application) => count + application.tables.length, 0);
 
+  useEffect(() => {
+    const syncUrlSelection = () => {
+      const rawEntityId = new URLSearchParams(window.location.search).get('entityId');
+      if (rawEntityId === null) {
+        const historySelection = readHistorySelection(window.history.state);
+        if (historySelection.found) {
+          setLoadedEntityId((current) => current === historySelection.entityId ? current : null);
+        }
+        setUrlSelection({
+          resolved: true,
+          present: false,
+          historyBound: historySelection.found,
+          entityId: historySelection.entityId,
+          error: null
+        });
+        return;
+      }
+      const parsedEntityId = Number(rawEntityId);
+      if (!Number.isSafeInteger(parsedEntityId) || parsedEntityId <= 0) {
+        setUrlSelection({
+          resolved: true,
+          present: true,
+          historyBound: false,
+          entityId: null,
+          error: `“${rawEntityId}” is not a valid entity application id.`
+        });
+        return;
+      }
+      setLoadedEntityId((current) => current === parsedEntityId ? current : null);
+      setUrlSelection({ resolved: true, present: true, historyBound: false, entityId: parsedEntityId, error: null });
+    };
+
+    syncUrlSelection();
+    window.addEventListener('popstate', syncUrlSelection);
+    return () => window.removeEventListener('popstate', syncUrlSelection);
+  }, []);
+
+  const applyWorkspace = useCallback((workspace: EntityArchitectureWorkspace, fallbackAnchors: IdentityAnchor[] = []) => {
+    const hydratedApplications = (workspace.applications || []).map((application) => ({
+      ...application,
+      dataSourceName: application.dataSourceName || `Source ${application.dataSourceId}`,
+      tables: application.tables || []
+    }));
+    const hydratedRelationships = (workspace.relationships || []).map(normalizeRelationship);
+    const hydratedFieldRules = (workspace.fieldRules || []).map((rule) => ({ ...rule, executionAction: rule.executionAction || inferExecutionAction(rule) }));
+    const hydratedTablePlans = (workspace.tablePlans || []).map((plan) => ({ ...plan, strategy: plan.strategy || 'INHERIT' as const }));
+    const hydratedStatus = normalizeModelStatus(workspace.status);
+    const hydratedLayout = workspace.layout || { nodes: {}, groups: {} };
+    const hydratedExpandedTableIds = workspace.expandedTableIds || [];
+    const hydratedPlanMode = workspace.planMode || 'PASSTHROUGH';
+    const fallbackBySlice = new Map(fallbackAnchors.map((anchor) => [anchor.sliceId, anchor]));
+    if (workspace.root?.sliceId) fallbackBySlice.delete(workspace.root.sliceId);
+    const hydratedAnchors = workspace.root?.sliceId ? [workspace.root, ...fallbackBySlice.values()] : [...fallbackBySlice.values()];
+    setApplications(hydratedApplications);
+    setCrossLinks(hydratedRelationships);
+    setFieldRules(hydratedFieldRules);
+    setTablePlans(hydratedTablePlans);
+    setModelStatus(hydratedStatus);
+    setModelName(workspace.name || '');
+    setModelDescription(workspace.description || '');
+    setModelDomain(workspace.domain || '');
+    setStoredEntityId(workspace.entityId || null);
+    setLoadedEntityId(workspace.entityId || null);
+    setAnchors(hydratedAnchors);
+    setLayout(hydratedLayout);
+    setExpandedTableIds(hydratedExpandedTableIds);
+    setPlanMode(hydratedPlanMode);
+    setWorkspaceDirty(false);
+  }, [setAnchors, setApplications, setCrossLinks, setExpandedTableIds, setFieldRules, setLayout, setModelDescription, setModelDomain, setModelName, setModelStatus, setPlanMode, setStoredEntityId, setTablePlans, setWorkspaceDirty]);
+
+  const clearWorkspace = useCallback(() => {
+    setApplications([]);
+    setCrossLinks([]);
+    setFieldRules([]);
+    setTablePlans([]);
+    setModelStatus('DRAFT');
+    setModelName('');
+    setModelDescription('');
+    setModelDomain('');
+    setStoredEntityId(null);
+    setLoadedEntityId(null);
+    setAnchors([]);
+    setLayout({ nodes: {}, groups: {} });
+    setExpandedTableIds([]);
+    setPlanMode('PASSTHROUGH');
+    setWorkspaceDirty(false);
+  }, [setAnchors, setApplications, setCrossLinks, setExpandedTableIds, setFieldRules, setLayout, setModelDescription, setModelDomain, setModelName, setModelStatus, setPlanMode, setStoredEntityId, setTablePlans, setWorkspaceDirty]);
+
+  const restoreDirtyWorkspaceSelection = useCallback(() => {
+    replaceEntitySelectionUrl(storedEntityId);
+    setLoadedEntityId(storedEntityId);
+    setUrlSelection({
+      resolved: true,
+      present: storedEntityId !== null,
+      historyBound: storedEntityId === null,
+      entityId: storedEntityId,
+      error: null
+    });
+  }, [storedEntityId]);
+
+  const architectureListQuery = useQuery({
+    queryKey: ['entity-architectures', 'summaries'],
+    queryFn: () => apiFetch<EntityArchitectureSummary[]>('/api/entity-architectures'),
+    staleTime: 15_000,
+    retry: false
+  });
+
+  const workspaceQuery = useQuery({
+    queryKey: ['entity-architectures', entityId],
+    enabled: Boolean(entityId),
+    queryFn: () => apiFetch<EntityArchitectureWorkspace>(`/api/entity-architectures/${entityId}`),
+    staleTime: 0,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    retry: false
+  });
+  const versionsQuery = useQuery({
+    queryKey: ['entity-architectures', entityId, 'versions'],
+    enabled: Boolean(entityId && versionsOpened),
+    queryFn: () => apiFetch<EntityArchitectureVersionSummary[]>(`/api/entity-architectures/${entityId}/versions`)
+  });
+
+  useEffect(() => {
+    if (!entityId || !workspaceQuery.data || workspaceQuery.isFetching || workspaceQuery.isError) return;
+    if (workspaceDirty) {
+      if (entityId === storedEntityId) return;
+      const token = `workspace:${entityId}:${workspaceQuery.dataUpdatedAt}`;
+      if (pendingHydrationRef.current === token) return;
+      pendingHydrationRef.current = token;
+      void confirm({
+        title: 'Discard unsaved architecture changes?',
+        message: `Open entity application #${entityId} and discard the unsaved architecture currently restored in this browser?`,
+        okText: 'Discard and open',
+        danger: true
+      }).then((discard) => {
+        if (pendingHydrationRef.current !== token) return;
+        if (discard) applyWorkspace(workspaceQuery.data as EntityArchitectureWorkspace);
+        else restoreDirtyWorkspaceSelection();
+      }).finally(() => {
+        if (pendingHydrationRef.current === token) pendingHydrationRef.current = null;
+      });
+      return;
+    }
+    applyWorkspace(workspaceQuery.data);
+  }, [applyWorkspace, confirm, entityId, restoreDirtyWorkspaceSelection, storedEntityId, workspaceDirty, workspaceQuery.data, workspaceQuery.dataUpdatedAt, workspaceQuery.isError, workspaceQuery.isFetching]);
+
+  useEffect(() => {
+    if (!urlSelection.resolved || urlSelection.error || !urlSelection.historyBound || entityId !== null) return;
+    if (workspaceDirty && storedEntityId === null) return;
+    if (!workspaceDirty) {
+      clearWorkspace();
+      return;
+    }
+    const token = 'workspace:blank';
+    if (pendingHydrationRef.current === token) return;
+    pendingHydrationRef.current = token;
+    void confirm({
+      title: 'Discard unsaved architecture changes?',
+      message: 'Return to a blank Entity Architecture workspace and discard the unsaved changes in this browser?',
+      okText: 'Discard and continue',
+      danger: true
+    }).then((discard) => {
+      if (pendingHydrationRef.current !== token) return;
+      if (discard) clearWorkspace();
+      else restoreDirtyWorkspaceSelection();
+    }).finally(() => {
+      if (pendingHydrationRef.current === token) pendingHydrationRef.current = null;
+    });
+  }, [clearWorkspace, confirm, entityId, restoreDirtyWorkspaceSelection, storedEntityId, urlSelection.error, urlSelection.historyBound, urlSelection.resolved, workspaceDirty]);
+
+  const workspaceReady = !urlSelection.error && (!entityId || loadedEntityId === entityId || localDraftSelected);
+  const workspaceLoading = Boolean(entityId && !workspaceQuery.isError && (!workspaceReady || workspaceQuery.isPending));
+  const canvasApplications = workspaceReady ? applications : [];
+
+  const filteredArchitectures = useMemo(() => {
+    const query = normalize(entitySearch);
+    if (!query) return architectureListQuery.data || [];
+    return (architectureListQuery.data || []).filter((architecture) => [
+      architecture.name,
+      architecture.domain,
+      architecture.status,
+      architecture.entityId
+    ].some((value) => normalize(String(value || '')).includes(query)));
+  }, [architectureListQuery.data, entitySearch]);
+
   const graphQueries = useQueries({
-    queries: applications.map((application) => ({
+    queries: canvasApplications.map((application) => ({
       queryKey: keys.discovery.graph(application.dataSourceId, application.schema, ''),
       queryFn: () => apiFetch<DiscoveryGraph>(
         `/api/discovery/graph/${application.dataSourceId}?schema=${encodeURIComponent(application.schema)}`
@@ -74,13 +297,13 @@ export function EntityArchitecturePage() {
     .map((query) => `${query.dataUpdatedAt}:${query.errorUpdatedAt}:${query.fetchStatus}`)
     .join('|');
   const loadedApplications = useMemo<LoadedApplication[]>(
-    () => applications.map((application, index) => ({
+    () => canvasApplications.map((application, index) => ({
       ...application,
       graph: graphQueries[index]?.data,
       graphLoading: graphQueries[index]?.isPending,
       graphError: graphQueries[index]?.error instanceof Error ? graphQueries[index].error.message : null
     })),
-    [applications, graphVersion]
+    [canvasApplications, graphVersion]
   );
 
   const createEntity = useMutation({
@@ -88,27 +311,98 @@ export function EntityArchitecturePage() {
       const primary = loadedApplications.find((application) => application.id === draft.primarySliceId);
       const primaryAnchor = draft.anchors.find((anchor) => anchor.sliceId === draft.primarySliceId);
       if (!primary || !primaryAnchor) throw new Error('Primary application identity is incomplete');
-      return apiPost<CreatedArchitecture>('/api/business-entities/architecture', {
+      return apiPost<EntityArchitectureWorkspace>('/api/entity-architectures', buildWorkspace({
         name: draft.name,
         description: draft.description || null,
         domain: draft.domain || null,
-        rootTable: primaryAnchor.table,
-        businessKeyColumns: primaryAnchor.column,
-        members: buildMembers(loadedApplications, draft, crossLinks, fieldRules, tablePlans)
-      });
+        applications,
+        relationships: materializeRelationships(loadedApplications, crossLinks, tablePlans),
+        fieldRules,
+        tablePlans,
+        root: primaryAnchor,
+        layout,
+        expandedTableIds,
+        planMode
+      }));
     },
     onSuccess: (created, draft) => {
+      if (created.entityId) {
+        commitEntitySelectionUrl(entityId, created.entityId);
+        setUrlSelection({ resolved: true, present: true, historyBound: false, entityId: created.entityId, error: null });
+      }
       setAnchors(draft.anchors);
-      setEntity(created.entity || null);
+      queryClient.setQueryData(['entity-architectures', created.entityId], created);
+      applyWorkspace(created, draft.anchors);
       mergeDrawer.close();
+      void queryClient.invalidateQueries({ queryKey: ['entity-architectures', 'summaries'] });
       queryClient.invalidateQueries({ queryKey: keys.businessEntity.all });
-      notifications.show({ color: 'green', title: 'Business entity created', message: `${draft.name} now links ${applications.length} applications.` });
+      notifications.show({ color: 'green', title: 'Entity application draft created', message: `${draft.name} now links ${applications.length} application${applications.length === 1 ? '' : 's'} and can be reviewed before publishing.` });
     },
     onError: (error) => notifications.show({ color: 'red', title: 'Could not create entity', message: error instanceof Error ? error.message : 'Unexpected error' })
   });
 
+  const saveWorkspace = useMutation({
+    mutationFn: async () => {
+      if (!entityId) throw new Error('Create the entity application draft first.');
+      const root = anchors[0];
+      if (!root) throw new Error('Choose a root identity before saving.');
+      return apiPut<EntityArchitectureWorkspace>(`/api/entity-architectures/${entityId}`, buildWorkspace({
+        name: modelName,
+        description: modelDescription || null,
+        domain: modelDomain || null,
+        applications,
+        relationships: materializeRelationships(loadedApplications, crossLinks, tablePlans),
+        fieldRules,
+        tablePlans,
+        root,
+        layout,
+        expandedTableIds,
+        planMode
+      }));
+    },
+    onSuccess: (saved) => {
+      queryClient.setQueryData(['entity-architectures', saved.entityId || entityId], saved);
+      void queryClient.invalidateQueries({ queryKey: ['entity-architectures', saved.entityId || entityId, 'versions'] });
+      void queryClient.invalidateQueries({ queryKey: ['entity-architectures', 'summaries'] });
+      applyWorkspace(saved, anchors);
+      notifications.show({ color: 'green', title: 'Architecture draft saved', message: `${saved.name} is persisted on the server.` });
+    },
+    onError: (error) => notifications.show({ color: 'red', title: 'Could not save architecture', message: error instanceof Error ? error.message : 'Unexpected error' })
+  });
+
+  const publishWorkspace = useMutation({
+    mutationFn: async () => {
+      const saved = await saveWorkspace.mutateAsync();
+      return apiPost<EntityArchitectureWorkspace>(`/api/entity-architectures/${saved.entityId || entityId}/publish`, {});
+    },
+    onSuccess: (published) => {
+      queryClient.setQueryData(['entity-architectures', published.entityId || entityId], published);
+      void queryClient.invalidateQueries({ queryKey: ['entity-architectures', published.entityId || entityId, 'versions'] });
+      void queryClient.invalidateQueries({ queryKey: ['entity-architectures', 'summaries'] });
+      applyWorkspace(published, anchors);
+      notifications.show({ color: 'green', title: 'Entity application published', message: 'This governed version is read-only. Choose Edit to create the next draft version.' });
+    },
+    onError: (error) => notifications.show({ color: 'red', title: 'Could not publish architecture', message: error instanceof Error ? error.message : 'Unexpected error' })
+  });
+
+  const editWorkspace = useMutation({
+    mutationFn: () => {
+      if (!entityId) throw new Error('No entity application is selected.');
+      return apiPost<EntityArchitectureWorkspace>(`/api/entity-architectures/${entityId}/edit`, {});
+    },
+    onSuccess: (editable) => {
+      queryClient.setQueryData(['entity-architectures', editable.entityId || entityId], editable);
+      void queryClient.invalidateQueries({ queryKey: ['entity-architectures', editable.entityId || entityId, 'versions'] });
+      void queryClient.invalidateQueries({ queryKey: ['entity-architectures', 'summaries'] });
+      applyWorkspace(editable, anchors);
+      notifications.show({ color: 'blue', title: 'Edit draft opened', message: 'Changes will create a new governed version when published.' });
+    },
+    onError: (error) => notifications.show({ color: 'red', title: 'Could not open edit mode', message: error instanceof Error ? error.message : 'Unexpected error' })
+  });
+
   const saveApplication = (slice: ApplicationSlice) => {
     if (readOnly) return;
+    setWorkspaceDirty(true);
     setApplications((current) => {
       const found = current.some((item) => item.id === slice.id);
       return found ? current.map((item) => item.id === slice.id ? slice : item) : [...current, slice];
@@ -127,22 +421,22 @@ export function EntityArchitecturePage() {
       plan.sliceId !== slice.id
       || slice.tables.some((table) => normalize(table) === normalize(plan.table))
     ));
-    setEntity(null);
     applicationDrawer.close();
   };
 
   const removeApplication = (sliceId: string) => {
     if (readOnly) return;
+    setWorkspaceDirty(true);
     setApplications((current) => current.filter((item) => item.id !== sliceId));
     setAnchors((current) => current.filter((anchor) => anchor.sliceId !== sliceId));
     setCrossLinks((current) => current.filter((link) => link.parentSliceId !== sliceId && link.childSliceId !== sliceId));
     setFieldRules((current) => current.filter((rule) => rule.sliceId !== sliceId));
     setTablePlans((current) => current.filter((plan) => plan.sliceId !== sliceId));
-    setEntity(null);
   };
 
   const removeTable = (sliceId: string, tableName: string) => {
     if (readOnly) return;
+    setWorkspaceDirty(true);
     setApplications((current) => current.flatMap((application) => {
       if (application.id !== sliceId) return [application];
       const tables = application.tables.filter((table) => normalize(table) !== normalize(tableName));
@@ -161,7 +455,6 @@ export function EntityArchitecturePage() {
     setTablePlans((current) => current.filter((plan) =>
       plan.sliceId !== sliceId || normalize(plan.table) !== normalize(tableName)
     ));
-    setEntity(null);
     notifications.show({
       color: 'blue',
       title: 'Table removed from architecture',
@@ -169,8 +462,46 @@ export function EntityArchitecturePage() {
     });
   };
 
+  const openArchitecture = async (selectedEntityId: number) => {
+    if (openingEntityId !== null) return;
+    if (workspaceDirty) {
+      const discard = await confirm({
+        title: 'Discard unsaved architecture changes?',
+        message: `Open entity application #${selectedEntityId} and discard the unsaved applications, links, rules, plans, or canvas changes in this workspace?`,
+        okText: 'Discard and open',
+        danger: true
+      });
+      if (!discard) return;
+    }
+    setOpeningEntityId(selectedEntityId);
+    try {
+      const opened = await queryClient.fetchQuery({
+        queryKey: ['entity-architectures', selectedEntityId],
+        queryFn: () => apiFetch<EntityArchitectureWorkspace>(`/api/entity-architectures/${selectedEntityId}`),
+        staleTime: 0
+      });
+      if (opened.entityId !== selectedEntityId) {
+        throw new Error(`The server returned entity application #${opened.entityId || 'unknown'} instead of #${selectedEntityId}.`);
+      }
+      commitEntitySelectionUrl(entityId, selectedEntityId);
+      setUrlSelection({ resolved: true, present: true, historyBound: false, entityId: selectedEntityId, error: null });
+      applyWorkspace(opened);
+      setEntitySearch('');
+      entityPicker.close();
+    } catch (error) {
+      notifications.show({
+        color: 'red',
+        title: 'Could not open entity application',
+        message: error instanceof Error ? error.message : 'The saved architecture could not be loaded.'
+      });
+    } finally {
+      setOpeningEntityId(null);
+    }
+  };
+
   return (
     <main className="entity-architecture-page">
+      {confirmElement}
       <header className="entity-architecture-header">
         <div>
           <Text className="entity-architecture-eyebrow">DATA FOUNDATION</Text>
@@ -178,18 +509,33 @@ export function EntityArchitecturePage() {
           <Text c="dimmed">Compose selected tables from multiple applications into one governed business entity.</Text>
         </div>
         <Group gap="sm">
-          {applications.length ? <Badge color={readOnly ? 'green' : 'blue'} variant="light" leftSection={readOnly ? <IconLock size={12} /> : undefined}>{readOnly ? `${modelName || 'Entity application'} / published` : 'Draft architecture'}</Badge> : null}
+          <Button
+            variant="default"
+            size="sm"
+            leftSection={<IconFolderOpen size={16} />}
+            onClick={() => {
+              setEntitySearch('');
+              void architectureListQuery.refetch();
+              entityPicker.open();
+            }}
+          >
+            Open entity application
+          </Button>
+          {workspaceReady && applications.length ? <Badge color={readOnly ? 'green' : 'blue'} variant="light" leftSection={readOnly ? <IconLock size={12} /> : undefined}>{readOnly ? `${modelName || 'Entity application'} / published` : entityId ? `${modelName || 'Entity application'} / draft` : 'Unsaved architecture'}</Badge> : null}
           {entity?.id ? (
             <>
               <Button component={Link} href="/business-entities" variant="subtle" size="sm">
                 Open {entity.name || 'business entity'}
+              </Button>
+              <Button variant="subtle" size="sm" leftSection={<IconHistory size={15} />} onClick={versionsModal.open}>
+                Versions{workspaceQuery.data?.currentVersionNo ? ` · v${workspaceQuery.data.currentVersionNo}` : ''}
               </Button>
               <Button leftSection={<IconRoute size={17} />} onClick={operationWorkspace.open}>
                 Plan &amp; provision
               </Button>
             </>
           ) : null}
-          {!readOnly ? <Button
+          {workspaceReady && !readOnly ? <Button
             variant="default"
             leftSection={<IconPlus size={17} />}
             onClick={() => {
@@ -202,7 +548,7 @@ export function EntityArchitecturePage() {
           <Button
             variant="default"
             leftSection={<IconLink size={17} />}
-            disabled={readOnly || totalTables < 2}
+            disabled={!workspaceReady || readOnly || totalTables < 2}
             onClick={crossLinkDrawer.open}
           >
             Manage links{crossLinks.length ? ` (${crossLinks.length})` : ''}
@@ -210,7 +556,7 @@ export function EntityArchitecturePage() {
           <Button
             variant="default"
             leftSection={<IconShieldSearch size={17} />}
-            disabled={!totalTables}
+            disabled={!workspaceReady || !totalTables}
             onClick={() => {
               setFocusedFieldTable(null);
               fieldWorkspace.open();
@@ -218,34 +564,69 @@ export function EntityArchitecturePage() {
           >
             Field intelligence
           </Button>
-          <Button
+          {workspaceReady && !entityId ? <Button
             leftSection={<IconGitMerge size={17} />}
-            disabled={readOnly || applications.length < 2}
+            disabled={readOnly || applications.length < 1}
             onClick={mergeDrawer.open}
           >
-            Merge as entity
-          </Button>
-          {readOnly ? (
-            <Button leftSection={<IconEdit size={17} />} onClick={() => setModelStatus('DRAFT')}>Edit entity application</Button>
-          ) : (
+            Create entity application
+          </Button> : null}
+          {workspaceReady && entityId && !readOnly ? <Button variant="default" loading={saveWorkspace.isPending} onClick={() => saveWorkspace.mutate()}>Save draft</Button> : null}
+          {workspaceReady && readOnly ? (
             <Button
-              color="teal"
-              leftSection={<IconLock size={16} />}
-              disabled={!totalTables}
+              leftSection={<IconEdit size={17} />}
+              loading={Boolean(entityId && editWorkspace.isPending)}
               onClick={() => {
-                setModelNameDraft(modelName || applications[0]?.label || '');
-                createModel.open();
+                if (entityId) {
+                  editWorkspace.mutate();
+                  return;
+                }
+                setModelStatus('DRAFT');
+                setWorkspaceDirty(true);
+                notifications.show({
+                  color: 'blue',
+                  title: 'Legacy architecture unlocked',
+                  message: 'This canvas was published before versioned Entity Architecture storage was introduced. It is now editable as a local draft; its earlier publication did not retain a versioned architecture ID.'
+                });
               }}
             >
-              Publish entity application
+              Edit entity application
             </Button>
-          )}
+          ) : workspaceReady && entityId ? (
+            <Button color="teal" leftSection={<IconLock size={16} />} loading={publishWorkspace.isPending} disabled={!totalTables || !anchors.length} onClick={() => publishWorkspace.mutate()}>
+              Publish and lock
+            </Button>
+          ) : null}
         </Group>
       </header>
 
-      {applications.length ? (
-        <section className="entity-architecture-app-strip" aria-label="Applications on canvas">
-          {applications.map((application) => (
+      {urlSelection.error ? (
+        <section className="entity-architecture-load-state" role="alert">
+          <Text fw={750}>That entity application link is invalid</Text>
+          <Text c="dimmed" size="sm">{urlSelection.error}</Text>
+          <Button variant="default" size="sm" leftSection={<IconFolderOpen size={15} />} onClick={entityPicker.open}>Browse entity applications</Button>
+        </section>
+      ) : workspaceLoading ? (
+        <section className="entity-architecture-load-state" aria-live="polite" aria-label="Loading entity application">
+          <Loader size="sm" />
+          <Text fw={750}>Loading entity application...</Text>
+          <Text c="dimmed" size="sm">Fetching the saved architecture and canvas layout from the server.</Text>
+        </section>
+      ) : workspaceQuery.isError && !workspaceReady ? (
+        <section className="entity-architecture-load-state" role="alert">
+          <Text fw={750}>Could not open this entity application</Text>
+          <Text c="dimmed" size="sm">{workspaceQuery.error instanceof Error ? workspaceQuery.error.message : 'The saved architecture could not be loaded.'}</Text>
+          <Group gap="sm">
+            <Button size="sm" leftSection={<IconRefresh size={15} />} onClick={() => void workspaceQuery.refetch()}>Try again</Button>
+            <Button variant="default" size="sm" leftSection={<IconFolderOpen size={15} />} onClick={entityPicker.open}>Choose another</Button>
+            {workspaceDirty && storedEntityId !== entityId ? <Button variant="light" size="sm" onClick={restoreDirtyWorkspaceSelection}>Return to unsaved draft</Button> : null}
+          </Group>
+        </section>
+      ) : (
+        <>
+          {applications.length ? (
+            <section className="entity-architecture-app-strip" aria-label="Applications on canvas">
+              {applications.map((application) => (
             <div className="entity-architecture-app-item" key={application.id}>
               <div>
                 <Group gap="xs" wrap="nowrap">
@@ -274,36 +655,48 @@ export function EntityArchitecturePage() {
                 </Tooltip> : null}
               </Group>
             </div>
-          ))}
-        </section>
-      ) : null}
+              ))}
+            </section>
+          ) : null}
 
-      <ArchitectureCanvas
-        applications={loadedApplications}
-        anchors={anchors}
-        crossLinks={crossLinks}
-        entityName={entity?.name}
-        fieldRules={fieldRules}
-        tablePlans={tablePlans}
-        readOnly={readOnly}
-        onCrossLinksChange={(links) => {
-          setCrossLinks(links);
-          setEntity(null);
-        }}
-        onRemoveTable={removeTable}
-        onOpenFields={(sliceId, table) => {
-          setFocusedFieldTable({ sliceId, table });
-          fieldWorkspace.open();
-        }}
-        onOpenPlan={(sliceId, table) => {
-          setFocusedPlanTable({ sliceId, table });
-          tablePlanWorkspace.open();
-        }}
-        onTablePlansChange={(plans) => {
-          setTablePlans(plans);
-          setEntity(null);
-        }}
-      />
+          <ArchitectureCanvas
+            applications={loadedApplications}
+            anchors={anchors}
+            crossLinks={crossLinks}
+            entityName={entity?.name}
+            fieldRules={fieldRules}
+            tablePlans={tablePlans}
+            readOnly={readOnly}
+            onCrossLinksChange={(links) => {
+              if (!readOnly) setWorkspaceDirty(true);
+              setCrossLinks(links);
+            }}
+            onRemoveTable={removeTable}
+            onOpenFields={(sliceId, table) => {
+              setFocusedFieldTable({ sliceId, table });
+              fieldWorkspace.open();
+            }}
+            onOpenPlan={(sliceId, table) => {
+              setFocusedPlanTable({ sliceId, table });
+              tablePlanWorkspace.open();
+            }}
+            onTablePlansChange={(plans) => {
+              if (!readOnly) setWorkspaceDirty(true);
+              setTablePlans(plans);
+            }}
+            layout={layout}
+            expandedTableIds={expandedTableIds}
+            onLayoutChange={(nextLayout) => {
+              if (!readOnly) setWorkspaceDirty(true);
+              setLayout(nextLayout);
+            }}
+            onExpandedTableIdsChange={(ids) => {
+              if (!readOnly) setWorkspaceDirty(true);
+              setExpandedTableIds(ids);
+            }}
+          />
+        </>
+      )}
 
       <ApplicationDrawer
         opened={applicationOpened}
@@ -318,8 +711,8 @@ export function EntityArchitecturePage() {
         links={crossLinks}
         onClose={crossLinkDrawer.close}
         onChange={(links) => {
+          if (!readOnly) setWorkspaceDirty(true);
           setCrossLinks(links);
-          setEntity(null);
         }}
       />
       <MergeDrawer
@@ -338,7 +731,10 @@ export function EntityArchitecturePage() {
         initialSelection={focusedFieldTable}
         readOnly={readOnly}
         onClose={fieldWorkspace.close}
-        onSave={setFieldRules}
+        onSave={(rules) => {
+          setWorkspaceDirty(true);
+          setFieldRules(rules);
+        }}
       />
       <TablePlanningWorkspace
         opened={tablePlanOpened}
@@ -351,11 +747,11 @@ export function EntityArchitecturePage() {
         readOnly={readOnly}
         onClose={tablePlanWorkspace.close}
         onSave={(plan) => {
+          setWorkspaceDirty(true);
           setTablePlans((current) => [
             ...current.filter((candidate) => candidate.sliceId !== plan.sliceId || normalize(candidate.table) !== normalize(plan.table)),
             plan
           ]);
-          setEntity(null);
         }}
       />
       <EntityOperationWorkspace
@@ -364,186 +760,280 @@ export function EntityArchitecturePage() {
         applications={applications}
         onClose={operationWorkspace.close}
       />
-      <Modal opened={createModelOpened} onClose={createModel.close} title="Create entity application" centered size="md">
+      <Modal
+        opened={entityPickerOpened}
+        onClose={entityPicker.close}
+        title="Open entity application"
+        size="xl"
+        centered
+      >
         <Stack gap="md">
-          <Text size="sm" c="dimmed">Publishing locks the selected sources, tables, relationships, and field rules. Use Edit entity application when a governed change is required.</Text>
+          <Text size="sm" c="dimmed">
+            Choose a saved entity application to load its applications, tables, links, rules, and canvas layout.
+          </Text>
           <TextInput
-            label="Entity application name"
-            description="8 to 100 characters"
-            value={modelNameDraft}
-            onChange={(event) => setModelNameDraft(event.currentTarget.value)}
-            minLength={8}
-            maxLength={100}
-            spellCheck={false}
+            aria-label="Search entity applications"
+            placeholder="Search by name, domain, status, or id"
+            leftSection={<IconSearch size={15} />}
+            value={entitySearch}
+            onChange={(event) => setEntitySearch(event.currentTarget.value)}
+            autoFocus
           />
-          <Group justify="flex-end">
-            <Button variant="default" onClick={createModel.close}>Cancel</Button>
-            <Button
-              color="teal"
-              disabled={modelNameDraft.trim().length < 8 || modelNameDraft.trim().length > 100}
-              onClick={() => {
-                setModelName(modelNameDraft.trim());
-                setModelStatus('CREATED');
-                createModel.close();
-                notifications.show({ color: 'green', title: 'Entity application published', message: 'The architecture is now read-only until Edit entity application is selected.' });
-              }}
+          {architectureListQuery.isPending ? (
+            <div className="entity-architecture-picker-state" aria-live="polite">
+              <Loader size="sm" />
+              <Text size="sm" c="dimmed">Loading entity applications...</Text>
+            </div>
+          ) : architectureListQuery.isError ? (
+            <Alert
+              color="red"
+              title="Could not load entity applications"
             >
-              Publish and lock
-            </Button>
-          </Group>
+              <Stack gap="sm">
+                <Text size="sm">{architectureListQuery.error instanceof Error ? architectureListQuery.error.message : 'The server did not return the entity application catalog.'}</Text>
+                <Button variant="light" size="xs" leftSection={<IconRefresh size={14} />} onClick={() => void architectureListQuery.refetch()}>
+                  Try again
+                </Button>
+              </Stack>
+            </Alert>
+          ) : filteredArchitectures.length ? (
+            <ScrollArea h={420} type="auto" offsetScrollbars>
+              <Stack gap="xs" pr="xs">
+                {filteredArchitectures.map((architecture) => {
+                  const selected = architecture.entityId === entityId;
+                  const status = String(architecture.status || 'DRAFT').toUpperCase();
+                  return (
+                    <UnstyledButton
+                      key={architecture.entityId}
+                      type="button"
+                      aria-label={`Open ${architecture.name}`}
+                      aria-busy={openingEntityId === architecture.entityId}
+                      disabled={openingEntityId !== null}
+                      className={`entity-architecture-picker-row${selected ? ' is-selected' : ''}`}
+                      onClick={() => void openArchitecture(architecture.entityId)}
+                    >
+                      <div className="entity-architecture-picker-copy">
+                        <Group gap="xs" wrap="wrap">
+                          <Text fw={750}>{architecture.name}</Text>
+                          <Badge variant="light" color="violet" size="sm">Architecture canvas</Badge>
+                          {selected ? <Badge variant="outline" color="blue" size="sm">Open now</Badge> : null}
+                        </Group>
+                        <Text size="xs" c="dimmed">
+                          {architecture.domain || 'No domain'} · Entity #{architecture.entityId}
+                          {architecture.updatedAt ? ` · Updated ${formatArchitectureDate(architecture.updatedAt)}` : ''}
+                        </Text>
+                      </div>
+                      <Group gap="xs" justify="flex-end" wrap="wrap" className="entity-architecture-picker-facts">
+                        {openingEntityId === architecture.entityId ? <Loader size="xs" /> : null}
+                        <Badge color={status === 'PUBLISHED' ? 'green' : 'blue'} variant="light">{status}</Badge>
+                        <Badge variant="outline">Current v{architecture.currentVersionNo || 1}</Badge>
+                        {architecture.publishedVersionNo && architecture.publishedVersionNo !== architecture.currentVersionNo
+                          ? <Badge color="green" variant="outline">Published v{architecture.publishedVersionNo}</Badge>
+                          : null}
+                        <Text size="xs" c="dimmed">
+                          {architecture.applicationCount ?? 0} app{architecture.applicationCount === 1 ? '' : 's'} · {architecture.tableCount ?? 0} table{architecture.tableCount === 1 ? '' : 's'}
+                        </Text>
+                      </Group>
+                    </UnstyledButton>
+                  );
+                })}
+              </Stack>
+            </ScrollArea>
+          ) : (
+            <div className="entity-architecture-picker-state">
+              <IconFolderOpen size={24} />
+              <Text fw={700}>{architectureListQuery.data?.length ? 'No entity applications match your search' : 'No saved entity applications yet'}</Text>
+              <Text size="sm" c="dimmed">
+                {architectureListQuery.data?.length
+                  ? 'Try a different name, domain, status, or entity id.'
+                  : 'Create and save an entity architecture, then it will appear here.'}
+              </Text>
+            </div>
+          )}
         </Stack>
+      </Modal>
+      <Modal opened={versionsOpened} onClose={versionsModal.close} title="Entity architecture versions" size="lg" centered>
+        {versionsQuery.isPending ? <Text size="sm" c="dimmed">Loading retained versions...</Text> : versionsQuery.isError ? <Alert color="red">Could not load architecture version history.</Alert> : (
+          <Stack gap="xs">
+            {(versionsQuery.data || []).map((version) => <div className="entity-architecture-version-row" key={version.versionNo}>
+              <div><Group gap="xs"><Text fw={750}>Version {version.versionNo}</Text><Badge color={version.status === 'PUBLISHED' ? 'green' : 'blue'} variant="light">{version.status}</Badge><Badge variant="outline">{version.planMode}</Badge></Group><Text size="xs" c="dimmed">{version.changeReason || 'Governed architecture change'} · {version.createdBy || 'system'}</Text></div>
+              <Text size="xs" c="dimmed">{version.createdAt ? new Date(version.createdAt).toLocaleString() : 'Timestamp unavailable'}</Text>
+            </div>)}
+            {!versionsQuery.data?.length ? <Text size="sm" c="dimmed">No retained versions are available.</Text> : null}
+          </Stack>
+        )}
       </Modal>
     </main>
   );
 }
 
-function buildMembers(
+function historyStateRecord(state: unknown): Record<string, unknown> {
+  return state && typeof state === 'object' ? state as Record<string, unknown> : {};
+}
+
+function readHistorySelection(state: unknown): { found: boolean; entityId: number | null } {
+  const record = historyStateRecord(state);
+  if (!Object.prototype.hasOwnProperty.call(record, HISTORY_SELECTION_KEY)) return { found: false, entityId: null };
+  const value = record[HISTORY_SELECTION_KEY];
+  if (value === null) return { found: true, entityId: null };
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+    ? { found: true, entityId: value }
+    : { found: false, entityId: null };
+}
+
+function selectionUrl(entityId: number | null) {
+  const url = new URL(window.location.href);
+  if (entityId === null) url.searchParams.delete('entityId');
+  else url.searchParams.set('entityId', String(entityId));
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+
+function replaceEntitySelectionUrl(entityId: number | null) {
+  window.history.replaceState(
+    { ...historyStateRecord(window.history.state), [HISTORY_SELECTION_KEY]: entityId },
+    '',
+    selectionUrl(entityId)
+  );
+}
+
+function commitEntitySelectionUrl(currentEntityId: number | null, nextEntityId: number) {
+  if (currentEntityId === nextEntityId) {
+    replaceEntitySelectionUrl(nextEntityId);
+    return;
+  }
+  window.history.replaceState(
+    { ...historyStateRecord(window.history.state), [HISTORY_SELECTION_KEY]: currentEntityId },
+    '',
+    `${window.location.pathname}${window.location.search}${window.location.hash}`
+  );
+  window.history.pushState(
+    { ...historyStateRecord(window.history.state), [HISTORY_SELECTION_KEY]: nextEntityId },
+    '',
+    selectionUrl(nextEntityId)
+  );
+}
+
+type WorkspaceBuildInput = {
+  name: string;
+  description?: string | null;
+  domain?: string | null;
+  applications: ApplicationSlice[];
+  relationships: CrossDatabaseLink[];
+  fieldRules: ArchitectureFieldRule[];
+  tablePlans: EntityTablePlan[];
+  root: IdentityAnchor;
+  layout: ArchitectureLayout;
+  expandedTableIds: string[];
+  planMode: EntityArchitectureWorkspace['planMode'];
+};
+
+function buildWorkspace(input: WorkspaceBuildInput): EntityArchitectureWorkspace {
+  return {
+    name: input.name.trim(),
+    description: input.description || null,
+    domain: input.domain || null,
+    root: input.root,
+    applications: input.applications,
+    relationships: input.relationships.map(normalizeRelationship),
+    fieldRules: input.fieldRules.map((rule) => ({
+      ...rule,
+      executionAction: rule.executionAction || inferExecutionAction(rule)
+    })),
+    tablePlans: input.tablePlans.map((plan) => ({
+      ...plan,
+      strategy: plan.strategy || 'INHERIT',
+      traverseParents: plan.strategy === 'INDEPENDENT' ? false : plan.traverseParents,
+      traverseChildren: plan.strategy === 'INDEPENDENT' ? false : plan.traverseChildren
+    })),
+    layout: input.layout || { nodes: {}, groups: {} },
+    expandedTableIds: input.expandedTableIds,
+    planMode: resolvePlanMode(input.fieldRules, input.planMode),
+    changeReason: 'Saved from Entity Architecture workspace'
+  };
+}
+
+function normalizeRelationship(link: CrossDatabaseLink): CrossDatabaseLink {
+  return {
+    ...link,
+    source: link.source || 'TOOL_DEFINED',
+    preference: link.preference || 'AUTO',
+    q1: link.q1 ?? true,
+    q2: link.q2 ?? true,
+    enabled: link.enabled ?? link.preference !== 'NONE'
+  };
+}
+
+function inferExecutionAction(rule: ArchitectureFieldRule): NonNullable<ArchitectureFieldRule['executionAction']> {
+  if (rule.maskFunction) return 'MASK';
+  if (rule.generator) return 'GENERATE';
+  return 'PASSTHROUGH';
+}
+
+function resolvePlanMode(rules: ArchitectureFieldRule[], fallback: EntityArchitectureWorkspace['planMode']) {
+  const actions = new Set(rules.map((rule) => rule.executionAction || inferExecutionAction(rule)));
+  const hasMask = actions.has('MASK') || actions.has('LOOKUP');
+  const hasGeneration = actions.has('GENERATE');
+  const hasPass = actions.has('PASSTHROUGH') || actions.has('SUPPRESS');
+  if (Number(hasMask) + Number(hasGeneration) + Number(hasPass) > 1) return 'MIXED';
+  if (hasMask) return 'MASK';
+  if (hasGeneration) return 'GENERATE';
+  if (hasPass) return 'PASSTHROUGH';
+  return fallback;
+}
+
+function normalizeModelStatus(status?: string | null): ArchitectureModelStatus {
+  const normalized = String(status || 'DRAFT').toUpperCase();
+  if (normalized === 'PUBLISHED' || normalized === 'ACTIVE' || normalized === 'CREATED' || normalized === 'EDITING') return normalized;
+  return 'DRAFT';
+}
+
+function materializeRelationships(
   applications: LoadedApplication[],
-  draft: EntityMergeDraft,
-  crossLinks: CrossDatabaseLink[],
-  fieldRules: ArchitectureFieldRule[],
-  tablePlans: EntityTablePlan[]
-): BusinessEntityMemberRequest[] {
-  const primaryApplication = applications.find((application) => application.id === draft.primarySliceId);
-  const primaryAnchor = draft.anchors.find((anchor) => anchor.sliceId === draft.primarySliceId);
-  if (!primaryApplication || !primaryAnchor) return [];
-
-  const roleByTable = new Map<string, string>();
-  const usedRoles = new Set<string>();
-  applications.forEach((application) => application.tables.forEach((table) => {
-    roleByTable.set(memberMapKey(application.id, table), uniqueMemberRole(application, table, usedRoles));
-  }));
-  const primaryRole = roleByTable.get(memberMapKey(primaryApplication.id, primaryAnchor.table)) || slug(primaryAnchor.table);
-  const members: BusinessEntityMemberRequest[] = [];
-  let ordinal = 0;
-
-  const orderedApplications = [
-    primaryApplication,
-    ...applications.filter((application) => application.id !== primaryApplication.id)
-  ];
-  orderedApplications.forEach((application) => {
-    const anchor = draft.anchors.find((candidate) => candidate.sliceId === application.id);
-    const selectedTables = new Set(application.tables.map(normalize));
-    const orderedTables = application.id === primaryApplication.id
-      ? [primaryAnchor.table, ...application.tables.filter((table) => normalize(table) !== normalize(primaryAnchor.table))]
-      : application.tables;
-    orderedTables.forEach((table) => {
-      const role = roleByTable.get(memberMapKey(application.id, table)) || slug(table);
-      const member: BusinessEntityMemberRequest = {
-        systemName: application.label,
-        dataSourceId: application.dataSourceId,
-        schemaName: application.schema,
-        logicalRole: role,
-        tableName: table,
-        includeInSubset: true,
-        includeInSynthetic: true,
-        ordinalNo: ordinal++
-      };
-      const memberFieldRules = fieldRules.filter((rule) =>
-        rule.sliceId === application.id && normalize(rule.table) === normalize(table)
-      );
-      if (memberFieldRules.length) member.fieldRulesJson = JSON.stringify(memberFieldRules);
-      const tablePlan = tablePlans.find((plan) => plan.sliceId === application.id && normalize(plan.table) === normalize(table));
-      if (tablePlan) {
-        member.selectionCriteriaJson = tablePlan.criteria.length ? JSON.stringify(tablePlan.criteria) : null;
-        member.subsetWhereClause = tablePlan.subsetWhereClause || null;
-        member.traverseParents = tablePlan.traverseParents;
-        member.traverseChildren = tablePlan.traverseChildren;
-      }
-
-      const inboundLinks = crossLinks.filter((link) =>
-        link.childSliceId === application.id && normalize(link.childTable) === normalize(table)
-      );
-      const outboundLinks = crossLinks.filter((link) =>
-        link.parentSliceId === application.id && normalize(link.parentTable) === normalize(table)
-      );
-      const isPrimaryAnchor = application.id === draft.primarySliceId
-        && anchor && normalize(table) === normalize(anchor.table);
-
-      if (isPrimaryAnchor) {
-        member.keyColumns = anchor.column;
-      } else if (inboundLinks.length) {
-        const inboundLink = inboundLinks[0];
-        const parentApplication = applications.find((candidate) => candidate.id === inboundLink.parentSliceId);
-        member.keyColumns = inboundLinks.map((link) => link.childColumn).join(',');
-        member.joinToRole = roleByTable.get(memberMapKey(inboundLink.parentSliceId, inboundLink.parentTable)) || slug(inboundLink.parentTable);
-        member.relationshipJson = JSON.stringify({
-          name: `cross_${slug(parentApplication?.label || inboundLink.parentSliceId)}_${slug(application.label)}_${slug(table)}`,
-          kind: inboundLink.kind,
-          parentDataSourceId: parentApplication?.dataSourceId,
-          parentSchema: parentApplication?.schema,
-          parentTable: inboundLink.parentTable,
-          parentColumns: inboundLinks.map((link) => link.parentColumn).join(','),
-          childDataSourceId: application.dataSourceId,
-          childSchema: application.schema,
-          childTable: inboundLink.childTable,
-          childColumns: inboundLinks.map((link) => link.childColumn).join(','),
-          source: 'ENTITY_ARCHITECTURE'
-        });
-      } else if (anchor && normalize(table) === normalize(anchor.table)) {
-        member.keyColumns = anchor.column;
-        if (application.id !== draft.primarySliceId) {
-          member.joinToRole = primaryRole;
-          member.relationshipJson = JSON.stringify({
-            name: `cross_${slug(primaryApplication.label)}_${slug(application.label)}`,
-            parentTable: primaryAnchor.table,
-            parentColumns: primaryAnchor.column,
-            childTable: anchor.table,
-            childColumns: anchor.column,
-            source: 'ENTITY_CROSSWALK'
-          });
-        }
-      } else if (outboundLinks.length) {
-        member.keyColumns = outboundLinks.map((link) => link.parentColumn).join(',');
-      } else {
-        const relation = findParentRelation(application.graph?.edges || [], table, selectedTables);
-        if (relation?.from && relation.to) {
-          member.keyColumns = relation.fkColumn || null;
-          member.joinToRole = roleByTable.get(memberMapKey(application.id, relation.from)) || slug(relation.from);
-          member.relationshipJson = JSON.stringify({
-            name: relation.id || `${relation.from}_${relation.to}`,
-            parentTable: relation.from,
-            parentColumns: relation.pkColumn || '',
-            childTable: relation.to,
-            childColumns: relation.fkColumn || '',
-            source: 'DB_CATALOG'
-          });
-        }
-      }
-      members.push(member);
+  relationships: CrossDatabaseLink[],
+  plans: EntityTablePlan[]
+) {
+  const next = [...relationships];
+  applications.forEach((application) => {
+    const selected = new Map(application.tables.map((table) => [normalize(table), table]));
+    (application.graph?.edges || []).forEach((edge, index) => {
+      const parent = selected.get(normalize(edge.from));
+      const child = selected.get(normalize(edge.to));
+      if (!parent || !child || normalize(parent) === normalize(child)) return;
+      const existing = next.find((link) => link.source === 'DB_CATALOG'
+        && link.parentSliceId === application.id
+        && link.childSliceId === application.id
+        && normalize(link.parentTable) === normalize(parent)
+        && normalize(link.childTable) === normalize(child)
+        && normalize(link.parentColumn) === normalize(edge.pkColumn)
+        && normalize(link.childColumn) === normalize(edge.fkColumn));
+      if (existing) return;
+      const parentPlan = plans.find((plan) => plan.sliceId === application.id && normalize(plan.table) === normalize(parent));
+      const childPlan = plans.find((plan) => plan.sliceId === application.id && normalize(plan.table) === normalize(child));
+      next.push({
+        id: `catalog:${application.id}:${edge.id || index}`,
+        parentSliceId: application.id,
+        parentTable: parent,
+        parentColumn: edge.pkColumn || '',
+        childSliceId: application.id,
+        childTable: child,
+        childColumn: edge.fkColumn || '',
+        kind: 'PARENT_CHILD',
+        source: 'DB_CATALOG',
+        preference: 'AUTO',
+        q1: childPlan?.strategy === 'INDEPENDENT' ? false : childPlan?.traverseParents ?? true,
+        q2: parentPlan?.strategy === 'INDEPENDENT' ? false : parentPlan?.traverseChildren ?? true,
+        enabled: true
+      });
     });
   });
-  return members;
-}
-
-function findParentRelation(edges: DiscoveryGraphEdge[], table: string, selected: Set<string>) {
-  return edges.find((edge) => normalize(edge.to) === normalize(table) && selected.has(normalize(edge.from)));
-}
-
-function memberMapKey(sliceId: string, table: string) {
-  return `${sliceId}|${normalize(table)}`;
-}
-
-function uniqueMemberRole(application: LoadedApplication, table: string, used: Set<string>) {
-  const base = `${slug(application.label)}_${slug(application.schema)}_${slug(table)}`;
-  let suffix = 1;
-  let candidate = boundedRole(base, '');
-  while (used.has(candidate)) {
-    suffix += 1;
-    candidate = boundedRole(base, `_${suffix}`);
-  }
-  used.add(candidate);
-  return candidate;
-}
-
-function boundedRole(base: string, suffix: string) {
-  return `${base.slice(0, Math.max(1, 120 - suffix.length))}${suffix}`;
-}
-
-function slug(value: string) {
-  return normalize(value).replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'member';
+  return next.map(normalizeRelationship);
 }
 
 function normalize(value?: string | null) {
   return String(value || '').trim().toLowerCase();
+}
+
+function formatArchitectureDate(value: string) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }

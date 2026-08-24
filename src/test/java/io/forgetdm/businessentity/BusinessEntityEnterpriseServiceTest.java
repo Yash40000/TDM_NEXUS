@@ -1,9 +1,12 @@
 package io.forgetdm.businessentity;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.forgetdm.audit.AuditService;
 import io.forgetdm.common.ApiException;
 import io.forgetdm.dataset.DataSetDefinitionEntity;
 import io.forgetdm.dataset.DataSetDefinitionRepository;
+import io.forgetdm.dataset.SchemaDriftService;
 import io.forgetdm.datasource.DataSourceEntity;
 import io.forgetdm.datasource.DataSourceRepository;
 import io.forgetdm.provision.ProvisionJobEntity;
@@ -39,11 +42,13 @@ class BusinessEntityEnterpriseServiceTest {
     private AuditService audit;
     private ProvisioningService provisioning;
     private DataSetDefinitionRepository datasets;
+    private SchemaDriftService schemaDrift;
     private SyntheticGenService synthetic;
     private NativeLoadRegistry loaders;
     private BusinessEntityCapsuleService capsules;
     private GovernedReferenceGuard references;
     private BusinessEntityEnterpriseService service;
+    private BusinessEntityDefinitionEntity entity;
 
     @BeforeEach
     void setUp() {
@@ -54,15 +59,18 @@ class BusinessEntityEnterpriseServiceTest {
         audit = mock(AuditService.class);
         provisioning = mock(ProvisioningService.class);
         datasets = mock(DataSetDefinitionRepository.class);
+        schemaDrift = mock(SchemaDriftService.class);
+        when(schemaDrift.current(anyLong())).thenReturn(Map.of(
+                "baselineRequired", false, "blocking", false, "status", "READY"));
         synthetic = mock(SyntheticGenService.class);
         loaders = new NativeLoadRegistry();
         capsules = mock(BusinessEntityCapsuleService.class);
         references = mock(GovernedReferenceGuard.class);
-        service = new BusinessEntityEnterpriseService(jdbc, entities, dataSources, audit, provisioning, datasets, synthetic, loaders,
+        service = new BusinessEntityEnterpriseService(jdbc, entities, dataSources, audit, provisioning, datasets, schemaDrift, synthetic, loaders,
                 capsules, new io.forgetdm.config.ForgeProps(), references,
                 mock(DataScopeMainframeAssetService.class), mock(DataScopeMainframeRunService.class));
 
-        BusinessEntityDefinitionEntity entity = new BusinessEntityDefinitionEntity();
+        entity = new BusinessEntityDefinitionEntity();
         entity.setId(1L);
         entity.setName("Customer 360");
         entity.setDomain("Retail Banking");
@@ -289,6 +297,79 @@ class BusinessEntityEnterpriseServiceTest {
     }
 
     @Test
+    void savedJobTemplatePersistsFullConfigurationIsListedAndCannotBeApprovedOrLaunched() throws Exception {
+        List<PhysicalColumnMapping> columnMappings = List.of(
+                new PhysicalColumnMapping("customers", "customers_archive", "customer_id", "customer_key", "MAP"),
+                new PhysicalColumnMapping("accounts", "accounts_archive", "account_id", null, "OMIT_DEFAULT"));
+        BusinessEntityEnterpriseService.ApplicationTargetRequest route =
+                new BusinessEntityEnterpriseService.ApplicationTargetRequest(
+                        201L, "Core Banking", 102L, "saved_job_tgt", 301L,
+                        "INSERT", "NONE", 250, true,
+                        Map.of("customers", "customers_archive", "accounts", "accounts_archive"),
+                        columnMappings, "AUTO", List.of("ROW_COUNT", "PRIVACY"));
+
+        Map<String, Object> template = asUser("maker1", () -> service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest(
+                        "Reusable customer delivery", "SUBSET_MASK", "PROD", "SIT", "TEMPLATE",
+                        null, null, null, List.of(route), 1000, null, null)));
+        long templateId = ((Number) template.get("id")).longValue();
+
+        assertEquals("TEMPLATE", template.get("mode"));
+        assertEquals("TEMPLATE", template.get("status"));
+        assertNull(template.get("approvedRequestId"));
+        JsonNode frozen = new ObjectMapper().findAndRegisterModules()
+                .readTree(String.valueOf(template.get("planJson")));
+        assertTrue(frozen.path("template").asBoolean());
+        assertEquals(1000, frozen.path("maxRows").asInt());
+        JsonNode frozenRoute = frozen.path("applicationSlices").get(0);
+        assertEquals(201L, frozenRoute.path("datasetId").asLong());
+        assertEquals(102L, frozenRoute.path("targetDataSourceId").asLong());
+        assertEquals("saved_job_tgt", frozenRoute.path("targetSchema").asText());
+        assertEquals("INSERT", frozenRoute.path("loadAction").asText());
+        assertEquals("NONE", frozenRoute.path("targetPrep").asText());
+        assertEquals(250, frozenRoute.path("batchSize").asInt());
+        assertEquals("customers_archive", frozenRoute.path("targetTableMappings").path("customers").asText());
+        assertEquals("customer_key", frozenRoute.path("targetColumnMappings").get(0).path("targetColumn").asText());
+        assertEquals("OMIT_DEFAULT", frozenRoute.path("targetColumnMappings").get(1).path("mappingAction").asText());
+        assertTrue(frozenRoute.path("validationRules").toString().contains("ROW_COUNT"));
+
+        Map<String, Object> dashboard = service.dashboard(1L);
+        assertTrue(((List<?>) dashboard.get("executionPlans")).stream()
+                .map(row -> (Map<?, ?>) row)
+                .anyMatch(row -> templateId == ((Number) row.get("id")).longValue()
+                        && "TEMPLATE".equals(row.get("status"))
+                        && String.valueOf(row.get("planJson")).contains("customers_archive")));
+
+        ApiException governanceRequestError = assertThrows(ApiException.class,
+                () -> service.createGovernanceRequest(1L,
+                        new BusinessEntityEnterpriseService.GovernanceRequestRequest(
+                                "EXECUTION_PLAN", templateId, "RUN", "checker1", "HIGH", null)));
+        assertTrue(governanceRequestError.getMessage().contains("Saved job templates"));
+
+        jdbc.update("""
+                INSERT INTO be_governance_requests(id, entity_id, object_type, object_id, action, requested_by,
+                    reviewer, status, risk_level, risk_json, evidence_json)
+                VALUES (900, 1, 'EXECUTION_PLAN', ?, 'RUN', 'maker1', 'checker1', 'PENDING', 'HIGH', '{}', '{}')
+                """, templateId);
+        ApiException governanceDecisionError = assertThrows(ApiException.class, () -> asUser("checker1",
+                () -> service.approveGovernanceRequest(900L,
+                        new BusinessEntityEnterpriseService.DecisionRequest("checker1", "approve", "signed"))));
+        assertTrue(governanceDecisionError.getMessage().contains("Saved job templates"));
+        assertEquals("PENDING", jdbc.queryForObject(
+                "SELECT status FROM be_governance_requests WHERE id = 900", String.class));
+        assertEquals("TEMPLATE", jdbc.queryForObject(
+                "SELECT status FROM be_entity_execution_plans WHERE id = ?", String.class, templateId));
+
+        ApiException launchError = assertThrows(ApiException.class,
+                () -> service.launchExecutionPlan(templateId, null));
+        assertTrue(launchError.getMessage().contains("Saved job templates cannot be launched"));
+        assertEquals(0, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM be_execution_plan_runs WHERE execution_plan_id = ?",
+                Integer.class, templateId));
+        verifyNoInteractions(provisioning, synthetic);
+    }
+
+    @Test
     void approvedSubsetPlanSubmitsProvisioningJobAndRecordsRun() {
         approveRun();
         ProvisionJobEntity submitted = new ProvisionJobEntity();
@@ -438,11 +519,243 @@ class BusinessEntityEnterpriseServiceTest {
     }
 
     @Test
+    void architectureSyntheticPlanGeneratesTheFrozenExactRowsWithoutReadingSourceRows() {
+        approveRun();
+        entity.setStatus("PUBLISHED");
+        entity.setCurrentVersionNo(8);
+        entity.setPublishedVersionNo(8);
+        entity.setArchitecturePlanMode("GENERATE");
+        entity.setArchitectureJson("""
+                {
+                  "planMode":"GENERATE",
+                  "applications":[{"id":"app-core","tables":["customers","accounts"]}],
+                  "relationships":[
+                    {"id":"customer-accounts","enabled":true,"preference":"AUTO","kind":"PARENT_CHILD",
+                     "parentSliceId":"app-core","parentTable":"customers","parentColumn":"customer_id",
+                     "childSliceId":"app-core","childTable":"accounts","childColumn":"customer_id"}
+                  ],
+                  "tablePlans":[],
+                  "fieldRules":[
+                    {"sliceId":"app-core","table":"customers","column":"customer_id",
+                     "dataType":"BIGINT","executionAction":"GENERATE","generator":"PADDED_SEQUENCE",
+                     "generatorParam1":"12","dependencyGroup":"customer-id"},
+                    {"sliceId":"app-core","table":"customers","column":"email_address",
+                     "dataType":"VARCHAR(320)","executionAction":"GENERATE","generator":"EMAIL",
+                     "generatorParam1":"GLOBAL","generatorParam2":"ANY"},
+                    {"sliceId":"app-core","table":"accounts","column":"account_id",
+                     "dataType":"BIGINT","executionAction":"GENERATE","generator":"PADDED_SEQUENCE",
+                     "generatorParam1":"12"},
+                    {"sliceId":"app-core","table":"accounts","column":"customer_id",
+                     "dataType":"BIGINT","executionAction":"GENERATE","generator":"PADDED_SEQUENCE",
+                     "generatorParam1":"12","dependencyGroup":"customer-id"}
+                  ]
+                }
+                """);
+        BusinessEntityMemberEntity customer = member(11L, 101L, "customers", "customer_id", "customer");
+        customer.setApplicationId("app-core");
+        customer.setSystemName("Core Banking");
+        customer.setDatasetId(201L);
+        BusinessEntityMemberEntity account = member(12L, 101L, "accounts", "account_id", "account");
+        account.setApplicationId("app-core");
+        account.setSystemName("Core Banking");
+        account.setDatasetId(201L);
+        when(entities.getDetail(1L)).thenReturn(new BusinessEntityService.BusinessEntityDetail(
+                entity, List.of(customer, account), null, Map.of(101L, "pg-source")));
+        when(synthetic.startGenerateForExecution(any(SyntheticGenService.GenPlan.class),
+                anyLong(), anyLong(), anyString(), anyString()))
+                .thenReturn(Map.of("id", "architecture-syn-1", "status", "PENDING"));
+
+        var target = new BusinessEntityEnterpriseService.ApplicationTargetRequest(
+                201L, "Core Banking", 102L, "uat", null, "REPLACE", "DELETE", 5000, true);
+        Map<String, Object> plan = service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest(
+                        "Exact architecture generation", "SYNTHETIC", "PROD", "UAT",
+                        "EXECUTE", null, null, null, List.of(target), 1000));
+        Map<String, Object> launch = service.launchExecutionPlan(((Number) plan.get("id")).longValue(),
+                new BusinessEntityEnterpriseService.LaunchRequest(null, null, null, null,
+                        null, null, 1000, null, null, "SINGLE", null, null));
+
+        assertEquals("SYNTHETIC", launch.get("engine"));
+        assertEquals(1000L, launch.get("rowsPerTable"));
+        assertEquals(true, launch.get("sourceIndependent"));
+        verifyNoInteractions(provisioning);
+        verify(synthetic).startGenerateForExecution(argThat(generation -> {
+            var childFk = generation.tables().stream().flatMap(table -> table.columns().stream())
+                    .filter(column -> column.fkTable() != null).findFirst().orElse(null);
+            return generation.tables().size() == 2
+                    && generation.tables().stream().allMatch(table -> table.rowCount().equals(1000L))
+                    && generation.targetSystems() != null
+                    && generation.targetSystems().size() == 1
+                    && Long.valueOf(102L).equals(generation.targetSystems().get(0).targetDataSourceId())
+                    && "uat".equals(generation.targetSystems().get(0).targetSchema())
+                    && generation.targetSystems().get(0).tables().size() == 2
+                    && childFk != null && Integer.valueOf(1).equals(childFk.fkMin())
+                    && Integer.valueOf(1).equals(childFk.fkMax());
+        }), anyLong(), anyLong(), anyString(), anyString());
+    }
+
+    @Test
+    void architectureSyntheticPlanGeneratesOneSharedCrossApplicationIdentityCohort() {
+        approveRun();
+        entity.setStatus("PUBLISHED");
+        entity.setCurrentVersionNo(9);
+        entity.setPublishedVersionNo(9);
+        entity.setArchitecturePlanMode("GENERATE");
+        entity.setArchitectureJson("""
+                {
+                  "planMode":"GENERATE",
+                  "applications":[
+                    {"id":"core","tables":["customers"]},
+                    {"id":"cards","tables":["CARD_CUSTOMERS"]}
+                  ],
+                  "relationships":[
+                    {"id":"same-customer","enabled":true,"preference":"AUTO","kind":"SAME_AS",
+                     "parentSliceId":"core","parentTable":"customers","parentColumn":"customer_no",
+                     "childSliceId":"cards","childTable":"CARD_CUSTOMERS","childColumn":"CORE_CUSTOMER_NO"}
+                  ],
+                  "tablePlans":[],
+                  "fieldRules":[
+                    {"sliceId":"core","table":"customers","column":"customer_id","dataType":"BIGINT",
+                     "executionAction":"GENERATE","generator":"PADDED_SEQUENCE","generatorParam1":"12"},
+                    {"sliceId":"core","table":"customers","column":"customer_no","dataType":"VARCHAR(20)",
+                     "executionAction":"GENERATE","generator":"ALPHANUMERIC","generatorParam1":"16",
+                     "dependencyGroup":"bank-customer-number"},
+                    {"sliceId":"core","table":"customers","column":"first_name","dataType":"VARCHAR(60)",
+                     "executionAction":"GENERATE","generator":"FIRST_NAME","generatorParam1":"GLOBAL",
+                     "dependencyGroup":"bank-customer-first-name"},
+                    {"sliceId":"cards","table":"CARD_CUSTOMERS","column":"CARD_CUSTOMER_ID","dataType":"NUMBER(12)",
+                     "executionAction":"GENERATE","generator":"PADDED_SEQUENCE","generatorParam1":"12"},
+                    {"sliceId":"cards","table":"CARD_CUSTOMERS","column":"CORE_CUSTOMER_NO","dataType":"VARCHAR2(20)",
+                     "executionAction":"GENERATE","generator":"ALPHANUMERIC","generatorParam1":"16",
+                     "dependencyGroup":"bank-customer-number"},
+                    {"sliceId":"cards","table":"CARD_CUSTOMERS","column":"FIRST_NAME","dataType":"VARCHAR2(60)",
+                     "executionAction":"GENERATE","generator":"FIRST_NAME","generatorParam1":"GLOBAL",
+                     "dependencyGroup":"bank-customer-first-name"}
+                  ]
+                }
+                """);
+        BusinessEntityMemberEntity core = member(11L, 101L, "customers", "customer_no", "core_customer");
+        core.setApplicationId("core");
+        core.setSystemName("Core Banking");
+        core.setDatasetId(201L);
+        BusinessEntityMemberEntity cards = member(12L, 103L, "CARD_CUSTOMERS", "CORE_CUSTOMER_NO", "card_customer");
+        cards.setApplicationId("cards");
+        cards.setSystemName("Card Servicing");
+        cards.setDatasetId(202L);
+        when(entities.getDetail(1L)).thenReturn(new BusinessEntityService.BusinessEntityDetail(
+                entity, List.of(core, cards), null, Map.of(101L, "core-source", 103L, "card-source")));
+        when(dataSources.findAllById(any())).thenReturn(List.of(source(101L, "POSTGRES"), source(103L, "ORACLE")));
+        when(datasets.findById(202L)).thenReturn(Optional.of(dataset(202L, 103L, 104L, "Card Scope")));
+        when(dataSources.findById(104L)).thenReturn(Optional.of(source(104L, "ORACLE")));
+        when(synthetic.startGenerateForExecution(any(SyntheticGenService.GenPlan.class),
+                anyLong(), anyLong(), anyString(), anyString()))
+                .thenReturn(Map.of("id", "architecture-syn-2", "status", "PENDING"));
+
+        List<BusinessEntityEnterpriseService.ApplicationTargetRequest> targets = List.of(
+                new BusinessEntityEnterpriseService.ApplicationTargetRequest(
+                        201L, "Core Banking", 102L, "uat", null, "REPLACE", "DELETE", 5000, true),
+                new BusinessEntityEnterpriseService.ApplicationTargetRequest(
+                        202L, "Card Servicing", 104L, "CARD_UAT", null, "REPLACE", "DELETE", 5000, true));
+        Map<String, Object> plan = service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest(
+                        "Cross-application identities", "SYNTHETIC", "PROD", "UAT",
+                        "EXECUTE", null, null, null, targets, 1000));
+        service.launchExecutionPlan(((Number) plan.get("id")).longValue(),
+                new BusinessEntityEnterpriseService.LaunchRequest(null, null, null, null,
+                        null, null, 1000, null, null, "SINGLE", null, null));
+
+        verify(synthetic).startGenerateForExecution(argThat(generation -> {
+            if (generation.tables().size() != 1 || generation.targetSystems() == null
+                    || generation.targetSystems().size() != 2) return false;
+            var coreProjection = generation.targetSystems().get(0).tables().get(0);
+            var cardProjection = generation.targetSystems().get(1).tables().get(0);
+            String coreIdentity = coreProjection.columns().stream()
+                    .filter(column -> "customer_no".equalsIgnoreCase(column.physicalColumn()))
+                    .map(SyntheticGenService.ColumnProjection::logicalColumn).findFirst().orElse(null);
+            String cardIdentity = cardProjection.columns().stream()
+                    .filter(column -> "CORE_CUSTOMER_NO".equalsIgnoreCase(column.physicalColumn()))
+                    .map(SyntheticGenService.ColumnProjection::logicalColumn).findFirst().orElse(null);
+            String coreName = coreProjection.columns().stream()
+                    .filter(column -> "first_name".equalsIgnoreCase(column.physicalColumn()))
+                    .map(SyntheticGenService.ColumnProjection::logicalColumn).findFirst().orElse(null);
+            String cardName = cardProjection.columns().stream()
+                    .filter(column -> "FIRST_NAME".equalsIgnoreCase(column.physicalColumn()))
+                    .map(SyntheticGenService.ColumnProjection::logicalColumn).findFirst().orElse(null);
+            return coreProjection.logicalTable().equals(cardProjection.logicalTable())
+                    && java.util.Objects.equals(coreIdentity, cardIdentity)
+                    && java.util.Objects.equals(coreName, cardName)
+                    && generation.tables().get(0).rowCount().equals(1000L);
+        }), anyLong(), anyLong(), anyString(), anyString());
+    }
+
+    @Test
+    void architectureSyntheticPlanRejectsPartitionedExecutionOverride() {
+        List<BusinessEntityEnterpriseService.ApplicationTargetRequest> targets =
+                configureTwoTargetSharedArchitecture();
+        Map<String, Object> plan = service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest(
+                        "Exact shared identities", "SYNTHETIC", "PROD", "UAT",
+                        "EXECUTE", null, null, null, targets, 1000));
+
+        ApiException error = assertThrows(ApiException.class, () -> service.launchExecutionPlan(
+                ((Number) plan.get("id")).longValue(),
+                new BusinessEntityEnterpriseService.LaunchRequest(null, null, null, null,
+                        null, null, 1000, null, null, "PARTITIONED", null, null)));
+
+        assertTrue(error.getMessage().contains("requires SINGLE execution mode"));
+        verify(synthetic, never()).startGenerateForExecution(any(SyntheticGenService.GenPlan.class),
+                anyLong(), anyLong(), anyString(), anyString());
+        assertEquals(0, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM be_execution_plan_runs WHERE execution_plan_id = ?",
+                Integer.class, plan.get("id")));
+    }
+
+    @Test
+    void architectureSyntheticSharedTargetBoundaryAllowsFiveHundredThousandAndRejectsTheNextRow() {
+        List<BusinessEntityEnterpriseService.ApplicationTargetRequest> targets =
+                configureTwoTargetSharedArchitecture();
+        Map<String, Object> boundaryPlan = service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest(
+                        "Shared identity boundary", "SYNTHETIC", "PROD", "UAT",
+                        "EXECUTE", null, null, null, targets, 500_000));
+
+        Map<String, Object> launch = service.launchExecutionPlan(
+                ((Number) boundaryPlan.get("id")).longValue(),
+                new BusinessEntityEnterpriseService.LaunchRequest(null, null, null, null,
+                        null, null, 500_000, null, null, "SINGLE", null, null));
+
+        assertEquals(500_000L, launch.get("plannedRows"));
+        verify(synthetic).startGenerateForExecution(argThat(generation ->
+                "SINGLE".equals(generation.executionMode())
+                        && generation.tables().size() == 1
+                        && generation.tables().get(0).rowCount().equals(500_000L)
+                        && generation.targetSystems() != null
+                        && generation.targetSystems().size() == 2),
+                anyLong(), anyLong(), anyString(), anyString());
+
+        Map<String, Object> overLimitPlan = service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest(
+                        "Shared identity over limit", "SYNTHETIC", "PROD", "UAT",
+                        "EXECUTE", null, null, null, targets, 500_001));
+        ApiException error = assertThrows(ApiException.class, () -> service.launchExecutionPlan(
+                ((Number) overLimitPlan.get("id")).longValue(),
+                new BusinessEntityEnterpriseService.LaunchRequest(null, null, null, null,
+                        null, null, 500_001, null, null, "SINGLE", null, null)));
+
+        assertTrue(error.getMessage().contains("limited to 500000 logical rows"));
+        assertTrue(error.getMessage().contains("requests 500001 logical rows"));
+        verify(synthetic, times(1)).startGenerateForExecution(any(SyntheticGenService.GenPlan.class),
+                anyLong(), anyLong(), anyString(), anyString());
+    }
+
+    @Test
     void approvedLookalikePlanStartsSyntheticJobAndRecordsRun() {
         approveRun();
         Map<String, Object> lookalike = service.createLookalikeProfile(1L,
                 new BusinessEntityEnterpriseService.LookalikeProfileRequest("Lookalike", "customer/account", "NO_RAW_VALUES", 25L));
-        when(synthetic.startGenerate(any(SyntheticGenService.GenPlan.class))).thenReturn(Map.of("id", "syn-1", "status", "PENDING"));
+        when(synthetic.startGenerateForExecution(any(SyntheticGenService.GenPlan.class),
+                anyLong(), anyLong(), anyString(), anyString()))
+                .thenReturn(Map.of("id", "syn-1", "status", "PENDING"));
         Map<String, Object> plan = service.createExecutionPlan(1L,
                 new BusinessEntityEnterpriseService.ExecutionPlanRequest("Approved synthetic", "SYNTHETIC_LOOKALIKE", "DEV", "UAT",
                         "APPROVED_RUN_READY", null, ((Number) lookalike.get("id")).longValue(), null));
@@ -453,14 +766,108 @@ class BusinessEntityEnterpriseServiceTest {
 
         assertEquals("SYNTHETIC", launch.get("engine"));
         assertEquals("syn-1", launch.get("runId"));
-        verify(synthetic).startGenerate(argThat(gen ->
+        verify(synthetic).startGenerateForExecution(argThat(gen ->
                 Long.valueOf(102L).equals(gen.targetDataSourceId())
                         && "uat".equals(gen.targetSchema())
                         && gen.tables().size() == 2
-                        && gen.tables().get(0).rowCount().equals(50L)));
+                        && gen.tables().get(0).rowCount().equals(50L)),
+                anyLong(), anyLong(), anyString(), anyString());
         Integer runs = jdbc.queryForObject("SELECT COUNT(*) FROM be_execution_plan_runs WHERE engine = 'SYNTHETIC'",
                 Integer.class);
         assertEquals(1, runs);
+    }
+
+    @Test
+    void legacyLookalikeOperationStillRequiresAProfile() {
+        approveRun();
+        publishGenerationArchitecture();
+        Map<String, Object> plan = service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest(
+                        "Legacy lookalike", "SYNTHETIC_LOOKALIKE", "DEV", "UAT",
+                        "APPROVED_RUN_READY", null, null, null));
+
+        ApiException error = assertThrows(ApiException.class, () -> service.launchExecutionPlan(
+                ((Number) plan.get("id")).longValue(),
+                new BusinessEntityEnterpriseService.LaunchRequest(102L, "uat", null, null,
+                        "REPLACE", "DELETE", null, 50L, 123L, "SINGLE", null, null)));
+
+        assertTrue(error.getMessage().contains("look-alike profile"));
+        verifyNoInteractions(synthetic);
+    }
+
+    private List<BusinessEntityEnterpriseService.ApplicationTargetRequest> configureTwoTargetSharedArchitecture() {
+        approveRun();
+        entity.setStatus("PUBLISHED");
+        entity.setCurrentVersionNo(10);
+        entity.setPublishedVersionNo(10);
+        entity.setArchitecturePlanMode("GENERATE");
+        entity.setArchitectureJson("""
+                {
+                  "planMode":"GENERATE",
+                  "applications":[
+                    {"id":"core","tables":["customers"]},
+                    {"id":"cards","tables":["CARD_CUSTOMERS"]}
+                  ],
+                  "relationships":[
+                    {"id":"same-customer","enabled":true,"preference":"AUTO","kind":"SAME_AS",
+                     "parentSliceId":"core","parentTable":"customers","parentColumn":"customer_no",
+                     "childSliceId":"cards","childTable":"CARD_CUSTOMERS","childColumn":"CORE_CUSTOMER_NO"}
+                  ],
+                  "tablePlans":[],
+                  "fieldRules":[
+                    {"sliceId":"core","table":"customers","column":"customer_no","dataType":"VARCHAR(20)",
+                     "executionAction":"GENERATE","generator":"ALPHANUMERIC","generatorParam1":"16",
+                     "dependencyGroup":"bank-customer-number"},
+                    {"sliceId":"cards","table":"CARD_CUSTOMERS","column":"CORE_CUSTOMER_NO","dataType":"VARCHAR2(20)",
+                     "executionAction":"GENERATE","generator":"ALPHANUMERIC","generatorParam1":"16",
+                     "dependencyGroup":"bank-customer-number"}
+                  ]
+                }
+                """);
+        BusinessEntityMemberEntity core = member(11L, 101L, "customers", "customer_no", "core_customer");
+        core.setApplicationId("core");
+        core.setSystemName("Core Banking");
+        core.setDatasetId(201L);
+        BusinessEntityMemberEntity cards = member(12L, 103L, "CARD_CUSTOMERS", "CORE_CUSTOMER_NO", "card_customer");
+        cards.setApplicationId("cards");
+        cards.setSystemName("Card Servicing");
+        cards.setDatasetId(202L);
+        when(entities.getDetail(1L)).thenReturn(new BusinessEntityService.BusinessEntityDetail(
+                entity, List.of(core, cards), null, Map.of(101L, "core-source", 103L, "card-source")));
+        when(dataSources.findAllById(any())).thenReturn(List.of(source(101L, "POSTGRES"), source(103L, "ORACLE")));
+        when(datasets.findById(202L)).thenReturn(Optional.of(dataset(202L, 103L, 104L, "Card Scope")));
+        when(dataSources.findById(104L)).thenReturn(Optional.of(source(104L, "ORACLE")));
+        when(synthetic.startGenerateForExecution(any(SyntheticGenService.GenPlan.class),
+                anyLong(), anyLong(), anyString(), anyString()))
+                .thenReturn(Map.of("id", "architecture-shared", "status", "PENDING"));
+        return List.of(
+                new BusinessEntityEnterpriseService.ApplicationTargetRequest(
+                        201L, "Core Banking", 102L, "uat", null, "REPLACE", "DELETE", 5000, true),
+                new BusinessEntityEnterpriseService.ApplicationTargetRequest(
+                        202L, "Card Servicing", 104L, "CARD_UAT", null, "REPLACE", "DELETE", 5000, true));
+    }
+
+    private void publishGenerationArchitecture() {
+        entity.setStatus("PUBLISHED");
+        entity.setCurrentVersionNo(5);
+        entity.setPublishedVersionNo(5);
+        entity.setArchitecturePlanMode("GENERATE");
+        entity.setArchitectureJson("""
+                {
+                  "planMode":"GENERATE",
+                  "applications":[{"id":"app-core","tables":["customers"]}],
+                  "relationships":[],
+                  "tablePlans":[],
+                  "fieldRules":[
+                    {"sliceId":"app-core","table":"customers","column":"customer_id",
+                     "dataType":"BIGINT","executionAction":"GENERATE","generator":"NUMERIC_STRING",
+                     "generatorParam1":"12","dependencyGroup":"customer-id"},
+                    {"sliceId":"app-core","table":"customers","column":"email_address",
+                     "dataType":"VARCHAR(320)","executionAction":"GENERATE","generator":"EMAIL",
+                     "generatorParam1":"GLOBAL","generatorParam2":"ANY"}
+                  ]
+                }
+                """);
     }
 
     private void approveRun() {
@@ -579,6 +986,11 @@ class BusinessEntityEnterpriseServiceTest {
                   engine_run_id VARCHAR(120), engine_status VARCHAR(80), status VARCHAR(40), launch_request_json CLOB,
                   launch_result_json CLOB, loader_strategy_json CLOB, created_by VARCHAR(200),
                   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP)
+                """);
+        jdbc.execute("""
+                CREATE TABLE synthetic_generation_jobs (
+                  id VARCHAR(80) PRIMARY KEY, status VARCHAR(30), plan_json CLOB,
+                  started_at TIMESTAMP, updated_at TIMESTAMP)
                 """);
     }
 }

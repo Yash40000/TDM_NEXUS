@@ -8,6 +8,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.http.converter.HttpMessageNotReadableException;
 
 import java.util.Map;
 import java.util.UUID;
@@ -60,6 +61,14 @@ public class GlobalExceptionHandler {
         failure("VALIDATION_FAILED", HttpStatus.CONFLICT.value(), request, e.getClass(), null);
         return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
                 "error", "This record changed after you opened it. Refresh and retry your changes."));
+    }
+
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    public ResponseEntity<Map<String, String>> unreadable(HttpMessageNotReadableException e,
+                                                           HttpServletRequest request) {
+        failure("VALIDATION_FAILED", HttpStatus.BAD_REQUEST.value(), request, e.getClass(), null);
+        return ResponseEntity.badRequest().body(Map.of(
+                "error", "Malformed JSON or an unsupported request field was supplied."));
     }
 
     @ExceptionHandler(Exception.class)

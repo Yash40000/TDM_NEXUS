@@ -14,6 +14,8 @@ import java.io.IOException;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
+import java.nio.charset.StandardCharsets;
+import org.springframework.web.util.UriUtils;
 
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE)
@@ -34,7 +36,12 @@ public class AccessControlFilter extends OncePerRequestFilter {
         String correlationId = correlationId(request.getHeader(CORRELATION_ID_HEADER));
         request.setAttribute(CORRELATION_ID_ATTRIBUTE, correlationId);
         response.setHeader(CORRELATION_ID_HEADER, correlationId);
-        String path = request.getRequestURI();
+        String rawPath = contextRelativePath(request);
+        if (unsafeApiPath(rawPath)) {
+            writeJson(response, HttpServletResponse.SC_BAD_REQUEST, "Encoded or ambiguous API paths are not allowed");
+            return;
+        }
+        String path = authorizationPath(rawPath);
         if (!path.startsWith("/api/") || isPublicApi(path)) {
             filterChain.doFilter(request, response);
             return;
@@ -83,6 +90,56 @@ public class AccessControlFilter extends OncePerRequestFilter {
     private static String correlationId(String supplied) {
         if (supplied != null && supplied.matches("[A-Za-z0-9._-]{8,64}")) return supplied;
         return UUID.randomUUID().toString();
+    }
+
+    /**
+     * Servlet containers may retain matrix parameters in requestURI even though handler mapping
+     * resolves the segment before ';'. Permission selection must use the same normalized path or a
+     * suffix such as `/samples;x=1` could fall through to the broader Business Entity permission.
+     */
+    static String authorizationPath(String rawPath) {
+        if (rawPath == null) return null;
+        String decoded = UriUtils.decode(rawPath, StandardCharsets.UTF_8);
+        if (decoded.indexOf('%') >= 0)
+            throw new IllegalArgumentException("Residual path encoding is not allowed");
+        if (decoded.indexOf(';') < 0) return decoded;
+        StringBuilder clean = new StringBuilder(decoded.length());
+        boolean matrix = false;
+        for (int index = 0; index < decoded.length(); index++) {
+            char current = decoded.charAt(index);
+            if (current == ';') {
+                matrix = true;
+            } else if (current == '/') {
+                matrix = false;
+                clean.append(current);
+            } else if (!matrix) {
+                clean.append(current);
+            }
+        }
+        return clean.toString();
+    }
+
+    static boolean unsafeApiPath(String rawPath) {
+        if (rawPath == null) return false;
+        String matrixFree;
+        try { matrixFree = authorizationPath(rawPath); }
+        catch (IllegalArgumentException exception) { return rawPath.startsWith("/"); }
+        if (matrixFree.contains("//")) return true;
+        if (!matrixFree.startsWith("/api/")) return false;
+        if (matrixFree.indexOf('\\') >= 0 || matrixFree.indexOf('\u0000') >= 0) return true;
+        return java.util.Arrays.stream(matrixFree.split("/", -1))
+                .anyMatch(segment -> ".".equals(segment) || "..".equals(segment));
+    }
+
+    private static String contextRelativePath(HttpServletRequest request) {
+        String uri = request.getRequestURI();
+        String context = request.getContextPath();
+        if (uri != null && context != null && !context.isEmpty() && uri.startsWith(context))
+            return uri.substring(context.length());
+        if (uri != null) return uri;
+        String servlet = request.getServletPath();
+        String info = request.getPathInfo();
+        return servlet == null ? null : servlet + (info == null ? "" : info);
     }
 
     private boolean isPublicApi(String path) {
@@ -142,7 +199,12 @@ public class AccessControlFilter extends OncePerRequestFilter {
         }
         if (path.startsWith("/api/datasets")) return read ? "datascope.read" : "datascope.manage";
         if (path.startsWith("/api/datascope")) return read ? "datascope.read" : "datascope.manage";
+        if (path.startsWith("/api/entity-architectures")) return read ? "datascope.read" : "datascope.manage";
         if (path.startsWith("/api/business-entities")) {
+            if (read && (path.matches("/api/business-entities/execution-plans/[^/]+/(samples|logs|artifacts)/?")
+                    || path.matches("/api/business-entities/execution-plans/[^/]+/artifacts/[^/]+/download/?"))) {
+                return "provision.read";
+            }
             if (path.contains("/governance-requests/") && (path.endsWith("/approve") || path.endsWith("/reject"))) {
                 return "provision.approve";
             }
@@ -174,6 +236,14 @@ public class AccessControlFilter extends OncePerRequestFilter {
         if (path.startsWith("/api/test-data")) return read ? "provision.read" : "provision.run";
         if (path.startsWith("/api/sync")) return read ? "virtualization.read" : "virtualization.manage";
         if (path.startsWith("/api/mainframe") || path.startsWith("/api/copybook")) return read ? "mainframe.read" : "mainframe.manage";
+        if (path.startsWith("/api/agent/requirements/connectors")) {
+            if (read || path.endsWith("/preview") || path.endsWith("/import")) return "assistant.use";
+            return "assistant.manage";
+        }
+        if (path.startsWith("/api/agent/requirements/learning-candidates")) return "assistant.manage";
+        if (path.startsWith("/api/agent/requirements/")
+                && (path.endsWith("/approve") || path.endsWith("/reject"))) return "provision.approve";
+        if (path.startsWith("/api/agent/requirements")) return "assistant.use";
         if (path.startsWith("/api/agent/data-store") && !read) return "assistant.manage";
         if (path.startsWith("/api/agent/runs/") && path.endsWith("/approve-plan")) return "provision.approve";
         if (path.startsWith("/api/ai") || path.startsWith("/api/agent")) return "assistant.use";
@@ -181,6 +251,16 @@ public class AccessControlFilter extends OncePerRequestFilter {
     }
 
     String requiredAdditionalPermission(String method, String path) {
+        if (path.startsWith("/api/agent/requirements/")
+                && !path.startsWith("/api/agent/requirements/learning-candidates")
+                && (path.endsWith("/approve") || path.endsWith("/reject"))) {
+            return "assistant.use";
+        }
+        if ("GET".equalsIgnoreCase(method)
+                && (path.matches("/api/business-entities/execution-plans/[^/]+/samples/?")
+                || path.matches("/api/business-entities/execution-plans/[^/]+/artifacts/[^/]+/download/?"))) {
+            return "query.run";
+        }
         if ("POST".equalsIgnoreCase(method) && path.equals("/api/topologies/sample")) {
             return "datasource.manage";
         }

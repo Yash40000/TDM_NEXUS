@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import { ActionIcon, Alert, Badge, Button, Group, Modal, Select, Stack, Table, Text, TextInput, Textarea, Tooltip } from '@mantine/core';
+import { ActionIcon, Alert, Badge, Button, Group, Modal, Select, Stack, Switch, Table, Text, TextInput, Textarea, Tooltip } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import { IconAlertTriangle, IconFilter, IconPlus, IconTrash } from '@tabler/icons-react';
 import { useQuery } from '@tanstack/react-query';
@@ -145,8 +145,17 @@ export function TablePlanningWorkspace({ opened, application, table, plan, readO
               <Table.Thead><Table.Tr><Table.Th>Column</Table.Th><Table.Th>Operator</Table.Th><Table.Th>Value</Table.Th><Table.Th>Second value</Table.Th><Table.Th w={54}></Table.Th></Table.Tr></Table.Thead>
               <Table.Tbody>
                 {(draft?.criteria || []).map((criterion) => <Table.Tr key={criterion.id}>
-                  <Table.Td><Select searchable data={columnOptions} value={criterion.column || null} disabled={readOnly} placeholder="Choose column" onChange={(value) => updateCriterion(criterion.id, { column: value || '' })} /></Table.Td>
-                  <Table.Td><Select data={operators} value={criterion.operator} disabled={readOnly} onChange={(value) => updateCriterion(criterion.id, { operator: (value || 'EQ') as SelectionOperator, value: '', secondValue: '' })} /></Table.Td>
+                  <Table.Td><Select searchable allowDeselect={false} nothingFoundMessage="No columns match your search" data={columnOptions} value={criterion.column || null} disabled={readOnly} placeholder="Choose column" onChange={(value) => {
+                    const column = columns.find((candidate) => candidate.column === value);
+                    const allowed = operatorOptionsFor(column);
+                    updateCriterion(criterion.id, {
+                      column: value || '',
+                      operator: allowed.some((option) => option.value === criterion.operator) ? criterion.operator : 'EQ',
+                      value: '',
+                      secondValue: ''
+                    });
+                  }} /></Table.Td>
+                  <Table.Td><Select searchable allowDeselect={false} nothingFoundMessage="No compatible operators match your search" data={operatorOptionsFor(columns.find((column) => column.column === criterion.column))} value={criterion.operator} disabled={readOnly} onChange={(value) => updateCriterion(criterion.id, { operator: (value || 'EQ') as SelectionOperator, value: '', secondValue: '' })} /></Table.Td>
                   <Table.Td><TextInput value={criterion.value || ''} disabled={readOnly || noValueOperator(criterion.operator)} placeholder={criterion.operator === 'IN' || criterion.operator === 'NOT_IN' ? 'A, B, C' : 'value'} onChange={(event) => updateCriterion(criterion.id, { value: event.currentTarget.value })} /></Table.Td>
                   <Table.Td><TextInput value={criterion.secondValue || ''} disabled={readOnly || criterion.operator !== 'BETWEEN'} placeholder="upper value" onChange={(event) => updateCriterion(criterion.id, { secondValue: event.currentTarget.value })} /></Table.Td>
                   <Table.Td>{!readOnly ? <Tooltip label="Remove criterion"><ActionIcon color="red" variant="subtle" onClick={() => setDraft((current) => current ? { ...current, validatedAt: null, criteria: current.criteria.filter((item) => item.id !== criterion.id) } : current)}><IconTrash size={16} /></ActionIcon></Tooltip> : null}</Table.Td>
@@ -156,6 +165,47 @@ export function TablePlanningWorkspace({ opened, application, table, plan, readO
           </Table.ScrollContainer>
           {!draft?.criteria.length ? <div className="entity-table-plan-empty"><Text fw={700}>No column criteria</Text><Text c="dimmed" size="sm">This table currently has no structured row restriction.</Text></div> : null}
         </div>
+      </section>
+
+      <section className="entity-table-plan-section">
+        <div><Text fw={740}>Relationship traversal</Text><Text c="dimmed" size="sm">Choose whether this table participates in entity walking. Independent tables ignore Q1 and Q2.</Text></div>
+        <Group mt="md" align="end">
+          <Select
+            label="Traversal strategy"
+            data={[
+              { value: 'INHERIT', label: 'Related · use governed relationships' },
+              { value: 'INDEPENDENT', label: 'Independent · no relationship traversal' }
+            ]}
+            value={draft?.strategy || 'INHERIT'}
+            disabled={readOnly}
+            allowDeselect={false}
+            onChange={(value) => setDraft((current) => current ? {
+              ...current,
+              strategy: value === 'INDEPENDENT' ? 'INDEPENDENT' : 'INHERIT',
+              traverseParents: value === 'INDEPENDENT' ? false : current.traverseParents,
+              traverseChildren: value === 'INDEPENDENT' ? false : current.traverseChildren,
+              validatedAt: null
+            } : current)}
+          />
+          <Switch
+            label="Q1 required parents"
+            checked={Boolean(draft?.traverseParents)}
+            disabled={readOnly || draft?.strategy === 'INDEPENDENT'}
+            onChange={(event) => {
+              const checked = event.currentTarget.checked;
+              setDraft((current) => current ? { ...current, traverseParents: checked, validatedAt: null } : current);
+            }}
+          />
+          <Switch
+            label="Q2 dependent children"
+            checked={Boolean(draft?.traverseChildren)}
+            disabled={readOnly || draft?.strategy === 'INDEPENDENT'}
+            onChange={(event) => {
+              const checked = event.currentTarget.checked;
+              setDraft((current) => current ? { ...current, traverseChildren: checked, validatedAt: null } : current);
+            }}
+          />
+        </Group>
       </section>
 
       <section className="entity-table-plan-section is-predicate">
@@ -168,7 +218,10 @@ export function TablePlanningWorkspace({ opened, application, table, plan, readO
           disabled={readOnly}
           value={draft?.subsetWhereClause || ''}
           placeholder="status = 'ACTIVE' AND opened_at >= DATE '2025-01-01'"
-          onChange={(event) => setDraft((current) => current ? { ...current, subsetWhereClause: event.currentTarget.value, validatedAt: null } : current)}
+          onChange={(event) => {
+            const value = event.currentTarget.value;
+            setDraft((current) => current ? { ...current, subsetWhereClause: value, validatedAt: null } : current);
+          }}
         />
         <Text size="xs" c="dimmed">Structured criteria and this predicate are both applied. Validation uses the selected database engine, so invalid identifiers or dialect syntax fail here instead of during a run.</Text>
       </section>
@@ -177,7 +230,7 @@ export function TablePlanningWorkspace({ opened, application, table, plan, readO
 }
 
 export function emptyPlan(sliceId: string, table: string): EntityTablePlan {
-  return { sliceId, table, subsetWhereClause: '', criteria: [], traverseParents: true, traverseChildren: true, validatedAt: null };
+  return { sliceId, table, subsetWhereClause: '', criteria: [], traverseParents: true, traverseChildren: true, strategy: 'INHERIT', validatedAt: null };
 }
 
 function newCriterion(column: string): ColumnSelectionCriterion {
@@ -191,5 +244,30 @@ function noValueOperator(operator: SelectionOperator) {
 function columnType(column: DataColumn) {
   const type = String(column.type || 'unknown').toUpperCase();
   const size = Number(column.size);
-  return Number.isFinite(size) && size > 0 && size < 2_147_483_647 ? `${type}(${size})` : type;
+  if (!Number.isFinite(size) || size <= 0) return type;
+  if (size >= 2_147_483_647) return `${type}(MAX)`;
+  const scale = Number(column.scale);
+  return Number.isFinite(scale) && scale >= 0 && /DECIMAL|NUMERIC|NUMBER/.test(type)
+    ? `${type}(${Math.trunc(size)},${Math.trunc(scale)})`
+    : `${type}(${Math.trunc(size)})`;
+}
+
+function operatorOptionsFor(column?: DataColumn) {
+  if (!column) return operators;
+  const type = String(column.type || '').toUpperCase();
+  const isText = /CHAR|TEXT|CLOB|STRING|XML|JSON/.test(type);
+  const isOrdered = /INT|DEC|NUM|REAL|FLOAT|DOUBLE|DATE|TIME|YEAR|MONEY/.test(type);
+  const allowed = new Set<SelectionOperator>(['EQ', 'NE', 'IN', 'NOT_IN', 'IS_NULL', 'IS_NOT_NULL']);
+  if (isText) {
+    allowed.add('LIKE');
+    allowed.add('NOT_LIKE');
+  }
+  if (isOrdered) {
+    allowed.add('GT');
+    allowed.add('GTE');
+    allowed.add('LT');
+    allowed.add('LTE');
+    allowed.add('BETWEEN');
+  }
+  return operators.filter((operator) => allowed.has(operator.value));
 }

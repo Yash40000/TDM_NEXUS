@@ -1,5 +1,7 @@
 package io.forgetdm.businessentity;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.forgetdm.audit.AuditService;
 import io.forgetdm.common.ApiException;
 import io.forgetdm.dataset.DataSetDefinitionEntity;
@@ -21,6 +23,7 @@ import java.util.stream.Collectors;
 
 @Service
 public class BusinessEntityService {
+    private static final ObjectMapper ARCHITECTURE_MAPPER = new ObjectMapper();
     private final BusinessEntityDefinitionRepository defs;
     private final BusinessEntityMemberRepository members;
     private final DataSetDefinitionRepository datasets;
@@ -184,7 +187,7 @@ public class BusinessEntityService {
         body.setBusinessKeyColumns(rootKeys);
         BusinessEntityDefinitionEntity saved = create(body);
         Map<String, DataSetDefinitionEntity> executableSlices = createArchitectureDataScopeSlices(
-                saved, requestedMembers, rootTable, rootKeys);
+                saved, requestedMembers, rootTable, rootKeys, null);
         for (BusinessEntityMemberEntity member : requestedMembers) {
             DataSetDefinitionEntity slice = executableSlices.get(applicationScope(member));
             if (slice != null) member.setDatasetId(slice.getId());
@@ -215,7 +218,8 @@ public class BusinessEntityService {
             BusinessEntityDefinitionEntity entity,
             List<BusinessEntityMemberEntity> requestedMembers,
             String rootTable,
-            String rootKeys) {
+            String rootKeys,
+            String graphJson) {
         Map<String, List<BusinessEntityMemberEntity>> grouped = requestedMembers.stream()
                 .collect(Collectors.groupingBy(BusinessEntityService::applicationScope,
                         LinkedHashMap::new, Collectors.toList()));
@@ -239,7 +243,8 @@ public class BusinessEntityService {
             definition.setDataSourceId(first.getDataSourceId());
             definition.setSchemaName(first.getSchemaName());
             definition.setDriverTable(driver.getTableName());
-            definition.setDriverFilter(driver.getSubsetWhereClause());
+            definition.setDriverFilter(trimToNull(driver.getCompiledFilterExpr()) != null
+                    ? driver.getCompiledFilterExpr() : driver.getSubsetWhereClause());
             definition.setGlobalQ1(true);
             definition.setGlobalQ2(true);
             DataSetDefinitionEntity savedDefinition = dataSetService.create(definition);
@@ -253,14 +258,16 @@ public class BusinessEntityService {
                 profile.setTargetTableName(trimToNull(member.getTableAlias()) == null
                         ? member.getTableName() : member.getTableAlias());
                 profile.setIncluded(member.isIncludeInSubset());
-                profile.setFilterExpr(member.getSubsetWhereClause());
-                profile.setReferentialStrategy("INHERIT");
+                profile.setFilterExpr(trimToNull(member.getCompiledFilterExpr()) != null
+                        ? member.getCompiledFilterExpr() : member.getSubsetWhereClause());
+                profile.setReferentialStrategy(normalizeTraversalStrategy(member.getTraversalStrategy()));
                 profile.setQ1Mode(member.isTraverseParents() ? "YES" : "NO");
                 profile.setQ2Mode(member.isTraverseChildren() ? "YES" : "NO");
                 profile.setLoadPriority(member.getOrdinalNo());
                 profiles.add(profile);
             }
             dataSetService.saveProfiles(savedDefinition.getId(), profiles);
+            persistIntraSliceRelationships(savedDefinition.getId(), first.getApplicationId(), graphJson);
             created.put(entry.getKey(), savedDefinition);
         }
         return created;
@@ -268,12 +275,88 @@ public class BusinessEntityService {
 
     private static String architectureSliceName(BusinessEntityDefinitionEntity entity,
                                                 BusinessEntityMemberEntity member) {
-        String base = "EA-" + entity.getId() + "-" + displayApplication(member);
+        String scope = applicationScope(member);
+        String suffix = Integer.toUnsignedString(scope.hashCode(), 16);
+        String base = "EA-" + entity.getId() + "-v" + Math.max(1, entity.getCurrentVersionNo() + 1)
+                + "-" + displayApplication(member) + "-" + suffix;
         String clean = base.replaceAll("[^A-Za-z0-9._-]+", "-")
                 .replaceAll("-+", "-")
                 .replaceAll("^-|-$", "");
-        if (clean.length() > 64) clean = clean.substring(0, 64).replaceAll("-$", "");
+        if (clean.length() > 64) {
+            int suffixLength = suffix.length() + 1;
+            clean = clean.substring(0, Math.max(1, 64 - suffixLength)).replaceAll("-$", "") + "-" + suffix;
+        }
         return clean.length() >= 8 ? clean : "EA-" + entity.getId() + "-application";
+    }
+
+    /** Compile the current validated architecture draft into one executable DataScope per application. */
+    @Transactional
+    public BusinessEntityDetail compileArchitectureDataScopes(Long entityId) {
+        BusinessEntityDefinitionEntity entity = get(entityId);
+        if (trimToNull(entity.getArchitectureJson()) == null) {
+            throw ApiException.bad("Business Entity is not a durable Entity Architecture workspace");
+        }
+        if (!"DRAFT".equalsIgnoreCase(entity.getStatus())) {
+            throw ApiException.conflict("Only an Entity Architecture draft can be compiled");
+        }
+        List<BusinessEntityMemberEntity> requestedMembers =
+                members.findByEntityIdOrderByOrdinalNoAscIdAsc(entityId);
+        if (requestedMembers.isEmpty()) throw ApiException.bad("Entity architecture has no selected tables");
+        Map<String, DataSetDefinitionEntity> slices = createArchitectureDataScopeSlices(
+                entity, requestedMembers, entity.getRootTable(), entity.getBusinessKeyColumns(),
+                entity.getArchitectureGraphJson());
+        requestedMembers.forEach(member -> {
+            DataSetDefinitionEntity slice = slices.get(applicationScope(member));
+            if (slice != null) member.setDatasetId(slice.getId());
+        });
+        BusinessEntityMemberEntity root = requestedMembers.stream()
+                .filter(member -> Objects.equals(norm(member.getApplicationId()), norm(entity.getRootApplicationId())))
+                .filter(member -> Objects.equals(norm(member.getTableName()), norm(entity.getRootTable())))
+                .findFirst()
+                .orElseGet(() -> requestedMembers.stream()
+                        .filter(member -> Objects.equals(norm(member.getTableName()), norm(entity.getRootTable())))
+                        .findFirst().orElse(requestedMembers.get(0)));
+        DataSetDefinitionEntity primary = slices.get(applicationScope(root));
+        if (primary == null) throw ApiException.bad("Could not resolve the primary application DataScope");
+        entity.setPrimaryDatasetId(primary.getId());
+        entity.setUpdatedAt(Instant.now());
+        defs.save(entity);
+        members.saveAll(requestedMembers);
+        return getDetail(entityId);
+    }
+
+    private void persistIntraSliceRelationships(Long datasetId, String applicationId, String graphJson) {
+        if (trimToNull(applicationId) == null || trimToNull(graphJson) == null) return;
+        try {
+            JsonNode rows = ARCHITECTURE_MAPPER.readTree(graphJson);
+            if (!rows.isArray()) throw ApiException.bad("Architecture relationships must be a JSON array");
+            for (JsonNode row : rows) {
+                if (!applicationId.equals(row.path("parentSliceId").asText())
+                        || !applicationId.equals(row.path("childSliceId").asText())) continue;
+                if (!row.path("enabled").asBoolean(true)
+                        || "NONE".equalsIgnoreCase(row.path("preference").asText())) continue;
+                String source = row.path("source").asText("ENTITY_ARCHITECTURE");
+                if ("DB_CATALOG".equalsIgnoreCase(source)
+                        && !"TOOL".equalsIgnoreCase(row.path("preference").asText())) continue;
+                UserDefinedRelationshipEntity rel = new UserDefinedRelationshipEntity();
+                rel.setRelName(trimToNull(row.path("id").asText()) == null
+                        ? row.path("parentTable").asText() + "_" + row.path("childTable").asText()
+                        : row.path("id").asText());
+                rel.setParentTable(row.path("parentTable").asText());
+                rel.setParentColumns(row.path("parentColumn").asText());
+                rel.setChildTable(row.path("childTable").asText());
+                rel.setChildColumns(row.path("childColumn").asText());
+                rel.setNote("Entity Architecture source=" + source
+                        + " preference=" + row.path("preference").asText("AUTO")
+                        + " q1=" + row.path("q1").asBoolean(true)
+                        + " q2=" + row.path("q2").asBoolean(true));
+                dataSetService.createUserRel(datasetId, rel);
+            }
+        } catch (ApiException e) {
+            throw e;
+        } catch (Exception e) {
+            throw ApiException.bad("Architecture relationship graph is invalid: " + e.getMessage());
+        }
     }
 
     private static String displayApplication(BusinessEntityMemberEntity member) {
@@ -285,6 +368,7 @@ public class BusinessEntityService {
     @Transactional
     public BusinessEntityDefinitionEntity update(Long id, BusinessEntityDefinitionEntity body) {
         BusinessEntityDefinitionEntity existing = get(id);
+        assertArchitectureEditable(existing);
         Long ownerUserId = existing.getOwnerUserId();
         String ownerUsername = existing.getOwnerUsername();
         Long ownerGroupId = existing.getOwnerGroupId();
@@ -316,6 +400,7 @@ public class BusinessEntityService {
     @Transactional
     public List<BusinessEntityMemberEntity> replaceMembers(Long entityId, List<BusinessEntityMemberEntity> incoming) {
         BusinessEntityDefinitionEntity entity = get(entityId);
+        assertArchitectureEditable(entity);
         List<BusinessEntityMemberEntity> existing = members.findByEntityIdOrderByOrdinalNoAscIdAsc(entityId);
         Map<String, BusinessEntityMemberEntity> existingByLogicalKey = existing.stream()
                 .collect(Collectors.toMap(this::memberKey, m -> m, (first, ignored) -> first, LinkedHashMap::new));
@@ -521,6 +606,7 @@ public class BusinessEntityService {
             BusinessEntityMemberEntity m = new BusinessEntityMemberEntity();
             m.setEntityId(entityId);
             m.setSystemName(trimToNull(raw.getSystemName()));
+            m.setApplicationId(trimToNull(raw.getApplicationId()));
             m.setDataSourceId(raw.getDataSourceId());
             m.setSchemaName(trimToNull(raw.getSchemaName()));
             m.setDatasetId(raw.getDatasetId());
@@ -533,6 +619,8 @@ public class BusinessEntityService {
             m.setFieldRulesJson(trimToNull(raw.getFieldRulesJson()));
             m.setSelectionCriteriaJson(trimToNull(raw.getSelectionCriteriaJson()));
             m.setSubsetWhereClause(trimToNull(raw.getSubsetWhereClause()));
+            m.setCompiledFilterExpr(trimToNull(raw.getCompiledFilterExpr()));
+            m.setTraversalStrategy(normalizeTraversalStrategy(raw.getTraversalStrategy()));
             m.setTraverseParents(raw.isTraverseParents());
             m.setTraverseChildren(raw.isTraverseChildren());
             m.setIncludeInSubset(raw.isIncludeInSubset());
@@ -565,8 +653,25 @@ public class BusinessEntityService {
     }
 
     private static String applicationScope(BusinessEntityMemberEntity member) {
+        String applicationId = trimToNull(member.getApplicationId());
+        if (applicationId != null) return "application|" + norm(applicationId);
         return String.valueOf(member.getDataSourceId()) + "|"
                 + norm(member.getSchemaName()) + "|" + norm(member.getSystemName());
+    }
+
+    private static String normalizeTraversalStrategy(String value) {
+        String normalized = trimToNull(value);
+        normalized = normalized == null ? "INHERIT" : normalized.toUpperCase(Locale.ROOT);
+        if (!Set.of("INHERIT", "INDEPENDENT").contains(normalized)) {
+            throw ApiException.bad("traversalStrategy must be INHERIT or INDEPENDENT");
+        }
+        return normalized;
+    }
+
+    private static void assertArchitectureEditable(BusinessEntityDefinitionEntity entity) {
+        if (trimToNull(entity.getArchitectureJson()) != null && "PUBLISHED".equalsIgnoreCase(entity.getStatus())) {
+            throw ApiException.conflict("Published Entity Architecture is read-only; explicitly create an edit draft first");
+        }
     }
 
     private static String norm(String s) {

@@ -164,19 +164,61 @@ public class BusinessEntitySnapshotService {
         if (!missing.isEmpty()) {
             throw ApiException.bad("Rollback target VDB is missing for " + missing.size() + " source snapshot(s).");
         }
-        Set<String> executed = new LinkedHashSet<>();
+        // Capture every target's current state before changing any member. This turns the
+        // coordinated rewind into a compensatable operation: if member N fails, members
+        // 1..N-1 can be restored to the exact pre-rewind state instead of leaving a silently
+        // split environment.
+        Map<Long, Long> safetySnapshots = new LinkedHashMap<>();
         for (Map<String, Object> action : actions) {
-            Long vSnapId = (Long) action.get("virtualSnapshotId");
             Long vdbId = (Long) action.get("targetVdbId");
-            if (vSnapId == null || vdbId == null) continue;
-            String key = vdbId + "|" + vSnapId;
-            if (!executed.add(key)) continue;
-            virtualization.refresh(vdbId, vSnapId);
+            if (vdbId == null || safetySnapshots.containsKey(vdbId)) continue;
+            VirtualSnapshotEntity safety = virtualization.snapshotVdb(vdbId,
+                    "Before coordinated entity rewind " + snapshotId, false);
+            if (safety == null || safety.getId() == null) {
+                throw ApiException.conflict("Could not capture a safety snapshot for target VDB " + vdbId
+                        + "; no entity member was rewound.");
+            }
+            safetySnapshots.put(vdbId, safety.getId());
+        }
+
+        Set<String> executed = new LinkedHashSet<>();
+        List<Long> changedVdbs = new ArrayList<>();
+        try {
+            for (Map<String, Object> action : actions) {
+                Long vSnapId = (Long) action.get("virtualSnapshotId");
+                Long vdbId = (Long) action.get("targetVdbId");
+                if (vSnapId == null || vdbId == null) continue;
+                String key = vdbId + "|" + vSnapId;
+                if (!executed.add(key)) continue;
+                virtualization.rewind(vdbId, vSnapId);
+                changedVdbs.add(vdbId);
+            }
+        } catch (RuntimeException failure) {
+            List<Long> compensationFailed = new ArrayList<>();
+            Collections.reverse(changedVdbs);
+            for (Long vdbId : changedVdbs) {
+                try {
+                    virtualization.rewind(vdbId, safetySnapshots.get(vdbId));
+                } catch (RuntimeException compensationFailure) {
+                    compensationFailed.add(vdbId);
+                }
+            }
+            audit.log("system", "BUSINESS_ENTITY_ROLLBACK_FAILED",
+                    "snapshot=" + snapshotId + " changed=" + changedVdbs.size()
+                            + " compensationFailed=" + compensationFailed + " error=" + failure.getMessage());
+            if (!compensationFailed.isEmpty()) {
+                throw ApiException.conflict("Entity rewind failed and compensation also failed for target VDB(s) "
+                        + compensationFailed + ". Preserve the safety snapshots and recover those targets before continuing.");
+            }
+            throw ApiException.conflict("Entity rewind failed; all already-changed targets were restored to their pre-rewind state. "
+                    + failure.getMessage());
         }
         audit.log("system", "BUSINESS_ENTITY_ROLLBACK",
                 "snapshot=" + snapshotId + " actions=" + executed.size()
                         + " reason=" + blankToNull(request == null ? null : request.reason()));
         out.put("executed", executed.size());
+        out.put("safetySnapshots", safetySnapshots);
+        out.put("compensated", false);
         out.put("dryRun", false);
         return out;
     }
@@ -279,8 +321,11 @@ public class BusinessEntitySnapshotService {
 
     private static String normalizeMode(String mode) {
         String clean = blankToDefault(mode, "EVIDENCE_ONLY").toUpperCase(Locale.ROOT);
+        // Older Entity Architecture clients called an evidence-only bookmark METADATA.
+        // Keep that wire value backward compatible while persisting one canonical mode.
+        if (Set.of("METADATA", "BOOKMARK", "EVIDENCE").contains(clean)) clean = "EVIDENCE_ONLY";
         if (!Set.of("EVIDENCE_ONLY", "PHYSICAL_SNAPSHOT").contains(clean)) {
-            throw ApiException.bad("captureMode must be EVIDENCE_ONLY or PHYSICAL_SNAPSHOT");
+            throw ApiException.bad("captureMode must be EVIDENCE_ONLY (METADATA is accepted as an alias) or PHYSICAL_SNAPSHOT");
         }
         return clean;
     }

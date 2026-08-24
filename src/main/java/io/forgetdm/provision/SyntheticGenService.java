@@ -3,6 +3,8 @@ package io.forgetdm.provision;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.forgetdm.audit.AuditService;
+import io.forgetdm.businessentity.BusinessEntityExecutionOutputService;
+import io.forgetdm.businessentity.BusinessEntityExecutionLogService;
 import io.forgetdm.common.ApiException;
 import io.forgetdm.core.synth.Generators;
 import io.forgetdm.datasource.ConnectionFactory;
@@ -73,6 +75,10 @@ public class SyntheticGenService {
     private NativeLoadRegistry nativeLoaders;
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private io.forgetdm.security.AccessControlService accessControl;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private BusinessEntityExecutionLogService executionLogs;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private BusinessEntityExecutionOutputService executionOutputs;
     private static final long STREAMING_DB_ROW_THRESHOLD = 500_000L;
     private static final int MAX_STREAMING_FK_POOL_VALUES = 200_000;
     private static final int API_GENERATOR_MAX_CONCURRENCY = 8;
@@ -84,6 +90,9 @@ public class SyntheticGenService {
     private final ExecutorService partitionExecutor;
     private final ConcurrentMap<String, SyntheticJob> syntheticJobs = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Future<?>> partitionFutures = new ConcurrentHashMap<>();
+    private final ConcurrentMap<String, ExecutionCorrelation> executionCorrelations = new ConcurrentHashMap<>();
+    private final Set<String> nonExecutionJobs = ConcurrentHashMap.newKeySet();
+    private final Set<String> executionLogTransitions = ConcurrentHashMap.newKeySet();
     private final String workerInstanceId = "forgetdm-" + UUID.randomUUID();
     /** One in-flight DB load per target (dataSource + schema). Prevents concurrent loads from interleaving
      *  truncate/insert/FK work against the same schema and corrupting the target. */
@@ -92,6 +101,9 @@ public class SyntheticGenService {
 
     /** Identifies the job currently holding a target lock, for a clear rejection message. */
     private record ActiveTarget(String jobId, String owner, Instant since, String label) {}
+
+    public record ExecutionCorrelation(Long entityId, Long planId, String applicationSlice,
+                                       String applicationLabel) {}
 
     public SyntheticGenService(DataSourceService dataSources, ConnectionFactory connections, JdbcTemplate jdbc, AuditService audit,
                                @Value("${forgetdm.synthetic.workers:2}") int syntheticWorkers,
@@ -185,7 +197,15 @@ public class SyntheticGenService {
 
     public record GenColumn(String name, String generator, String param1, String param2,
                             Boolean primaryKey, String fkTable, String fkColumn, String sqlType,
-                            Integer fkMin, Integer fkMax) {}   // fkMin/fkMax = children-per-parent cardinality
+                            Integer fkMin, Integer fkMax, Long sequenceOffset) {
+        // Source-compatible constructor for mappings and saved plans created before append-range materialization.
+        public GenColumn(String name, String generator, String param1, String param2,
+                         Boolean primaryKey, String fkTable, String fkColumn, String sqlType,
+                         Integer fkMin, Integer fkMax) {
+            this(name, generator, param1, param2, primaryKey, fkTable, fkColumn, sqlType,
+                    fkMin, fkMax, null);
+        }
+    }   // fkMin/fkMax = children-per-parent cardinality
     public record GenTable(String name, Long rowCount, List<GenColumn> columns) {}
     public record ColumnProjection(String logicalColumn, String physicalColumn, String sqlType) {}
     public record TableProjection(String logicalTable, String physicalTable, List<ColumnProjection> columns) {}
@@ -193,14 +213,42 @@ public class SyntheticGenService {
                                Boolean createTable, Boolean dropTable, String prepMode,
                                String loadAction, String targetPrep, List<String> keyColumns,
                                Integer batchSize, Integer commitEveryRows, Boolean continueOnError,
-                               Integer maxRejects, Boolean fastLoad, List<TableProjection> tables) {}
+                               Integer maxRejects, Boolean fastLoad, List<TableProjection> tables,
+                               String targetType, Object outputConfiguration) {
+        /** Source-compatible constructor for database-only target systems. */
+        public TargetSystem(String name, Long targetDataSourceId, String targetSchema,
+                            Boolean createTable, Boolean dropTable, String prepMode,
+                            String loadAction, String targetPrep, List<String> keyColumns,
+                            Integer batchSize, Integer commitEveryRows, Boolean continueOnError,
+                            Integer maxRejects, Boolean fastLoad, List<TableProjection> tables) {
+            this(name, targetDataSourceId, targetSchema, createTable, dropTable, prepMode,
+                    loadAction, targetPrep, keyColumns, batchSize, commitEveryRows, continueOnError,
+                    maxRejects, fastLoad, tables, "DATABASE", Map.of());
+        }
+    }
     public record GenPlan(String dataset, List<GenTable> tables, Long seed, String receiver,
                           Long targetDataSourceId, String targetSchema, Boolean createTable, Boolean dropTable,
                           String prepMode, String loadAction, String targetPrep, List<String> keyColumns,
                           Integer batchSize,
                           Integer commitEveryRows, Boolean continueOnError, Integer maxRejects, Boolean fastLoad,
                           String executionMode, Integer partitionCount, Long partitionSize,
-                          List<TargetSystem> targetSystems) {
+                          List<TargetSystem> targetSystems,
+                          String generationDatasetMode,
+                          String generationInstanceId,
+                          String referenceInstant) {
+        /** Source-compatible constructor for plans created before governed generation-set identity. */
+        public GenPlan(String dataset, List<GenTable> tables, Long seed, String receiver,
+                       Long targetDataSourceId, String targetSchema, Boolean createTable, Boolean dropTable,
+                       String prepMode, String loadAction, String targetPrep, List<String> keyColumns,
+                       Integer batchSize, Integer commitEveryRows, Boolean continueOnError, Integer maxRejects,
+                       Boolean fastLoad, String executionMode, Integer partitionCount, Long partitionSize,
+                       List<TargetSystem> targetSystems) {
+            this(dataset, tables, seed, receiver, targetDataSourceId, targetSchema, createTable, dropTable,
+                    prepMode, loadAction, targetPrep, keyColumns, batchSize, commitEveryRows, continueOnError,
+                    maxRejects, fastLoad, executionMode, partitionCount, partitionSize, targetSystems,
+                    null, null, null);
+        }
+
         /** Source-compatible constructor for existing integrations and tests created before multi-system targets. */
         public GenPlan(String dataset, List<GenTable> tables, Long seed, String receiver,
                        Long targetDataSourceId, String targetSchema, Boolean createTable, Boolean dropTable,
@@ -209,7 +257,7 @@ public class SyntheticGenService {
                        Boolean fastLoad, String executionMode, Integer partitionCount, Long partitionSize) {
             this(dataset, tables, seed, receiver, targetDataSourceId, targetSchema, createTable, dropTable,
                     prepMode, loadAction, targetPrep, keyColumns, batchSize, commitEveryRows, continueOnError,
-                    maxRejects, fastLoad, executionMode, partitionCount, partitionSize, null);
+                    maxRejects, fastLoad, executionMode, partitionCount, partitionSize, null, null, null, null);
         }
 
         /** Source-compatible constructor for existing integrations and tests created before partition execution. */
@@ -220,7 +268,7 @@ public class SyntheticGenService {
                        Boolean fastLoad) {
             this(dataset, tables, seed, receiver, targetDataSourceId, targetSchema, createTable, dropTable,
                     prepMode, loadAction, targetPrep, keyColumns, batchSize, commitEveryRows, continueOnError,
-                    maxRejects, fastLoad, "SINGLE", null, null, null);
+                    maxRejects, fastLoad, "SINGLE", null, null, null, null, null, null);
         }
     }
     public record SavedSyntheticJobRequest(String name, String description, GenPlan plan) {}
@@ -243,20 +291,65 @@ public class SyntheticGenService {
     @PostConstruct
     public void markInterruptedSyntheticJobs() {
         Instant now = Instant.now();
-        List<Map<String, Object>> active = jdbc.query("SELECT id, plan_json FROM synthetic_generation_jobs " +
+        List<Map<String, Object>> active = jdbc.query("SELECT id, plan_json, status, cancel_requested FROM synthetic_generation_jobs " +
                         "WHERE status IN ('PENDING','RUNNING','CANCELLING')",
-                (rs, rowNum) -> Map.of("id", rs.getString(1), "plan", rs.getString(2) == null ? "" : rs.getString(2)));
+                (rs, rowNum) -> {
+                    Map<String, Object> row = new LinkedHashMap<>();
+                    row.put("id", rs.getString("id"));
+                    row.put("plan", rs.getString("plan_json") == null ? "" : rs.getString("plan_json"));
+                    row.put("status", rs.getString("status"));
+                    row.put("cancelRequested", rs.getBoolean("cancel_requested"));
+                    return row;
+                });
         for (Map<String, Object> row : active) {
-            GenPlan plan = fromJsonPlan(String.valueOf(row.get("plan")));
             String id = String.valueOf(row.get("id"));
-            if (plan != null && "DISTRIBUTED".equals(SyntheticPartitioning.mode(plan.executionMode()))) {
+            String previousStatus = String.valueOf(row.get("status")).toUpperCase(Locale.ROOT);
+            boolean cancellationPending = Boolean.TRUE.equals(row.get("cancelRequested"))
+                    || "CANCELLING".equals(previousStatus);
+            if (cancellationPending) {
+                jdbc.update("UPDATE synthetic_generation_jobs SET status = 'CANCELLED', cancel_requested = TRUE, " +
+                                "stage = 'Cancelled', message = 'Cancellation completed during server restart recovery', " +
+                                "error = NULL, finished_at = COALESCE(finished_at, ?), updated_at = ? WHERE id = ?",
+                        ts(now), ts(now), id);
+                cancelPersistedPartitions(id);
+                jdbc.update("UPDATE synthetic_job_partitions SET status = 'CANCELLED', finished_at = COALESCE(finished_at, ?), " +
+                                "updated_at = ? WHERE job_id = ? AND status = 'RUNNING'",
+                        ts(now), ts(now), id);
+                appendRecoveredSyntheticEvent(id, "APPLICATION_CANCELLED", "WARN", "CANCELLED",
+                        "Synthetic cancellation completed during server restart recovery", null);
+                continue;
+            }
+            GenPlan plan;
+            try {
+                plan = fromJsonPlan(String.valueOf(row.get("plan")));
+            } catch (RuntimeException invalidPlan) {
+                plan = null;
+            }
+            Integer partitions = plan == null ? 0 : jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM synthetic_job_partitions WHERE job_id = ?", Integer.class, id);
+            boolean resumableDistributed = "RUNNING".equals(previousStatus)
+                    && plan != null
+                    && "DISTRIBUTED".equals(SyntheticPartitioning.mode(plan.executionMode()))
+                    && partitions != null && partitions > 0;
+            if (resumableDistributed) {
                 jdbc.update("UPDATE synthetic_job_partitions SET status = 'QUEUED', worker_id = NULL, lease_expires_at = NULL, updated_at = ? " +
                         "WHERE job_id = ? AND status IN ('RUNNING','CLAIMED','RETRYING') AND cancel_requested = FALSE", ts(now), id);
+                jdbc.update("UPDATE synthetic_generation_jobs SET status = 'RUNNING', cancel_requested = FALSE, " +
+                                "stage = 'Recovered', message = 'Distributed partitions re-queued after server restart', " +
+                                "error = NULL, finished_at = NULL, updated_at = ? WHERE id = ?",
+                        ts(now), id);
+                appendRecoveredSyntheticEvent(id, "APPLICATION_RECOVERED", "WARN", "RUNNING",
+                        "Distributed synthetic partitions were re-queued after a server restart", null);
             } else {
+                String reason = "PENDING".equals(previousStatus)
+                        ? "Server restarted before this synthetic job started"
+                        : "Server restarted before this synthetic job finished";
                 jdbc.update("UPDATE synthetic_generation_jobs SET status = 'FAILED', stage = 'Interrupted', " +
-                                "message = 'Server restarted before this job finished', error = 'Server restarted before this job finished', " +
+                                "message = ?, error = ?, " +
                                 "finished_at = COALESCE(finished_at, ?), updated_at = ? WHERE id = ?",
-                        ts(now), ts(now), id);
+                        reason, reason, ts(now), ts(now), id);
+                appendRecoveredSyntheticEvent(id, "APPLICATION_FAILED", "ERROR", "FAILED",
+                        reason, "SYNTHETIC_INTERRUPTED");
             }
         }
         cleanupFinishedTargetLeases();
@@ -267,19 +360,24 @@ public class SyntheticGenService {
 
     public Map<String, Object> generate(GenPlan plan) {
         String actor = requesterName();
-        String planJson = safePlanJson(plan);
-        String planHash = sha256Hex(planJson);
-        auditDirectGeneration(plan, actor, planHash, "STARTED", "SUCCESS", null);
+        GenPlan effectivePlan = plan;
+        String planHash = sha256Hex(safePlanJson(plan));
         List<String> locks = new ArrayList<>();
         try {
             assertAuthorizedTargets(plan);
             enforceControlledTargetGovernance(plan, null);
             locks = acquireTargetLocks(plan, "(direct run)", actor);
-            Map<String, Object> result = generate(plan, NO_PROGRESS);
-            auditDirectGeneration(plan, actor, planHash, "COMPLETED", "SUCCESS", null);
+            // Keep the synchronous endpoint on the same append-safety contract as queued generation.
+            // The target leases are already held, so MAX + range materialization cannot race another
+            // ForgeTDM generation using the same physical target route.
+            effectivePlan = materializeFreshIdentityRanges(plan);
+            planHash = sha256Hex(safePlanJson(effectivePlan));
+            auditDirectGeneration(effectivePlan, actor, planHash, "STARTED", "SUCCESS", null);
+            Map<String, Object> result = generate(effectivePlan, NO_PROGRESS);
+            auditDirectGeneration(effectivePlan, actor, planHash, "COMPLETED", "SUCCESS", null);
             return result;
         } catch (RuntimeException e) {
-            auditDirectGeneration(plan, actor, planHash, "FAILED", "FAILURE", e);
+            auditDirectGeneration(effectivePlan, actor, planHash, "FAILED", "FAILURE", e);
             throw e;
         } finally {
             releaseTargetLocks(locks);
@@ -344,6 +442,7 @@ public class SyntheticGenService {
         try {
             if (hasTargetSystems(plan)) {
                 for (TargetSystem target : targetSystems(plan)) {
+                    if (!databaseTarget(target)) continue;
                     String lock = acquireTargetLock(lockPlan(plan, target), jobId, owner);
                     if (lock != null) locks.add(lock);
                 }
@@ -371,7 +470,10 @@ public class SyntheticGenService {
                 plan == null ? null : plan.targetPrep(), plan == null ? null : plan.keyColumns(),
                 plan == null ? null : plan.batchSize(), plan == null ? null : plan.commitEveryRows(),
                 plan == null ? null : plan.continueOnError(), plan == null ? null : plan.maxRejects(),
-                plan == null ? null : plan.fastLoad(), "SINGLE", null, null, null);
+                plan == null ? null : plan.fastLoad(), "SINGLE", null, null, null,
+                plan == null ? null : plan.generationDatasetMode(),
+                plan == null ? null : plan.generationInstanceId(),
+                plan == null ? null : plan.referenceInstant());
     }
 
     /**
@@ -567,16 +669,45 @@ public class SyntheticGenService {
     }
 
     public Map<String, Object> startGenerate(GenPlan plan) {
-        return startGenerate(plan, null);
+        return startGenerate(plan, null, null);
     }
 
-    private Map<String, Object> startGenerate(GenPlan plan, SavedJobRunContext savedJob) {
+    /** Starts a governed Business Entity generation with correlation installed before the worker can run. */
+    public Map<String, Object> startGenerateForExecution(GenPlan plan, Long entityId, Long planId,
+                                                         String applicationSlice, String applicationLabel) {
+        if (entityId == null || planId == null) throw ApiException.bad("Execution correlation requires entityId and planId");
+        return startGenerate(plan, null, new ExecutionCorrelation(entityId, planId,
+                applicationSlice == null || applicationSlice.isBlank() ? "architecture-synthetic" : applicationSlice,
+                applicationLabel));
+    }
+
+    /**
+     * Attaches a synthetic engine job to its governed Business Entity execution after submission.
+     * Direct synthetic jobs remain independent and therefore do not enter the Entity run timeline.
+     */
+    public void correlateExecutionJob(String jobId, Long entityId, Long planId,
+                                      String applicationSlice, String applicationLabel) {
+        if (jobId == null || jobId.isBlank() || entityId == null || planId == null) return;
+        ExecutionCorrelation correlation = new ExecutionCorrelation(entityId, planId,
+                applicationSlice == null || applicationSlice.isBlank() ? "architecture-synthetic" : applicationSlice,
+                applicationLabel);
+        nonExecutionJobs.remove(jobId);
+        executionCorrelations.put(jobId, correlation);
+        SyntheticJob job = syntheticJobs.get(jobId);
+        if (job != null) {
+            executionLogApplication(job, "APPLICATION_REGISTERED", levelForSyntheticStatus(job.status),
+                    job.status, "Synthetic generation application registered with the coordinated run",
+                    "FAILED".equalsIgnoreCase(job.status) ? "SYNTHETIC_FAILED" : null);
+            if (isSyntheticTerminal(job.status)) executionLogSyntheticTerminal(job);
+        }
+    }
+
+    private Map<String, Object> startGenerate(GenPlan plan, SavedJobRunContext savedJob,
+                                             ExecutionCorrelation executionCorrelation) {
         if (plan == null) throw ApiException.bad("Synthetic plan is required");
         assertAuthorizedTargets(plan);
         enforceControlledTargetGovernance(plan, savedJob);
         cleanupSyntheticJobs();
-        ConstraintCapture constraints = captureConstraintRules(plan);
-        Map<String, Object> summarySnapshot = safePlanSummary(plan);
         SyntheticJob job = new SyntheticJob();
         AccessContext.current().ifPresentOrElse(p -> {
             job.ownerUserId = p.userId();
@@ -588,20 +719,28 @@ public class SyntheticGenService {
         job.targetKey = locks.isEmpty() ? null : String.join(",", locks);
         boolean handedOff = false;
         try {
-        job.dataset = plan.dataset() == null || plan.dataset().isBlank() ? "synthetic" : plan.dataset();
-        job.receiver = plan.receiver() == null || plan.receiver().isBlank() ? "DB" : plan.receiver().trim().toUpperCase(Locale.ROOT);
-        job.executionMode = SyntheticPartitioning.mode(plan.executionMode());
-        job.loadAction = plan.loadAction() == null || plan.loadAction().isBlank() ? "" : plan.loadAction().trim().toUpperCase(Locale.ROOT);
-        job.tableCount = plan.tables() == null ? 0 : plan.tables().size();
-        job.plannedRows = requestedRows(plan);
-        job.planJson = toJson(plan);
+        if (executionCorrelation != null) executionCorrelations.put(job.id, executionCorrelation);
+        final GenPlan effectivePlan = materializeFreshIdentityRanges(plan);
+        ConstraintCapture constraints = captureConstraintRules(effectivePlan);
+        Map<String, Object> summarySnapshot = safePlanSummary(effectivePlan);
+        job.dataset = effectivePlan.dataset() == null || effectivePlan.dataset().isBlank() ? "synthetic" : effectivePlan.dataset();
+        job.receiver = effectivePlan.receiver() == null || effectivePlan.receiver().isBlank() ? "DB" : effectivePlan.receiver().trim().toUpperCase(Locale.ROOT);
+        job.executionMode = SyntheticPartitioning.mode(effectivePlan.executionMode());
+        job.loadAction = effectivePlan.loadAction() == null || effectivePlan.loadAction().isBlank() ? "" : effectivePlan.loadAction().trim().toUpperCase(Locale.ROOT);
+        job.tableCount = effectivePlan.tables() == null ? 0 : effectivePlan.tables().size();
+        job.plannedRows = requestedRows(effectivePlan);
+        job.planJson = toJson(effectivePlan);
         job.planHash = sha256Hex(job.planJson);
         job.constraintSnapshotJson = toJson(constraintEvidence(constraints));
         job.approvalSnapshotJson = toJson(approvalSnapshot(savedJob));
-        job.lineageJson = toJson(lineageSnapshot(job, plan, savedJob, constraints, summarySnapshot));
+        job.lineageJson = toJson(lineageSnapshot(job, effectivePlan, savedJob, constraints, summarySnapshot));
         syntheticJobs.put(job.id, job);
         insertSyntheticJob(job);
-        insertGenerationLineage(job, plan, savedJob, constraints, summarySnapshot);
+        if (executionCorrelation != null) {
+            executionLogApplication(job, "APPLICATION_QUEUED", "INFO", "PENDING",
+                    "Synthetic generation application queued", null);
+        }
+        insertGenerationLineage(job, effectivePlan, savedJob, constraints, summarySnapshot);
         audit.record(job.ownerUsername, "SYNTHETIC_JOB_QUEUED", "GENERATE", "SYNTHETIC_JOB", job.id,
                 job.dataset, "SUCCESS", "Synthetic generation queued",
                 toJson(Map.of("savedJob", savedJob == null ? "DIRECT" : savedJob.id(),
@@ -641,13 +780,14 @@ public class SyntheticGenService {
                     }
                     @Override public String jobId() { return job.id; }
                 };
-                Map<String, Object> result = generate(plan, sink);
+                Map<String, Object> result = generate(effectivePlan, sink);
                 sink.checkCancelled();
                 job.result = result;
                 updateJob(job, 100, "Completed", "Generation completed");
                 job.status = "COMPLETED";
                 persistSyntheticJob(job, true);
                 auditSyntheticTerminal(job, "COMPLETED", "SUCCESS");
+                executionLogSyntheticTerminal(job);
             } catch (SyntheticJobCancelledException | CancellationException e) {
                 markCancelled(job);
             } catch (Throwable e) {
@@ -664,6 +804,7 @@ public class SyntheticGenService {
                     job.percent = Math.max(1, job.percent);
                     persistSyntheticJob(job, true);
                     auditSyntheticTerminal(job, "FAILED", "FAILURE");
+                    executionLogSyntheticTerminal(job);
                 }
             } finally {
                 job.activeStatement = null;
@@ -677,8 +818,253 @@ public class SyntheticGenService {
         handedOff = true;
         return snapshot(job);
         } finally {
-            if (!handedOff) releaseTargetLocks(locks);   // setup failed before the worker took over -> don't leak the locks
+            if (!handedOff) {
+                releaseTargetLocks(locks);   // setup failed before the worker took over -> don't leak the locks
+                executionCorrelations.remove(job.id);
+                executionLogTransitions.removeIf(key -> key.startsWith(job.id + "|"));
+            }
         }
+    }
+
+    /**
+     * Resolve append-safe numeric sequence starts while the target leases are held. A fresh architecture
+     * release must not restart generated identifiers at one when prior rows remain in any participating
+     * target. The largest visible value across every physical projection becomes the common logical start,
+     * so cross-application PK/FK identities stay aligned. The resolved start is persisted in plan_json and
+     * therefore remains stable for retries and explicit reuse.
+     */
+    private GenPlan materializeFreshIdentityRanges(GenPlan plan) {
+        if (plan == null || !"FRESH".equalsIgnoreCase(blankOr(plan.generationDatasetMode(), ""))
+                || !hasTargetSystems(plan)) return plan;
+
+        Map<String, GenTable> logicalTables = safe(plan.tables()).stream()
+                .filter(Objects::nonNull)
+                .collect(java.util.stream.Collectors.toMap(
+                        table -> table.name().toLowerCase(Locale.ROOT), table -> table,
+                        (left, right) -> left, LinkedHashMap::new));
+        Map<String, Long> startByColumn = new LinkedHashMap<>();
+
+        for (TargetSystem target : targetSystems(plan)) {
+            if (!databaseTarget(target) || target.targetDataSourceId() == null) continue;
+            GenPlan physicalPlan = projectTargetPlan(plan, target, List.copyOf(logicalTables.values()));
+            LoadPlan load = loadPlan(physicalPlan);
+            // Only INSERT routes that preserve target rows need a new identity range. Clear/delete/truncate
+            // routes deliberately restart from the configured base; update/upsert semantics are unchanged.
+            if (!"INSERT".equals(load.action()) || load.clearsTarget() || load.truncateOnly()) continue;
+            DataSourceEntity source = dataSources.get(target.targetDataSourceId());
+            try (Connection connection = connections.open(source)) {
+                String schema = DataSourceService.normalizeSchema(connection,
+                        firstNonBlank(target.targetSchema(), plan.targetSchema()));
+                for (TableProjection tableProjection : safe(target.tables())) {
+                    String logicalTableName = logicalTableName(tableProjection);
+                    if (!notBlank(logicalTableName)) continue;
+                    GenTable logicalTable = logicalTables.get(logicalTableName.toLowerCase(Locale.ROOT));
+                    if (logicalTable == null) continue;
+                    String physicalTable = firstNonBlank(tableProjection.physicalTable(), logicalTableName);
+                    Map<String, ColumnProjection> columns = columnProjectionMap(tableProjection);
+                    Map<String, Integer> visibleTypes = columnTypes(connection, schema, physicalTable);
+                    if (visibleTypes.isEmpty()) {
+                        throw ApiException.bad("Cannot reserve fresh generated identities because target table "
+                                + q(schema, physicalTable) + " has no visible columns for the target user.");
+                    }
+                    for (GenColumn logicalColumn : safe(logicalTable.columns())) {
+                        ColumnProjection projection = columns.get(logicalColumn.name().toLowerCase(Locale.ROOT));
+                        // Architecture cohorts can be the union of several applications. An explicit target
+                        // projection intentionally omits columns owned only by another application.
+                        if (!columns.isEmpty() && projection == null) continue;
+                        String generator = blankOr(logicalColumn.generator(), "").toUpperCase(Locale.ROOT);
+                        if (notBlank(logicalColumn.fkTable())) continue;
+                        if (!"SEQUENCE".equals(generator) && !"PADDED_SEQUENCE".equals(generator)) continue;
+                        String physicalColumn = firstNonBlank(
+                                projection == null ? null : projection.physicalColumn(), logicalColumn.name());
+                        Integer physicalJdbcType = visibleTypes.get(physicalColumn.toLowerCase(Locale.ROOT));
+                        if (physicalJdbcType == null) {
+                            throw ApiException.bad("Cannot reserve fresh generated identities because target column "
+                                    + q(schema, physicalTable) + "." + q(physicalColumn) + " is not visible.");
+                        }
+                        String logicalKey = logicalTable.name().toLowerCase(Locale.ROOT) + "."
+                                + logicalColumn.name().toLowerCase(Locale.ROOT);
+                        long configuredStart = logicalColumn.sequenceOffset() == null
+                                ? ("SEQUENCE".equals(generator) ? sequenceOffset(logicalColumn.param2()) : 0L)
+                                : Math.max(0L, logicalColumn.sequenceOffset());
+                        long existingMax;
+                        if ("PADDED_SEQUENCE".equals(generator)) {
+                            String prefix = blankOr(logicalColumn.param2(), "");
+                            if (isJdbcNumericType(physicalJdbcType)) {
+                                if (notBlank(prefix)) {
+                                    throw ApiException.bad("Cannot reserve fresh generated identities for numeric target column "
+                                            + q(schema, physicalTable) + "." + q(physicalColumn)
+                                            + " because PADDED_SEQUENCE prefix '" + prefix
+                                            + "' cannot be stored in a numeric column. Remove the prefix or map this field "
+                                            + "to a character target column.");
+                                }
+                                existingMax = maximumNumericValue(connection, schema, physicalTable, physicalColumn);
+                            } else {
+                                int width = paddedSequenceWidth(logicalColumn.param1());
+                                existingMax = maximumPrefixedSequenceValue(connection, schema, physicalTable,
+                                        physicalColumn, prefix, width, true);
+                            }
+                        } else if (notBlank(logicalColumn.param1())) {
+                            existingMax = maximumPrefixedSequenceValue(connection, schema, physicalTable,
+                                    physicalColumn, logicalColumn.param1(), null, false);
+                        } else {
+                            existingMax = maximumNumericValue(connection, schema, physicalTable, physicalColumn);
+                        }
+                        startByColumn.merge(logicalKey, Math.max(configuredStart, existingMax), Math::max);
+                    }
+                }
+            } catch (ApiException e) {
+                throw e;
+            } catch (Exception e) {
+                throw ApiException.bad("Could not reserve fresh generated identities for "
+                        + targetDisplayName(target) + ": " + msgOf(e));
+            }
+        }
+        if (startByColumn.isEmpty()) return plan;
+
+        List<GenTable> resolvedTables = new ArrayList<>();
+        for (GenTable table : safe(plan.tables())) {
+            List<GenColumn> resolvedColumns = new ArrayList<>();
+            for (GenColumn column : safe(table.columns())) {
+                String key = table.name().toLowerCase(Locale.ROOT) + "." + column.name().toLowerCase(Locale.ROOT);
+                Long start = startByColumn.get(key);
+                if (start != null) {
+                    validateReservedIdentityRange(table, column, start, rowCount(table, 100_000_000L));
+                }
+                resolvedColumns.add(start == null ? column : new GenColumn(
+                        column.name(), column.generator(), column.param1(), column.param2(),
+                        column.primaryKey(), column.fkTable(), column.fkColumn(), column.sqlType(),
+                        column.fkMin(), column.fkMax(), start));
+            }
+            resolvedTables.add(new GenTable(table.name(), table.rowCount(), List.copyOf(resolvedColumns)));
+        }
+        return new GenPlan(plan.dataset(), List.copyOf(resolvedTables), plan.seed(), plan.receiver(),
+                plan.targetDataSourceId(), plan.targetSchema(), plan.createTable(), plan.dropTable(), plan.prepMode(),
+                plan.loadAction(), plan.targetPrep(), plan.keyColumns(), plan.batchSize(), plan.commitEveryRows(),
+                plan.continueOnError(), plan.maxRejects(), plan.fastLoad(), plan.executionMode(),
+                plan.partitionCount(), plan.partitionSize(), plan.targetSystems(), plan.generationDatasetMode(),
+                plan.generationInstanceId(), plan.referenceInstant());
+    }
+
+    private static long sequenceOffset(String value) {
+        if (!notBlank(value)) return 0L;
+        try { return Math.max(0L, Long.parseLong(value.trim())); }
+        catch (NumberFormatException e) { return 0L; }
+    }
+
+    private static int paddedSequenceWidth(String value) {
+        if (!notBlank(value)) return 8;
+        try { return Math.max(1, Integer.parseInt(value.trim())); }
+        catch (NumberFormatException e) { return 8; }
+    }
+
+    private static void validateReservedIdentityRange(GenTable table, GenColumn column,
+                                                       long offset, long requestedRows) {
+        long lastValue;
+        try {
+            lastValue = Math.addExact(offset, Math.max(0L, requestedRows));
+        } catch (ArithmeticException e) {
+            throw ApiException.conflict("Generated identity range is exhausted for " + table.name() + "."
+                    + column.name() + "; the requested INSERT exceeds the supported 64-bit sequence range.");
+        }
+        if (!"PADDED_SEQUENCE".equalsIgnoreCase(blankOr(column.generator(), ""))) return;
+        int width = paddedSequenceWidth(column.param1());
+        if (width >= 19) return; // long range is the tighter bound for 19+ digits
+        long widthCapacity = 1L;
+        for (int i = 0; i < width; i++) widthCapacity *= 10L;
+        widthCapacity--;
+        if (lastValue > widthCapacity) {
+            throw ApiException.conflict("Generated identity range is exhausted for " + table.name() + "."
+                    + column.name() + ": width " + width + " supports suffixes only through "
+                    + widthCapacity + ". Increase the PADDED_SEQUENCE width before this INSERT.");
+        }
+    }
+
+    /**
+     * Resolve a sequence suffix without loading target rows into ForgeTDM. PADDED_SEQUENCE values are
+     * fixed-width, so their lexicographic MAX is also their numeric MAX. Plain prefixed SEQUENCE values are
+     * cast after removing the prefix; the SQL expression is selected for the live engine.
+     */
+    private static long maximumPrefixedSequenceValue(Connection connection, String schema, String table,
+                                                       String column, String prefix, Integer width,
+                                                       boolean padded) throws SQLException {
+        String safePrefix = prefix == null ? "" : prefix;
+        String qualifiedColumn = q(column);
+        String qualifiedTable = q(schema, table);
+        String sql;
+        if (padded) {
+            sql = "SELECT MAX(" + qualifiedColumn + ") FROM " + qualifiedTable;
+            if (!safePrefix.isEmpty()) sql += " WHERE " + qualifiedColumn + " LIKE ? ESCAPE '\\'";
+        } else {
+            int suffixStart = safePrefix.length() + 1;
+            String product = connection.getMetaData().getDatabaseProductName().toLowerCase(Locale.ROOT);
+            String suffix = product.contains("sql server")
+                    ? "SUBSTRING(" + qualifiedColumn + ", " + suffixStart + ", 8000)"
+                    : "SUBSTR(" + qualifiedColumn + ", " + suffixStart + ")";
+            String numeric = product.contains("oracle")
+                    ? "CAST(" + suffix + " AS NUMBER(38))"
+                    : "CAST(" + suffix + " AS DECIMAL(38,0))";
+            sql = "SELECT MAX(" + numeric + ") FROM " + qualifiedTable;
+            if (!safePrefix.isEmpty()) sql += " WHERE " + qualifiedColumn + " LIKE ? ESCAPE '\\'";
+        }
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            if (!safePrefix.isEmpty()) statement.setString(1, escapeLikePrefix(safePrefix) + "%");
+            try (ResultSet rs = statement.executeQuery()) {
+                if (!rs.next() || rs.getObject(1) == null) return 0L;
+                if (!padded) return exactNonNegativeLong(rs.getBigDecimal(1));
+                String value = String.valueOf(rs.getObject(1)).trim();
+                if (!value.startsWith(safePrefix)) {
+                    throw new SQLException("Existing padded identity does not match configured prefix '"
+                            + safePrefix + "'");
+                }
+                String suffix = value.substring(safePrefix.length());
+                if (width != null && suffix.length() != width) {
+                    throw new SQLException("Existing padded identity '" + value + "' does not use configured width "
+                            + width);
+                }
+                if (suffix.isEmpty() || !suffix.chars().allMatch(Character::isDigit)) {
+                    throw new SQLException("Existing padded identity '" + value + "' has a non-numeric suffix");
+                }
+                try {
+                    return Math.max(0L, Long.parseLong(suffix));
+                } catch (NumberFormatException e) {
+                    throw new SQLException("Existing padded identity values exceed the supported 64-bit sequence range", e);
+                }
+            }
+        }
+    }
+
+    private static String escapeLikePrefix(String value) {
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+    }
+
+    private static long exactNonNegativeLong(java.math.BigDecimal value) throws SQLException {
+        try {
+            return Math.max(0L, value.longValueExact());
+        } catch (ArithmeticException e) {
+            throw new SQLException("Existing identity values exceed the supported 64-bit sequence range", e);
+        }
+    }
+
+    private static long maximumNumericValue(Connection connection, String schema, String table, String column)
+            throws SQLException {
+        String sql = "SELECT MAX(CAST(" + q(column) + " AS DECIMAL(38,0))) FROM " + q(schema, table);
+        try (Statement statement = connection.createStatement(); ResultSet rs = statement.executeQuery(sql)) {
+            if (!rs.next() || rs.getObject(1) == null) return 0L;
+            try {
+                return Math.max(0L, rs.getBigDecimal(1).longValueExact());
+            } catch (ArithmeticException e) {
+                throw new SQLException("Existing identity values exceed the supported 64-bit sequence range", e);
+            }
+        }
+    }
+
+    private static boolean isJdbcNumericType(int jdbcType) {
+        return switch (jdbcType) {
+            case Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT,
+                    Types.DECIMAL, Types.NUMERIC, Types.FLOAT, Types.REAL, Types.DOUBLE -> true;
+            default -> false;
+        };
     }
 
     public List<Map<String, Object>> generateJobs() {
@@ -706,6 +1092,8 @@ public class SyntheticGenService {
                                 "finished_at = COALESCE(finished_at, ?), updated_at = ? WHERE id = ?",
                         ts(Instant.now()), ts(Instant.now()), id);
                 cancelPersistedPartitions(id);
+                appendRecoveredSyntheticEvent(id, "APPLICATION_CANCELLED", "WARN", "CANCELLED",
+                        "Persisted synthetic generation was cancelled", null);
             }
             String dataset = String.valueOf(saved.getOrDefault("dataset", "synthetic"));
             audit.record(requesterName(), "SYNTHETIC_JOB_CANCEL_REQUESTED", "CANCEL", "SYNTHETIC_JOB", id,
@@ -722,6 +1110,10 @@ public class SyntheticGenService {
         job.status = "CANCELLING";
         job.stage = "Cancelling";
         job.message = "Cancel requested";
+        if (executionLogTransitions.add(job.id + "|CANCEL_REQUESTED")) {
+            executionLogApplication(job, "APPLICATION_CANCEL_REQUESTED", "WARN", "CANCELLING",
+                    "Synthetic generation cancellation requested", null);
+        }
         Statement statement = job.activeStatement;
         if (statement != null) {
             try { statement.cancel(); } catch (Exception ignore) { }
@@ -792,6 +1184,8 @@ public class SyntheticGenService {
         jdbc.update("UPDATE synthetic_generation_jobs SET status = 'RUNNING', cancel_requested = FALSE, stage = 'Partition retry', " +
                         "message = 'Retrying failed partition', error = NULL, finished_at = NULL, updated_at = ? WHERE id = ?",
                 ts(now), jobId);
+        appendSyntheticPartitionEvent(partitionId, "PARTITION_RETRY_REQUESTED", "WARN", "QUEUED",
+                "Synthetic partition retry was requested", null);
         syntheticExecutor.submit(() -> resumePartitionedJob(jobId, plan, lock));
         LinkedHashMap<String, Object> metadata = new LinkedHashMap<>(partition);
         metadata.put("jobId", jobId);
@@ -883,7 +1277,7 @@ public class SyntheticGenService {
             throw ApiException.bad("Saved job was rejected and cannot run until it is updated.");
         }
         SavedJobRunContext context = savedJobRunContext(saved);
-        Map<String, Object> started = startGenerate(plan, context);
+        Map<String, Object> started = startGenerate(plan, context, null);
         Object runId = started.get("id");
         if (runId != null) {
             jdbc.update("UPDATE synthetic_saved_jobs SET last_run_job_id = ?, updated_at = ? WHERE id = ?",
@@ -1080,9 +1474,17 @@ public class SyntheticGenService {
         List<GenPlan> targetPlans = new ArrayList<>();
         List<List<GenTable>> targetOrders = new ArrayList<>();
         boolean allTruncateOnly = true;
+        boolean hasOutputTarget = false;
         for (TargetSystem target : targets) {
-            if (target.targetDataSourceId() == null) {
+            if (databaseTarget(target) && target.targetDataSourceId() == null) {
                 throw ApiException.bad("Every target system needs a target data source");
+            }
+            if (!databaseTarget(target)) {
+                if (executionOutputs == null) {
+                    throw ApiException.conflict("Entity Architecture output receivers are not available in this server process");
+                }
+                executionOutputs.validateTarget(targetType(target), target.outputConfiguration());
+                hasOutputTarget = true;
             }
             GenPlan targetPlan = projectTargetPlan(plan, target, ordered);
             List<GenTable> targetOrdered = topoSort(targetPlan.tables());
@@ -1091,11 +1493,18 @@ public class SyntheticGenService {
             }
             targetPlans.add(targetPlan);
             targetOrders.add(targetOrdered);
-            allTruncateOnly &= loadPlan(targetPlan).truncateOnly();
+            allTruncateOnly &= databaseTarget(target) && loadPlan(targetPlan).truncateOnly();
         }
 
         long plannedRows = totalRows(ordered, maxRows);
         boolean streamingReplay = !allTruncateOnly && plannedRows > STREAMING_DB_ROW_THRESHOLD;
+        if (hasOutputTarget && !"SINGLE".equals(executionMode)) {
+            throw ApiException.bad("File and HTTP API targets require SINGLE execution mode so every receiver uses the same in-memory logical dataset");
+        }
+        if (hasOutputTarget && streamingReplay) {
+            throw ApiException.bad("File and HTTP API targets are limited to " + STREAMING_DB_ROW_THRESHOLD
+                    + " shared logical rows per coordinated run; reduce the requested row count or use a database target");
+        }
         if (!"SINGLE".equals(executionMode)) {
             streamingReplay = true;
             progress.update(7, "Multi-target execution",
@@ -1111,8 +1520,8 @@ public class SyntheticGenService {
             logicalData = new LinkedHashMap<>();
         } else {
             progress.update(8, "Generate logical rows", "Generating one logical dataset for " + targets.size() + " target system(s)");
-            Map<String, List<SyntheticConstraintRules.Rule>> logicalRules =
-                    rulesByTable(logicalTargetConstraintRules(plan, targets, ordered));
+            Map<String, List<SyntheticConstraintRules.Rule>> logicalRules = rulesByTable(
+                    logicalTargetConstraintRules(plan, targets.stream().filter(SyntheticGenService::databaseTarget).toList(), ordered));
             logicalData = generateData(ordered, seed, maxRows, referenced, Map.of(), Map.of(), Map.of(), logicalRules,
                     progress, 8, 45);
         }
@@ -1123,9 +1532,9 @@ public class SyntheticGenService {
             GenPlan targetPlan = targetPlans.get(i);
             List<GenTable> targetOrdered = targetOrders.get(i);
             LoadPlan load = loadPlan(targetPlan);
-            progress.update(percent(48, 95, i, targets.size()), "Load target",
-                    "Loading " + targetDisplayName(target));
-            ConstraintCapture constraints = captureConstraintRules(targetPlan);
+            progress.update(percent(48, 95, i, targets.size()), databaseTarget(target) ? "Load target" : "Create output",
+                    (databaseTarget(target) ? "Loading " : "Materializing ") + targetDisplayName(target));
+            ConstraintCapture constraints = databaseTarget(target) ? captureConstraintRules(targetPlan) : ConstraintCapture.empty();
             Set<String> targetReferenced = referencedColumns(targetOrdered);
             List<Map<String, Object>> summary;
             Map<String, Object> loaded;
@@ -1142,7 +1551,11 @@ public class SyntheticGenService {
                     summary = load.truncateOnly()
                             ? plannedSummary(targetOrdered, 0L)
                             : generatedSummary(targetOrdered, projectedData);
-                    loaded = dbLoad(targetPlan, targetOrdered, projectedData, summary, targetReferenced, progress);
+                    if (databaseTarget(target)) {
+                        loaded = dbLoad(targetPlan, targetOrdered, projectedData, summary, targetReferenced, progress);
+                    } else {
+                        loaded = materializeOutputTarget(progress, target, targetOrdered, projectedData);
+                    }
                 }
             } catch (RuntimeException e) {
                 LinkedHashMap<String, Object> failed = targetResult(target, targetPlan, List.of(), Map.of(), constraints);
@@ -1179,7 +1592,7 @@ public class SyntheticGenService {
                                                             boolean allTruncateOnly, long maxRows, boolean streamingReplay,
                                                             int targetCount, List<Map<String, Object>> targetResults) {
         LinkedHashMap<String, Object> out = new LinkedHashMap<>();
-        out.put("receiver", "DB");
+        out.put("receiver", "MULTI_TARGET");
         out.put("multiSystem", true);
         out.put("executionMode", streamingReplay ? "STREAMING_REPLAY" : "IN_MEMORY_SHARED");
         out.put("failurePolicy", multiTargetFailurePolicy());
@@ -1214,14 +1627,18 @@ public class SyntheticGenService {
 
         List<Map<String, Object>> targets = new ArrayList<>();
         for (TargetSystem target : targetSystems(plan)) {
+            if (!databaseTarget(target) && executionOutputs != null) {
+                executionOutputs.validateTarget(targetType(target), target.outputConfiguration());
+            }
             GenPlan targetPlan = projectTargetPlan(plan, target, ordered);
             LoadPlan load = loadPlan(targetPlan);
-            ConstraintCapture constraints = captureConstraintRules(targetPlan);
+            ConstraintCapture constraints = databaseTarget(target) ? captureConstraintRules(targetPlan) : ConstraintCapture.empty();
             LinkedHashMap<String, Object> t = new LinkedHashMap<>();
             t.put("name", targetDisplayName(target));
+            t.put("targetType", targetType(target));
             t.put("targetDataSourceId", target.targetDataSourceId());
             putIfNotBlank(t, "targetSchema", targetPlan.targetSchema());
-            t.put("targetKind", targetKind(targetPlan));
+            t.put("targetKind", databaseTarget(target) ? targetKind(targetPlan) : targetType(target));
             t.put("loadAction", load.action());
             t.put("targetPrep", load.targetPrep());
             t.put("batchSize", load.batchSize());
@@ -1275,25 +1692,28 @@ public class SyntheticGenService {
                 String param1 = projectGeneratorParam1(target, logical, column);
                 String param2 = projectGeneratorParam2(target, logical, column);
                 projectedColumns.add(new GenColumn(physicalColumn, column.generator(), param1, param2,
-                        column.primaryKey(), fkTable, fkColumn, sqlType, column.fkMin(), column.fkMax()));
+                        column.primaryKey(), fkTable, fkColumn, sqlType, column.fkMin(), column.fkMax(),
+                        column.sequenceOffset()));
             }
             projectedTables.add(new GenTable(physicalTable, logical.rowCount(), projectedColumns));
         }
+        boolean database = databaseTarget(target);
         return new GenPlan(plan.dataset(), projectedTables, plan.seed(), "DB",
                 target.targetDataSourceId(),
                 firstNonBlank(target.targetSchema(), plan.targetSchema()),
                 firstNonNull(target.createTable(), plan.createTable()),
                 firstNonNull(target.dropTable(), plan.dropTable()),
-                firstNonBlank(target.prepMode(), plan.prepMode()),
-                firstNonBlank(target.loadAction(), plan.loadAction()),
-                firstNonBlank(target.targetPrep(), plan.targetPrep()),
+                database ? firstNonBlank(target.prepMode(), plan.prepMode()) : null,
+                database ? firstNonBlank(target.loadAction(), plan.loadAction()) : "INSERT",
+                database ? firstNonBlank(target.targetPrep(), plan.targetPrep()) : "NONE",
                 !safe(target.keyColumns()).isEmpty() ? target.keyColumns() : plan.keyColumns(),
                 firstNonNull(target.batchSize(), plan.batchSize()),
                 firstNonNull(target.commitEveryRows(), plan.commitEveryRows()),
                 firstNonNull(target.continueOnError(), plan.continueOnError()),
                 firstNonNull(target.maxRejects(), plan.maxRejects()),
                 firstNonNull(target.fastLoad(), plan.fastLoad()),
-                "SINGLE", null, null, null);
+                "SINGLE", null, null, null, plan.generationDatasetMode(),
+                plan.generationInstanceId(), plan.referenceInstant());
     }
 
     private Map<String, List<LinkedHashMap<String, String>>> projectData(
@@ -1349,9 +1769,12 @@ public class SyntheticGenService {
                                                        ConstraintCapture constraints) {
         LinkedHashMap<String, Object> targetResult = new LinkedHashMap<>();
         targetResult.put("name", targetDisplayName(target));
+        targetResult.put("applicationSlice", target == null ? null : target.name());
+        targetResult.put("syntheticTargetKey", target == null ? null : target.name());
+        targetResult.put("targetType", targetType(target));
         targetResult.put("targetDataSourceId", target.targetDataSourceId());
         putIfNotBlank(targetResult, "targetSchema", targetPlan.targetSchema());
-        targetResult.put("targetKind", targetKind(targetPlan));
+        targetResult.put("targetKind", databaseTarget(target) ? targetKind(targetPlan) : targetType(target));
         targetResult.put("tables", summary == null ? List.of() : summary);
         targetResult.put("constraints", constraintEvidence(constraints));
         if (loaded != null && !loaded.isEmpty()) {
@@ -1359,9 +1782,39 @@ public class SyntheticGenService {
             if (loaded.get("rangeWarnings") != null) targetResult.put("rangeWarnings", loaded.get("rangeWarnings"));
             if (loaded.get("rejects") != null) targetResult.put("rejects", loaded.get("rejects"));
             if (loaded.get("streamed") != null) targetResult.put("streamed", loaded.get("streamed"));
+            if (loaded.get("status") != null) targetResult.put("artifactStatus", loaded.get("status"));
+            for (String key : List.of("artifactId", "fileName", "contentType", "sizeBytes", "sha256",
+                    "rowCount", "downloadUrl", "expiresAt", "deliveryStatus", "httpStatus",
+                    "deliveredRows", "attempts", "endpointHost", "errorReference")) {
+                if (loaded.get(key) != null) targetResult.put(key, loaded.get(key));
+            }
             targetResult.put("result", loaded);
         }
         return targetResult;
+    }
+
+    private Map<String, Object> materializeOutputTarget(ProgressSink progress,
+                                                        TargetSystem target,
+                                                        List<GenTable> targetTables,
+                                                        Map<String, List<LinkedHashMap<String, String>>> projectedData) {
+        BusinessEntityExecutionOutputService outputs = executionOutputs;
+        if (outputs == null) throw ApiException.conflict("Entity Architecture output receivers are unavailable");
+        ExecutionCorrelation correlation = executionCorrelation(progress.jobId(), targetDisplayName(target));
+        if (correlation == null) {
+            throw ApiException.conflict("File and HTTP API receivers require a governed Entity Architecture execution");
+        }
+        List<BusinessEntityExecutionOutputService.OutputTable> tables = new ArrayList<>();
+        for (GenTable table : safe(targetTables)) {
+            List<BusinessEntityExecutionOutputService.OutputColumn> columns = safe(table.columns()).stream()
+                    .map(column -> new BusinessEntityExecutionOutputService.OutputColumn(column.name(), column.sqlType()))
+                    .toList();
+            tables.add(new BusinessEntityExecutionOutputService.OutputTable(table.name(), columns,
+                    projectedData.getOrDefault(table.name().toLowerCase(Locale.ROOT), List.of())));
+        }
+        return outputs.materializeSyntheticTarget(
+                new BusinessEntityExecutionOutputService.ExecutionContext(correlation.entityId(), correlation.planId(),
+                        progress.jobId(), target.name(), correlation.applicationLabel()),
+                targetType(target), target.outputConfiguration(), tables);
     }
 
     private static Map<String, Object> multiTargetFailurePolicy() {
@@ -1456,6 +1909,16 @@ public class SyntheticGenService {
         return plan == null ? List.of() : safe(plan.targetSystems()).stream()
                 .filter(Objects::nonNull)
                 .toList();
+    }
+
+    private static String targetType(TargetSystem target) {
+        if (target == null || target.targetType() == null || target.targetType().isBlank()) return "DATABASE";
+        String value = target.targetType().trim().toUpperCase(Locale.ROOT);
+        return "SQL".equals(value) ? "SQL_SCRIPT" : value;
+    }
+
+    private static boolean databaseTarget(TargetSystem target) {
+        return "DATABASE".equals(targetType(target));
     }
 
     private static Map<String, TableProjection> tableProjectionMap(TargetSystem target) {
@@ -1556,6 +2019,7 @@ public class SyntheticGenService {
             job.tableRowsTotal = 0;
         }
         persistSyntheticJob(job, false);
+        executionLogSyntheticStage(job);
     }
 
     private void updateJobRows(SyntheticJob job, int percent, String stage, String message, String table,
@@ -1577,6 +2041,7 @@ public class SyntheticGenService {
                 + ": " + job.tableRowsDone + " of " + job.tableRowsTotal
                 + " " + rowVerb + "; total " + job.rowsDone + " of " + job.rowsTotal;
         persistSyntheticJob(job, false);
+        executionLogSyntheticTable(job, table, tableRowsDone, tableRowsTotal, rowsDone, rowsTotal);
     }
 
     private Map<String, Object> snapshot(SyntheticJob job) {
@@ -1623,7 +2088,15 @@ public class SyntheticGenService {
 
     private void cleanupSyntheticJobs() {
         Instant cutoff = Instant.now().minus(Duration.ofHours(2));
-        syntheticJobs.entrySet().removeIf(e -> e.getValue().finishedAt != null && e.getValue().finishedAt.isBefore(cutoff));
+        List<String> expired = syntheticJobs.entrySet().stream()
+                .filter(e -> e.getValue().finishedAt != null && e.getValue().finishedAt.isBefore(cutoff))
+                .map(Map.Entry::getKey).toList();
+        for (String jobId : expired) {
+            syntheticJobs.remove(jobId);
+            executionCorrelations.remove(jobId);
+            nonExecutionJobs.remove(jobId);
+            executionLogTransitions.removeIf(key -> key.startsWith(jobId + "|"));
+        }
     }
 
     private void markCancelled(SyntheticJob job) {
@@ -1638,6 +2111,7 @@ public class SyntheticGenService {
         job.percent = Math.max(1, job.percent);
         persistSyntheticJob(job, true);
         auditSyntheticTerminal(job, "CANCELLED", "SUCCESS");
+        executionLogSyntheticTerminal(job);
     }
 
     private void auditSyntheticTerminal(SyntheticJob job, String terminalState, String outcome) {
@@ -1646,6 +2120,231 @@ public class SyntheticGenService {
                 job.dataset, outcome,
                 "receiver=" + job.receiver + " rows=" + job.rowsDone + "/" + job.plannedRows,
                 toJson(Map.of("status", terminalState, "planHash", job.planHash == null ? "" : job.planHash)));
+    }
+
+    private void executionLogSyntheticStage(SyntheticJob job) {
+        if (job == null || executionLogs == null || executionCorrelation(job) == null) return;
+        String stage = job.stage == null || job.stage.isBlank() ? "Progress" : job.stage;
+        if (!executionLogTransitions.add(job.id + "|STAGE|" + stage.toUpperCase(Locale.ROOT))) return;
+        executionLogApplication(job, "APPLICATION_PHASE_CHANGED", "INFO", job.status,
+                job.message == null ? "Synthetic generation entered " + stage : job.message, null);
+    }
+
+    private void executionLogSyntheticTable(SyntheticJob job, String table,
+                                            long tableRowsDone, long tableRowsTotal,
+                                            long rowsDone, long rowsTotal) {
+        if (job == null || table == null || table.isBlank() || executionLogs == null
+                || executionCorrelation(job) == null) return;
+        String normalized = table.toLowerCase(Locale.ROOT);
+        if (executionLogTransitions.add(job.id + "|TABLE|" + normalized + "|STARTED")) {
+            executionLogTable(job, table, "TABLE_STARTED", "INFO", "RUNNING",
+                    "Synthetic generation started for " + table, null,
+                    Map.of("tableRowsDone", Math.max(0, tableRowsDone),
+                            "tableRowsTotal", Math.max(0, tableRowsTotal),
+                            "rowsWritten", Math.max(0, rowsDone),
+                            "rowsTotal", Math.max(0, rowsTotal)));
+        }
+        if (tableRowsTotal > 0 && tableRowsDone >= tableRowsTotal
+                && executionLogTransitions.add(job.id + "|TABLE|" + normalized + "|COMPLETED")) {
+            executionLogTable(job, table, "TABLE_COMPLETED", "INFO", "COMPLETED",
+                    "Synthetic generation completed for " + table, null,
+                    Map.of("tableRowsDone", Math.max(0, tableRowsDone),
+                            "tableRowsTotal", Math.max(0, tableRowsTotal),
+                            "rowsWritten", Math.max(0, rowsDone),
+                            "rowsTotal", Math.max(0, rowsTotal)));
+        }
+    }
+
+    private void executionLogSyntheticTerminal(SyntheticJob job) {
+        if (job == null || executionLogs == null || executionCorrelation(job) == null) return;
+        String status = job.status == null ? "FAILED" : job.status.toUpperCase(Locale.ROOT);
+        if (!executionLogTransitions.add(job.id + "|TERMINAL|" + status)) return;
+        executionLogSyntheticTargets(job);
+        executionLogApplication(job, "APPLICATION_" + status, levelForSyntheticStatus(status), status,
+                job.error == null || job.error.isBlank() ? job.message : job.error,
+                "FAILED".equals(status) ? "SYNTHETIC_FAILED" : null);
+    }
+
+    private void executionLogSyntheticTargets(SyntheticJob job) {
+        BusinessEntityExecutionLogService logger = executionLogs;
+        ExecutionCorrelation correlation = executionCorrelation(job);
+        if (logger == null || correlation == null || job.result == null) return;
+        Object rawTargets = job.result.get("targets");
+        if (!(rawTargets instanceof Collection<?> targets)) return;
+        for (Object rawTarget : targets) {
+            if (!(rawTarget instanceof Map<?, ?> target)) continue;
+            String slice = Objects.toString(target.get("name"), "").trim();
+            if (slice.isBlank()) continue;
+            String targetStatus = Objects.toString(target.get("status"), job.status).toUpperCase(Locale.ROOT);
+            String targetKey = job.id + "|TARGET|" + slice.toLowerCase(Locale.ROOT) + "|" + targetStatus;
+            if (!executionLogTransitions.add(targetKey)) continue;
+            Map<String, Object> targetContext = new LinkedHashMap<>();
+            targetContext.put("applicationLabel", slice);
+            copySyntheticLogValue(target, targetContext, "targetDataSourceId");
+            copySyntheticLogValue(target, targetContext, "targetSchema");
+            Object rawTables = target.get("tables");
+            int tableCount = rawTables instanceof Collection<?> collection ? collection.size() : 0;
+            targetContext.put("tableCount", tableCount);
+            String targetMessage = "FAILED".equals(targetStatus)
+                    ? Objects.toString(target.get("error"), "Synthetic target failed")
+                    : "Synthetic target completed";
+            logger.append(correlation.entityId(), correlation.planId(), null, "SYNTHETIC", job.id,
+                    "APPLICATION", slice, null, "APPLICATION_" + targetStatus,
+                    levelForSyntheticStatus(targetStatus), targetStatus, targetMessage,
+                    "FAILED".equals(targetStatus) ? "SYNTHETIC_TARGET_FAILED" : null, targetContext);
+            if (!(rawTables instanceof Collection<?> tables)) continue;
+            for (Object rawTable : tables) {
+                if (!(rawTable instanceof Map<?, ?> table)) continue;
+                String tableName = Objects.toString(
+                        table.get("name") == null ? table.get("table") : table.get("name"), "").trim();
+                if (tableName.isBlank()) continue;
+                Map<String, Object> tableContext = new LinkedHashMap<>(targetContext);
+                Object rows = table.get("rows") == null ? table.get("plannedRows") : table.get("rows");
+                if (rows instanceof Number number) {
+                    tableContext.put("rowsWritten", number.longValue());
+                    tableContext.put("tableRowsDone", number.longValue());
+                    tableContext.put("tableRowsTotal", number.longValue());
+                }
+                logger.append(correlation.entityId(), correlation.planId(), null, "SYNTHETIC", job.id,
+                        "TABLE", slice, tableName, "TABLE_" + targetStatus,
+                        levelForSyntheticStatus(targetStatus), targetStatus,
+                        "FAILED".equals(targetStatus) ? "Synthetic table failed" : "Synthetic table completed",
+                        "FAILED".equals(targetStatus) ? "SYNTHETIC_TABLE_FAILED" : null, tableContext);
+            }
+        }
+    }
+
+    private static void copySyntheticLogValue(Map<?, ?> source, Map<String, Object> target, String key) {
+        Object value = source.get(key);
+        if (value instanceof Number || value instanceof Boolean || value instanceof String) target.put(key, value);
+    }
+
+    private void executionLogApplication(SyntheticJob job, String eventType, String level, String status,
+                                         String message, String errorCode) {
+        appendSyntheticExecutionLog(job, null, "APPLICATION", eventType, level, status, message, errorCode);
+    }
+
+    private void executionLogTable(SyntheticJob job, String table, String eventType, String level,
+                                   String status, String message, String errorCode,
+                                   Map<String, ?> eventContext) {
+        appendSyntheticExecutionLog(job, table, "TABLE", eventType, level, status, message, errorCode,
+                eventContext);
+    }
+
+    private void appendSyntheticExecutionLog(SyntheticJob job, String table, String scope, String eventType,
+                                             String level, String status, String message, String errorCode) {
+        appendSyntheticExecutionLog(job, table, scope, eventType, level, status, message, errorCode, Map.of());
+    }
+
+    private void appendSyntheticExecutionLog(SyntheticJob job, String table, String scope, String eventType,
+                                             String level, String status, String message, String errorCode,
+                                             Map<String, ?> eventContext) {
+        BusinessEntityExecutionLogService logger = executionLogs;
+        if (logger == null || job == null) return;
+        ExecutionCorrelation correlation = executionCorrelation(job);
+        if (correlation == null) return;
+        Map<String, Object> context = new LinkedHashMap<>();
+        context.put("applicationLabel", correlation.applicationLabel());
+        context.put("phase", job.stage);
+        context.put("percent", job.percent);
+        context.put("plannedRows", job.plannedRows);
+        context.put("rowsProcessed", job.rowsDone);
+        context.put("rowsWritten", job.rowsDone);
+        context.put("rowsTotal", job.rowsTotal > 0 ? job.rowsTotal : job.plannedRows);
+        context.put("tableCount", job.tableCount);
+        if (table != null) {
+            context.put("tableRowsDone", job.tableRowsDone);
+            context.put("tableRowsTotal", job.tableRowsTotal);
+        }
+        if (eventContext != null) context.putAll(eventContext);
+        context.values().removeIf(Objects::isNull);
+        logger.append(correlation.entityId(), correlation.planId(), null,
+                "SYNTHETIC", job.id, scope, correlation.applicationSlice(), table,
+                eventType, level, status, message, errorCode, context);
+    }
+
+    /** Rehydrates governed correlation after a restart without trusting public synthetic payloads. */
+    private ExecutionCorrelation executionCorrelation(SyntheticJob job) {
+        return job == null ? null : executionCorrelation(job.id, job.dataset);
+    }
+
+    private ExecutionCorrelation executionCorrelation(String jobId, String applicationLabel) {
+        if (jobId == null || jobId.isBlank()) return null;
+        ExecutionCorrelation current = executionCorrelations.get(jobId);
+        if (current != null) return current;
+        if (nonExecutionJobs.contains(jobId)) return null;
+        try {
+            List<ExecutionCorrelation> matches = jdbc.query("""
+                    SELECT r.entity_id, r.execution_plan_id, p.operation_type, p.name
+                      FROM be_execution_plan_runs r
+                      JOIN be_entity_execution_plans p ON p.id = r.execution_plan_id
+                     WHERE UPPER(r.engine) = 'SYNTHETIC' AND r.engine_run_id = ?
+                     ORDER BY r.id DESC LIMIT 1
+                    """, (rs, rowNum) -> {
+                String operation = rs.getString("operation_type");
+                String slice = operation != null && operation.toUpperCase(Locale.ROOT).contains("LOOKALIKE")
+                        ? "synthetic-lookalike" : "architecture-synthetic";
+                String label = rs.getString("name");
+                return new ExecutionCorrelation(rs.getLong("entity_id"), rs.getLong("execution_plan_id"),
+                        slice, label == null || label.isBlank() ? applicationLabel : label);
+            }, jobId);
+            if (matches.isEmpty()) {
+                // startGenerateForExecution commits its queued event before the enterprise coordinator can
+                // insert be_execution_plan_runs. Recover from that durable event if the process died in-between.
+                matches = jdbc.query("""
+                        SELECT entity_id, execution_plan_id, application_slice
+                          FROM be_execution_log_events
+                         WHERE UPPER(engine) = 'SYNTHETIC' AND engine_run_id = ?
+                         ORDER BY id DESC LIMIT 1
+                        """, (rs, rowNum) -> {
+                    String slice = rs.getString("application_slice");
+                    if (slice == null || slice.isBlank()) slice = "architecture-synthetic";
+                    return new ExecutionCorrelation(rs.getLong("entity_id"), rs.getLong("execution_plan_id"),
+                            slice, applicationLabel);
+                }, jobId);
+            }
+            if (matches.isEmpty()) {
+                nonExecutionJobs.add(jobId);
+                return null;
+            }
+            ExecutionCorrelation restored = matches.get(0);
+            executionCorrelations.putIfAbsent(jobId, restored);
+            return executionCorrelations.get(jobId);
+        } catch (RuntimeException ignored) {
+            return null;
+        }
+    }
+
+    private void appendRecoveredSyntheticEvent(String jobId, String eventType, String level, String status,
+                                               String message, String errorCode) {
+        BusinessEntityExecutionLogService logger = executionLogs;
+        if (logger == null) return;
+        ExecutionCorrelation correlation = executionCorrelation(jobId, "Synthetic generation");
+        if (correlation != null) {
+            logger.append(correlation.entityId(), correlation.planId(), null, "SYNTHETIC", jobId,
+                    "APPLICATION", correlation.applicationSlice(), null, eventType, level, status, message,
+                    errorCode, Map.of("applicationLabel",
+                            correlation.applicationLabel() == null ? "Synthetic generation" : correlation.applicationLabel()));
+        }
+        if (isSyntheticTerminal(status)) {
+            executionCorrelations.remove(jobId);
+            nonExecutionJobs.remove(jobId);
+            executionLogTransitions.removeIf(key -> key.startsWith(jobId + "|"));
+        }
+    }
+
+    private static boolean isSyntheticTerminal(String status) {
+        return status != null && Set.of("COMPLETED", "FAILED", "CANCELED", "CANCELLED")
+                .contains(status.toUpperCase(Locale.ROOT));
+    }
+
+    private static String levelForSyntheticStatus(String status) {
+        if (status == null) return "INFO";
+        String normalized = status.toUpperCase(Locale.ROOT);
+        if ("FAILED".equals(normalized)) return "ERROR";
+        if ("CANCELED".equals(normalized) || "CANCELLED".equals(normalized)
+                || "COMPLETED_WITH_WARNINGS".equals(normalized)) return "WARN";
+        return "INFO";
     }
 
     private static boolean isTerminal(String status) {
@@ -1856,6 +2555,13 @@ public class SyntheticGenService {
         if (!"DB".equals(receiver)) return;
         if (hasTargetSystems(plan)) {
             for (TargetSystem target : targetSystems(plan)) {
+                if (!databaseTarget(target)) {
+                    if (executionOutputs == null) {
+                        throw ApiException.conflict("Entity Architecture output receivers are unavailable");
+                    }
+                    executionOutputs.validateTarget(targetType(target), target.outputConfiguration());
+                    continue;
+                }
                 if (target.targetDataSourceId() == null) {
                     throw ApiException.bad("Every database target system needs a target data source");
                 }
@@ -1894,6 +2600,7 @@ public class SyntheticGenService {
         if ("DB".equals(receiver) && hasTargetSystems(plan)) {
             boolean controlled = false;
             for (TargetSystem target : targetSystems(plan)) {
+                if (!databaseTarget(target)) continue;
                 if (controlledTarget(lockPlan(plan, target))) {
                     controlled = true;
                     break;
@@ -1970,6 +2677,7 @@ public class SyntheticGenService {
             out.put("targetSystems", targetSystems(plan).stream().map(target -> {
                 LinkedHashMap<String, Object> t = new LinkedHashMap<>();
                 t.put("name", targetDisplayName(target));
+                t.put("targetType", targetType(target));
                 t.put("targetDataSourceId", target.targetDataSourceId());
                 t.put("targetSchema", target.targetSchema());
                 t.put("tables", safe(target.tables()).stream().map(table -> {
@@ -2016,7 +2724,7 @@ public class SyntheticGenService {
                 if (p1 != null && p1.trim().startsWith("@")) {
                     String resolved = valueLists.resolveForGenerator(p1.trim().substring(1), c.generator());
                     cols.add(new GenColumn(c.name(), c.generator(), resolved, c.param2(), c.primaryKey(),
-                            c.fkTable(), c.fkColumn(), c.sqlType(), c.fkMin(), c.fkMax()));
+                            c.fkTable(), c.fkColumn(), c.sqlType(), c.fkMin(), c.fkMax(), c.sequenceOffset()));
                 } else {
                     cols.add(c);
                 }
@@ -2027,7 +2735,8 @@ public class SyntheticGenService {
                 plan.targetDataSourceId(), plan.targetSchema(), plan.createTable(), plan.dropTable(), plan.prepMode(),
                 plan.loadAction(), plan.targetPrep(), plan.keyColumns(), plan.batchSize(),
                 plan.commitEveryRows(), plan.continueOnError(), plan.maxRejects(), plan.fastLoad(),
-                plan.executionMode(), plan.partitionCount(), plan.partitionSize(), plan.targetSystems());
+                plan.executionMode(), plan.partitionCount(), plan.partitionSize(), plan.targetSystems(),
+                plan.generationDatasetMode(), plan.generationInstanceId(), plan.referenceInstant());
     }
 
     private Map<String, Object> constraintEvidence(ConstraintCapture capture) {
@@ -2527,7 +3236,7 @@ public class SyntheticGenService {
         for (GenColumn c : cols)
             if (!notBlank(c.fkTable()) && !isApi(c) && !isDerived(c))
                 gens.put(c.name(), Generators.of(blankOr(c.generator(), "SEQUENCE"), blankNull(c.param1()), blankNull(c.param2()),
-                        generatorSeed, t.name() + "." + c.name()));
+                        generatorSeed, t.name() + "." + c.name(), c.sequenceOffset()));
 
         List<GenColumn> derived = cols.stream().filter(SyntheticGenService::isDerived).toList();
         UniqueGuards uniqueSets = new UniqueGuards(false, rows);   // exact uniqueness within this (bounded) table
@@ -2937,7 +3646,8 @@ public class SyntheticGenService {
                 String[] ref = fk.get(t.name().toLowerCase(Locale.ROOT) + "." + col.name().toLowerCase(Locale.ROOT));
                 if (ref != null && !notBlank(col.fkTable())) {
                     cols.add(new GenColumn(col.name(), col.generator(), col.param1(), col.param2(),
-                            col.primaryKey(), ref[0], ref[1], col.sqlType(), col.fkMin(), col.fkMax()));
+                            col.primaryKey(), ref[0], ref[1], col.sqlType(), col.fkMin(), col.fkMax(),
+                            col.sequenceOffset()));
                 } else {
                     cols.add(col);
                 }
@@ -2948,7 +3658,8 @@ public class SyntheticGenService {
                 plan.targetDataSourceId(), plan.targetSchema(), plan.createTable(), plan.dropTable(), plan.prepMode(),
                 plan.loadAction(), plan.targetPrep(), plan.keyColumns(), plan.batchSize(),
                 plan.commitEveryRows(), plan.continueOnError(), plan.maxRejects(), plan.fastLoad(),
-                plan.executionMode(), plan.partitionCount(), plan.partitionSize(), plan.targetSystems());
+                plan.executionMode(), plan.partitionCount(), plan.partitionSize(), plan.targetSystems(),
+                plan.generationDatasetMode(), plan.generationInstanceId(), plan.referenceInstant());
     }
 
     /**
@@ -3775,6 +4486,8 @@ public class SyntheticGenService {
         jdbc.update("UPDATE synthetic_job_partitions SET status = 'RETRYING', attempt_count = ?, error = ?, " +
                         "lease_expires_at = NULL, updated_at = ? WHERE id = ?",
                 attempt, clip(msgOf(error), 4000), ts(Instant.now()), partitionId);
+        appendSyntheticPartitionEvent(partitionId, "PARTITION_RETRY", "WARN", "RETRYING",
+                "Retrying a failed synthetic partition", "SYNTHETIC_PARTITION_RETRY");
     }
 
     private void markPartitionFailed(String partitionId, Throwable error) {
@@ -3782,6 +4495,8 @@ public class SyntheticGenService {
         jdbc.update("UPDATE synthetic_job_partitions SET status = 'FAILED', error = ?, lease_expires_at = NULL, " +
                         "finished_at = ?, updated_at = ? WHERE id = ?",
                 clip(msgOf(error), 4000), ts(now), ts(now), partitionId);
+        appendSyntheticPartitionEvent(partitionId, "PARTITION_FAILED", "ERROR", "FAILED",
+                msgOf(error), "SYNTHETIC_PARTITION_FAILED");
     }
 
     private void markPartitionCancelled(String partitionId, String reason) {
@@ -3789,6 +4504,44 @@ public class SyntheticGenService {
         jdbc.update("UPDATE synthetic_job_partitions SET status = 'CANCELLED', cancel_requested = TRUE, error = ?, " +
                         "lease_expires_at = NULL, finished_at = ?, updated_at = ? WHERE id = ?",
                 reason, ts(now), ts(now), partitionId);
+        appendSyntheticPartitionEvent(partitionId, "PARTITION_CANCELLED", "WARN", "CANCELLED",
+                "Synthetic partition was cancelled", null);
+    }
+
+    private void appendSyntheticPartitionEvent(String partitionId, String eventType, String level,
+                                               String status, String message, String errorCode) {
+        BusinessEntityExecutionLogService logger = executionLogs;
+        if (logger == null || partitionId == null) return;
+        try {
+            List<Map<String, Object>> partitions = jdbc.query("""
+                    SELECT job_id, table_name, partition_number, attempt_count,
+                           rows_completed, planned_rows
+                      FROM synthetic_job_partitions WHERE id = ?
+                    """, (rs, rowNum) -> {
+                Map<String, Object> row = new LinkedHashMap<>();
+                row.put("jobId", rs.getString("job_id"));
+                row.put("table", rs.getString("table_name"));
+                row.put("chunk", rs.getInt("partition_number"));
+                row.put("attempt", rs.getInt("attempt_count"));
+                row.put("rowsWritten", rs.getLong("rows_completed"));
+                row.put("rowsTotal", rs.getLong("planned_rows"));
+                return row;
+            }, partitionId);
+            if (partitions.isEmpty()) return;
+            Map<String, Object> partition = partitions.get(0);
+            String jobId = String.valueOf(partition.remove("jobId"));
+            String table = String.valueOf(partition.remove("table"));
+            ExecutionCorrelation correlation = executionCorrelation(jobId, "Synthetic generation");
+            if (correlation == null) return;
+            partition.put("phase", "PARTITION");
+            partition.put("applicationLabel", correlation.applicationLabel());
+            partition.values().removeIf(Objects::isNull);
+            logger.append(correlation.entityId(), correlation.planId(), null, "SYNTHETIC", jobId,
+                    "CHUNK", correlation.applicationSlice(), table, eventType, level, status,
+                    message, errorCode, partition);
+        } catch (RuntimeException ignored) {
+            // Operational logging is best-effort and must never alter partition outcome.
+        }
     }
 
     private boolean partitionCancelled(String partitionId, String jobId) {
@@ -4098,12 +4851,16 @@ public class SyntheticGenService {
                 jdbc.update("UPDATE synthetic_generation_jobs SET status = 'COMPLETED', percent = 100, stage = 'Completed', " +
                                 "message = 'Partition retry completed', error = NULL, finished_at = ?, updated_at = ? WHERE id = ?",
                         ts(now), ts(now), jobId);
+                appendRecoveredSyntheticEvent(jobId, "APPLICATION_COMPLETED", "INFO", "COMPLETED",
+                        "Synthetic generation completed after partition retry", null);
             }
         } catch (Throwable e) {
             Instant now = Instant.now();
             jdbc.update("UPDATE synthetic_generation_jobs SET status = 'FAILED', stage = 'Failed', message = ?, error = ?, " +
                             "finished_at = ?, updated_at = ? WHERE id = ?",
                     msgOf(e), msgOf(e), ts(now), ts(now), jobId);
+            appendRecoveredSyntheticEvent(jobId, "APPLICATION_FAILED", "ERROR", "FAILED",
+                    msgOf(e), "SYNTHETIC_PARTITION_RETRY_FAILED");
         } finally {
             releaseTargetLock(lock);
         }
@@ -4131,6 +4888,8 @@ public class SyntheticGenService {
                                 "finished_at = ?, updated_at = ? WHERE id = ?",
                         ts(now), ts(now), jobId);
                 releaseTargetLock(targetLockKey(plan));
+                appendRecoveredSyntheticEvent(jobId, "APPLICATION_FAILED", "ERROR", "FAILED",
+                        "One or more distributed synthetic partitions failed", "SYNTHETIC_PARTITION_FAILED");
                 continue;
             }
             List<Integer> openWaves = jdbc.query("SELECT DISTINCT dependency_wave FROM synthetic_job_partitions " +
@@ -4142,15 +4901,21 @@ public class SyntheticGenService {
                                 "message = 'Distributed generation completed', finished_at = COALESCE(finished_at, ?), updated_at = ? WHERE id = ?",
                         ts(now), ts(now), jobId);
                 releaseTargetLock(targetLockKey(plan));
+                appendRecoveredSyntheticEvent(jobId, "APPLICATION_COMPLETED", "INFO", "COMPLETED",
+                        "Distributed synthetic generation completed", null);
                 continue;
             }
             int wave = openWaves.get(0);
             Integer earlier = jdbc.queryForObject("SELECT COUNT(*) FROM synthetic_job_partitions WHERE job_id = ? " +
                     "AND dependency_wave < ? AND status <> 'COMPLETED'", Integer.class, jobId, wave);
             if (earlier == null || earlier == 0) {
-                jdbc.update("UPDATE synthetic_job_partitions SET status = 'QUEUED', updated_at = ? WHERE job_id = ? " +
+                int released = jdbc.update("UPDATE synthetic_job_partitions SET status = 'QUEUED', updated_at = ? WHERE job_id = ? " +
                                 "AND dependency_wave = ? AND status = 'BLOCKED'",
                         ts(Instant.now()), jobId, wave);
+                if (released > 0) {
+                    appendRecoveredSyntheticEvent(jobId, "PARTITION_WAVE_RELEASED", "INFO", "RUNNING",
+                            "Released the next distributed dependency wave", null);
+                }
             }
         }
     }
@@ -4719,6 +5484,7 @@ public class SyntheticGenService {
         private final int max;
         private final int[] counts;
         private final List<Integer> minOrder;
+        private final boolean rowAlignedOneToOne;
         private final List<Integer> extraOrder = new ArrayList<>();
         private int minRound;
         private int minPos;
@@ -4732,9 +5498,13 @@ public class SyntheticGenService {
             int requestedMax = column.fkMax() == null || column.fkMax() <= 0 ? Integer.MAX_VALUE : column.fkMax();
             this.max = Math.max(min, requestedMax);
             this.counts = new int[keys.size()];
+            this.rowAlignedOneToOne = min == 1 && max == 1 && childRows == keys.size();
             this.minOrder = new ArrayList<>();
             for (int i = 0; i < keys.size(); i++) minOrder.add(i);
-            Collections.shuffle(minOrder, rng);
+            // Exact architecture cohorts generate the same row count for parent and child tables. Keeping
+            // 1:1 FK pools in captured row order means multiple FK columns on one logical row all reference
+            // the same parent ordinal (for example, the paired core/card customer identities).
+            if (!rowAlignedOneToOne) Collections.shuffle(minOrder, rng);
             validateFeasible(childRows, tableName, column.name(), fkKey);
         }
 
@@ -4966,7 +5736,9 @@ public class SyntheticGenService {
                 int min = column.fkMin() == null ? 0 : Math.max(0, column.fkMin());
                 int max = column.fkMax() == null || column.fkMax() <= 0 ? Integer.MAX_VALUE : column.fkMax();
                 validateCardinalityBounds(table.name(), column.name(), fkKey, curRows, keys.size(), min, max);
-                long offset = Math.floorMod(SyntheticPartitioning.partitionSeed(seed, fkKey, 1), keys.size());
+                boolean rowAlignedOneToOne = min == 1 && max == 1 && curRows == keys.size();
+                long offset = rowAlignedOneToOne ? 0L
+                        : Math.floorMod(SyntheticPartitioning.partitionSeed(seed, fkKey, 1), keys.size());
                 int index = (int) Math.floorMod((globalRow - 1) + offset, keys.size());
                 return keys.get(index);
             }
@@ -5043,7 +5815,7 @@ public class SyntheticGenService {
         for (GenColumn c : cols)
             if (!notBlank(c.fkTable()) && !isApi(c))
                 gens.put(c.name(), Generators.of(blankOr(c.generator(), "SEQUENCE"), blankNull(c.param1()), blankNull(c.param2()),
-                        seed, tableName + "." + c.name()));
+                        seed, tableName + "." + c.name(), c.sequenceOffset()));
         return gens;
     }
 
