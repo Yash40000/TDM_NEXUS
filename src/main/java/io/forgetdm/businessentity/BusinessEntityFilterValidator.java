@@ -36,7 +36,18 @@ public class BusinessEntityFilterValidator {
                                     String subsetWhereClause, String selectionCriteriaJson) {}
     public record ValidationResult(boolean valid, String normalizedWhereClause, int criterionCount,
                                    String compiledFilterExpr, String message) {}
-    public record TableMetadata(Set<String> columns, Map<String, Integer> jdbcTypes) {}
+    public record TableMetadata(Set<String> columns, Map<String, Integer> jdbcTypes,
+                                List<String> primaryKeyColumns) {
+        public TableMetadata(Set<String> columns, Map<String, Integer> jdbcTypes) {
+            this(columns, jdbcTypes, List.of());
+        }
+
+        public TableMetadata {
+            columns = columns == null ? Set.of() : Set.copyOf(columns);
+            jdbcTypes = jdbcTypes == null ? Map.of() : Map.copyOf(jdbcTypes);
+            primaryKeyColumns = primaryKeyColumns == null ? List.of() : List.copyOf(primaryKeyColumns);
+        }
+    }
 
     public ValidationResult validate(DataSourceEntity source, String schema, String table,
                                      String whereClause, String criteriaJson) {
@@ -82,13 +93,46 @@ public class BusinessEntityFilterValidator {
         try (Connection connection = connections.openPooled(source)) {
             String qualified = BusinessEntitySql.name(connection, schema, required(table, "Table name"));
             Map<String, Integer> types = columns(connection, qualified);
-            return new TableMetadata(Set.copyOf(types.keySet()), Map.copyOf(types));
+            return new TableMetadata(Set.copyOf(types.keySet()), Map.copyOf(types),
+                    primaryKeyColumns(connection, schema, table));
         } catch (ApiException e) {
             throw e;
         } catch (Exception e) {
             throw ApiException.bad("Selected table does not exist or is not readable: "
                     + schema + "." + table + ": " + rootMessage(e));
         }
+    }
+
+    private static List<String> primaryKeyColumns(Connection connection, String schema, String table)
+            throws SQLException {
+        record Key(short sequence, String column) {}
+        List<String> schemas = new ArrayList<>();
+        if (schema != null && !schema.isBlank()) {
+            schemas.add(schema);
+            schemas.add(schema.toUpperCase(Locale.ROOT));
+            schemas.add(schema.toLowerCase(Locale.ROOT));
+        }
+        schemas.add(null);
+        List<String> tables = List.of(table, table.toUpperCase(Locale.ROOT), table.toLowerCase(Locale.ROOT));
+        for (String schemaName : new LinkedHashSet<>(schemas)) {
+            for (String tableName : new LinkedHashSet<>(tables)) {
+                List<Key> keys = new ArrayList<>();
+                try (ResultSet rs = connection.getMetaData().getPrimaryKeys(
+                        connection.getCatalog(), schemaName, tableName)) {
+                    while (rs.next()) {
+                        String column = rs.getString("COLUMN_NAME");
+                        if (column != null && !column.isBlank()) {
+                            keys.add(new Key(rs.getShort("KEY_SEQ"), column));
+                        }
+                    }
+                }
+                if (!keys.isEmpty()) {
+                    keys.sort(Comparator.comparingInt(Key::sequence));
+                    return keys.stream().map(Key::column).distinct().toList();
+                }
+            }
+        }
+        return List.of();
     }
 
     static String validatePredicateText(String value) {

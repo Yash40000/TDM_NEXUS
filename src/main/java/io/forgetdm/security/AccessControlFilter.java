@@ -149,6 +149,15 @@ public class AccessControlFilter extends OncePerRequestFilter {
     String requiredPermission(String method, String path) {
         String m = method.toUpperCase(Locale.ROOT);
         boolean read = "GET".equals(m);
+        if (path.equals("/api/api-flows") || path.startsWith("/api/api-flows/")) {
+            // A run input upload is not a definition edit; the controller also requires flow-read access.
+            if ("POST".equals(m) && path.equals("/api/api-flows/documents/text")) return "provision.run";
+            if (read && path.endsWith("/download")) return "provision.read";
+            if (read) return "datascope.read";
+            if (path.endsWith("/approve") || path.endsWith("/review")) return "provision.approve";
+            if (path.endsWith("/runs") || path.endsWith("/launch") || path.endsWith("/cancel") || path.endsWith("/resume")) return "provision.run";
+            return "datascope.manage";
+        }
         if (path.startsWith("/api/security")) return "security.admin";
         if (path.startsWith("/api/auth/tokens")) return null; // Any authenticated user manages only their own tokens.
         if (path.startsWith("/api/integrations")) return read ? "integration.read" : "integration.manage";
@@ -243,6 +252,12 @@ public class AccessControlFilter extends OncePerRequestFilter {
         if (path.startsWith("/api/agent/requirements/learning-candidates")) return "assistant.manage";
         if (path.startsWith("/api/agent/requirements/")
                 && (path.endsWith("/approve") || path.endsWith("/reject"))) return "provision.approve";
+        if (path.startsWith("/api/agent/requirements/")
+                && !read
+                && (path.matches("/api/agent/requirements/[^/]+/fulfillments/?")
+                || path.matches("/api/agent/requirements/[^/]+/fulfillments/[^/]+/launch/?"))) {
+            return "provision.run";
+        }
         if (path.startsWith("/api/agent/requirements")) return "assistant.use";
         if (path.startsWith("/api/agent/data-store") && !read) return "assistant.manage";
         if (path.startsWith("/api/agent/runs/") && path.endsWith("/approve-plan")) return "provision.approve";
@@ -255,6 +270,16 @@ public class AccessControlFilter extends OncePerRequestFilter {
                 && !path.startsWith("/api/agent/requirements/learning-candidates")
                 && (path.endsWith("/approve") || path.endsWith("/reject"))) {
             return "assistant.use";
+        }
+        if (path.startsWith("/api/agent/requirements/")
+                && (path.matches("/api/agent/requirements/[^/]+/fulfillments/?")
+                || path.matches("/api/agent/requirements/[^/]+/fulfillments/[^/]+/launch/?"))) {
+            return "assistant.use";
+        }
+        if ("GET".equalsIgnoreCase(method)
+                && (path.matches("/api/agent/requirements/[^/]+/fulfillments/[^/]+/artifacts/?")
+                || path.matches("/api/agent/requirements/[^/]+/fulfillments/[^/]+/artifacts/[^/]+/download/?"))) {
+            return "query.run";
         }
         if ("GET".equalsIgnoreCase(method)
                 && (path.matches("/api/business-entities/execution-plans/[^/]+/samples/?")

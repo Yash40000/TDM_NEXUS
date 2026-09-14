@@ -79,7 +79,7 @@ public class CdcTimeFlowService {
         DataSourceEntity source = requireActiveSource(dataSourceId);
         String cleanName = optionalName(name, source.getName() + " CDC anchor");
         String label = "Create CDC anchor " + cleanName;
-        String opId = ops.run("CDC_ANCHOR", label,
+        String opId = virtualization.submitOperation("CDC_ANCHOR", label, Set.of(dataSourceId), Set.of(), Set.of(),
                 () -> Map.of("snapshotId", createAnchor(dataSourceId, schemaName, cleanName).getId()));
         return operationStarted(opId, "CDC_ANCHOR", label);
     }
@@ -94,7 +94,10 @@ public class CdcTimeFlowService {
         }
         String cleanName = requiredName(vdbName, "VDB name");
         String label = "Provision point-in-time VDB " + cleanName;
-        String opId = ops.run("CDC_PIT_PROVISION", label,
+        Set<Long> authorizedSources = new HashSet<>();
+        authorizedSources.add(dataSourceId);
+        if (targetDataSourceId != null) authorizedSources.add(targetDataSourceId);
+        String opId = virtualization.submitOperation("CDC_PIT_PROVISION", label, authorizedSources, Set.of(anchorSnapshotId), Set.of(),
                 () -> provisionAtPoint(dataSourceId, anchor, cleanName, targetDataSourceId,
                         throughChangeId, throughTimestamp));
         return operationStarted(opId, "CDC_PIT_PROVISION", label);

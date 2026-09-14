@@ -42,6 +42,6 @@ export function vdbStatusColor(status?: string | null): string {
   const clean = String(status || '').toUpperCase();
   if (clean === 'ACTIVE') return 'green';
   if (clean === 'STOPPED' || clean === 'INACTIVE') return 'gray';
-  if (clean.includes('FAIL') || clean === 'ERROR') return 'red';
+  if (clean.includes('FAIL') || clean === 'ERROR' || clean === 'RECOVERY_REQUIRED') return 'red';
   return 'blue';
 }

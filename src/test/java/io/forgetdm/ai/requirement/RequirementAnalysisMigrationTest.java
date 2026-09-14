@@ -16,6 +16,76 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class RequirementAnalysisMigrationTest {
 
     @Test
+    void v102PersistsImmutableFulfillmentAttemptsAndEnforcesGovernedContract() {
+        DriverManagerDataSource dataSource = new DriverManagerDataSource(
+                "jdbc:h2:mem:requirement_v102_" + System.nanoTime()
+                        + ";MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1", "sa", "");
+        JdbcTemplate jdbc = new JdbcTemplate(dataSource);
+        jdbc.execute("create table forge_users(id bigint primary key)");
+        jdbc.execute("create table forge_groups(id bigint primary key)");
+        jdbc.execute("create table business_entities(id bigint primary key)");
+        jdbc.execute("create table be_entity_execution_plans(id bigint primary key)");
+        jdbc.update("insert into forge_users(id) values (1),(2)");
+        jdbc.update("insert into business_entities(id) values (50)");
+        jdbc.update("insert into be_entity_execution_plans(id) values (70),(71)");
+        new ResourceDatabasePopulator(
+                new ClassPathResource("db/migration/V99__agent_requirement_studio.sql"),
+                new ClassPathResource("db/migration/V101__requirement_hosted_ai_evidence.sql"),
+                new ClassPathResource("db/migration/V102__requirement_fulfillments.sql")).execute(dataSource);
+
+        long requestId = request(jdbc, 1, "requester");
+        long revisionId = revision(jdbc, requestId, 1, 1, "a".repeat(64));
+        Object[] base = {requestId, revisionId, 1, "a".repeat(64), "DR-1", 50L, "Customer entity",
+                3, "b".repeat(64), 25L, "{}", "[]", "XLSX", "{}", "c".repeat(64)};
+        jdbc.update("""
+                insert into forge_ai_requirement_fulfillments(
+                    request_id,revision_id,revision_no,revision_fingerprint,data_requirement_id,
+                    entity_id,entity_name,architecture_version,architecture_fingerprint,root_record_count,
+                    criteria_overlay_json,table_criteria_json,output_format,output_contract_json,
+                    contract_fingerprint,execution_plan_id,attempt_no,status,created_by_user_id,created_by)
+                values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,'FAILED',1,'requester')
+                """, append(base, 70L));
+        long failedId = jdbc.queryForObject(
+                "select max(id) from forge_ai_requirement_fulfillments", Long.class);
+        jdbc.update("""
+                insert into forge_ai_requirement_fulfillments(
+                    request_id,revision_id,revision_no,revision_fingerprint,data_requirement_id,
+                    entity_id,entity_name,architecture_version,architecture_fingerprint,root_record_count,
+                    criteria_overlay_json,table_criteria_json,output_format,output_contract_json,
+                    contract_fingerprint,execution_plan_id,attempt_no,parent_fulfillment_id,status,
+                    created_by_user_id,created_by)
+                values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,2,?,'READY',1,'requester')
+                """, append(base, 71L, failedId));
+
+        assertEquals(2, jdbc.queryForObject(
+                "select max(attempt_no) from forge_ai_requirement_fulfillments where request_id=?",
+                Integer.class, requestId));
+        assertThrows(DataIntegrityViolationException.class, () -> jdbc.update("""
+                insert into forge_ai_requirement_fulfillments(
+                    request_id,revision_id,revision_no,revision_fingerprint,data_requirement_id,
+                    entity_id,entity_name,architecture_version,architecture_fingerprint,root_record_count,
+                    criteria_overlay_json,table_criteria_json,output_format,output_contract_json,
+                    contract_fingerprint,execution_plan_id,attempt_no,status,created_by_user_id,created_by)
+                values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,2,'READY',1,'requester')
+                """, append(base, 71L)), "an attempt number cannot be duplicated for one contract");
+        assertThrows(DataIntegrityViolationException.class, () -> jdbc.update(
+                "update forge_ai_requirement_fulfillments set operation_type='EXTRACT_ONLY' where id=?", failedId),
+                "requester extraction must execute through the publisher-protected SUBSET_MASK operation");
+        assertThrows(DataIntegrityViolationException.class, () -> jdbc.update(
+                "update forge_ai_requirement_fulfillments set operation_type='SYNTHETIC' where id=?", failedId));
+        new ResourceDatabasePopulator(new ClassPathResource(
+                "db/migration/V103__requirement_generation_fulfillments.sql")).execute(dataSource);
+        assertEquals(2, jdbc.queryForObject("select count(*) from forge_ai_requirement_fulfillments "
+                + "where operation_type='SUBSET_MASK'", Integer.class), "upgrade preserves prior extraction evidence");
+        jdbc.update("update forge_ai_requirement_fulfillments set operation_type='SYNTHETIC' where id=?", failedId);
+        assertEquals("SYNTHETIC", jdbc.queryForObject("select operation_type from forge_ai_requirement_fulfillments "
+                + "where id=?", String.class, failedId));
+        assertThrows(DataIntegrityViolationException.class, () -> jdbc.update(
+                "update forge_ai_requirement_fulfillments set operation_type='EXTRACT_ONLY' where id=?", failedId),
+                "generation support must not enable unprotected passthrough execution");
+    }
+
+    @Test
     void v99CreatesImmutableRevisionDecisionAndSameRequestEvidenceContracts() {
         DriverManagerDataSource dataSource = new DriverManagerDataSource(
                 "jdbc:h2:mem:requirement_v99_" + System.nanoTime()
@@ -26,8 +96,9 @@ class RequirementAnalysisMigrationTest {
         jdbc.update("insert into forge_users(id) values (1),(2),(3)");
         jdbc.update("insert into forge_groups(id) values (10)");
 
-        new ResourceDatabasePopulator(new ClassPathResource(
-                "db/migration/V99__agent_requirement_studio.sql")).execute(dataSource);
+        new ResourceDatabasePopulator(
+                new ClassPathResource("db/migration/V99__agent_requirement_studio.sql"),
+                new ClassPathResource("db/migration/V101__requirement_hosted_ai_evidence.sql")).execute(dataSource);
 
         Set<String> tables = Set.copyOf(jdbc.queryForList(
                 "select table_name from information_schema.tables where table_name like 'forge_ai_requirement%'",
@@ -40,6 +111,15 @@ class RequirementAnalysisMigrationTest {
         long firstRevision = revision(jdbc, first, 1, 1, "a".repeat(64));
         long second = request(jdbc, 2, "second-owner");
         long secondRevision = revision(jdbc, second, 2, 2, "b".repeat(64));
+
+        assertThrows(DataIntegrityViolationException.class, () -> jdbc.update(
+                "update forge_ai_requirement_revisions set ai_mode='HOSTED' where id=?", firstRevision),
+                "hosted mode requires durable consent evidence");
+        jdbc.update("update forge_ai_requirement_revisions set ai_mode='HOSTED'," +
+                        "hosted_egress_approved=true,redaction_status='HOSTED_EGRESS_APPROVED'," +
+                        "content_classification='CONFIDENTIAL' where id=?", firstRevision);
+        assertEquals("HOSTED", jdbc.queryForObject(
+                "select ai_mode from forge_ai_requirement_revisions where id=?", String.class, firstRevision));
 
         assertThrows(DataIntegrityViolationException.class,
                 () -> revision(jdbc, first, 2, 1, "not-a-sha256"),
@@ -94,5 +174,11 @@ class RequirementAnalysisMigrationTest {
                         "values(?,?,'DRAFT',?,'bounded untrusted requirement content','{}',?,'test','owner',?)",
                 requestId, revisionNo, hash, hash, actorId);
         return jdbc.queryForObject("select max(id) from forge_ai_requirement_revisions", Long.class);
+    }
+
+    private static Object[] append(Object[] base, Object... values) {
+        Object[] out = java.util.Arrays.copyOf(base, base.length + values.length);
+        System.arraycopy(values, 0, out, base.length, values.length);
+        return out;
     }
 }

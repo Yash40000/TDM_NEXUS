@@ -16,7 +16,7 @@ FREE options to test with
 -------------------------
 1) Groq — free tier, hosted, fast, supports tool calling (recommended for quick testing):
      - Get a free key at https://console.groq.com
-     - Set:  GROQ_API_KEY=gsk_...   (optionally GROQ_MODEL=llama-3.3-70b-versatile)
+     - Set:  GROQ_API_KEY=gsk_...   (Requirement Studio uses GROQ_MODEL=openai/gpt-oss-20b)
 
 2) Local Ollama — free, fully on-prem (nothing leaves your network), NO API key needed:
      - Install Ollama, then:  ollama serve   and   ollama pull llama3.2:3b   (or any model)
@@ -68,3 +68,6 @@ Try
 
 For the grounded Story-to-Data planner, Forge Data Store privacy boundary, approval flow, and
 banking acceptance gates, see docs/FORGE_PRIVATE_STORY_AI.md.
+
+For Requirement Studio's deterministic/local/hosted-test selector, per-request egress consent,
+and administrator setup, see docs/SELF_SERVICE_AI_TESTING.md.

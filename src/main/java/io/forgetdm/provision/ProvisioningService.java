@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.forgetdm.audit.AuditService;
 import io.forgetdm.businessentity.BusinessEntityExecutionLogService;
+import io.forgetdm.businessentity.BusinessEntityExecutionOutputService;
 import io.forgetdm.common.ApiException;
 import io.forgetdm.config.ForgeProps;
 import io.forgetdm.core.mask.MaskContext;
@@ -101,6 +102,8 @@ public class ProvisioningService {
     private final SchemaDriftService schemaDrift;
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private BusinessEntityExecutionLogService executionLogs;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private BusinessEntityExecutionOutputService executionOutputs;
     private final ObjectMapper json = new ObjectMapper();
     private final ConcurrentMap<Long, Future<?>> runningJobs = new ConcurrentHashMap<>();
     /** Explicit Entity Architecture field actions, scoped to one immutable provisioning attempt. */
@@ -172,6 +175,9 @@ public class ProvisioningService {
         volatile int queueCapacity;
         volatile int queueDepth;
         volatile boolean resumable;
+        volatile long requestedRootRows;
+        volatile long selectedRootRows;
+        volatile long relatedRows;
         volatile Instant lastCheckpoint;
 
         Map<String, Object> snapshot() {
@@ -206,6 +212,9 @@ public class ProvisioningService {
             out.put("maxQueueDepth", maxQueueDepth.get());
             out.put("backpressureWaitMs", backpressureWaitMs.get());
             out.put("resumable", resumable);
+            out.put("requestedRootRows", requestedRootRows);
+            out.put("selectedRootRows", selectedRootRows);
+            out.put("relatedRows", relatedRows);
             out.put("lastCheckpoint", lastCheckpoint);
             out.put("heapUsedBytes", runtime.totalMemory() - runtime.freeMemory());
             out.put("heapMaxBytes", runtime.maxMemory());
@@ -384,6 +393,26 @@ public class ProvisioningService {
     }
 
     private void validateDataSourceCapabilities(ProvisionJobEntity job) {
+        JsonNode capabilitySpec;
+        try {
+            capabilitySpec = json.readTree(
+                    job.getSpecJson() == null || job.getSpecJson().isBlank() ? "{}" : job.getSpecJson());
+        } catch (Exception invalidSpec) {
+            throw ApiException.bad("Provisioning specJson is not valid JSON.");
+        }
+        String requestedAction = textOrNull(capabilitySpec, "loadAction");
+        boolean inPlace = requestedAction != null && Set.of(
+                "IN_PLACE", "INPLACE", "IN_PLACE_UPDATE", "IN_PLACE_MASK", "INPLACE_MASK")
+                .contains(requestedAction.trim().toUpperCase(Locale.ROOT));
+        if (inPlace) {
+            String sourceSchema = textOrNull(capabilitySpec, "sourceSchema");
+            String targetSchema = textOrNull(capabilitySpec, "targetSchema");
+            if (sourceSchema == null || targetSchema == null || !sameIgnoreCase(sourceSchema, targetSchema)) {
+                throw ApiException.bad("In-place masking requires the same explicit source and target schema.");
+            }
+            dataSources.getInPlaceCapable(job.getSourceId(), job.getTargetId());
+            return;
+        }
         if (Set.of("MASK_COPY", "SUBSET_MASK").contains(job.getJobType()) && job.getSourceId() != null) {
             dataSources.getSourceCapable(job.getSourceId());
         }
@@ -1304,7 +1333,9 @@ public class ProvisioningService {
         String targetSchema = textOrNull(spec, "targetSchema");
         LoadOptions load = loadOptions(spec, "REPLACE");
         DataSourceEntity src = dataSources.get(req(job.getSourceId(), "sourceId"));
-        DataSourceEntity tgt = dataSources.get(req(job.getTargetId(), "targetId"));
+        String outputTargetType = textOrNull(spec, "outputTargetType");
+        boolean outputTarget = outputTargetType != null && !"DATABASE".equalsIgnoreCase(outputTargetType);
+        DataSourceEntity tgt = outputTarget ? null : dataSources.get(req(job.getTargetId(), "targetId"));
         Map<String, List<MaskingRuleEntity>> ruleMap = fieldRulesForAttempt(
                 job, spec, rulesByTable(job.getPolicyId()));
         MaskingEngine eng = engineFor(spec, job);
@@ -1342,6 +1373,7 @@ public class ProvisioningService {
             List<UserDefinedRelationshipEntity>              userRels       = datasets.listUserRels(job.getDatasetId());
             List<RelationshipTraversalRuleEntity>            tRules         = datasets.listTraversalRules(job.getDatasetId());
             List<SubsetService.TableDirective>               directives     = datasets.toDirectives(tableProfiles);
+            directives = mergeDirectiveCriteria(directives, tableCriteria(spec));
             List<SubsetService.UserRelEdge>                  userEdges      = datasets.toUserEdges(userRels);
             Map<String, String>                              travDirections  = datasets.toTraversalDirectionMap(tRules);
             targetTableMap = overlayTargetTableMappings(targetTableMap(tableProfiles), spec);
@@ -1372,6 +1404,11 @@ public class ProvisioningService {
                 }
             }
             if (hasProfileSourceOverrides(def, defSchema, tableProfiles)) {
+                if (outputTarget) {
+                    throw ApiException.bad("Governed file extraction does not yet support one DataScope application "
+                            + "whose table map spans multiple source connections. Split it into one Entity Architecture "
+                            + "application per source connection.");
+                }
                 return runMixedSourceDataScopeMask(job, spec, def, tableProfiles, tgt,
                         defSchema, targetSchema, load, eng);
             }
@@ -1442,6 +1479,21 @@ public class ProvisioningService {
             checkCancelled(job);
             plan = subsets.plan(src.getId(), sourceSchema, driver, filter, maxRows,
                     includeRelated, includeParents, includeChildren, tableCriteria(spec));
+        }
+
+        long requestedRootRows = Math.max(0, spec.path("maxDriverRows").asLong(0));
+        assertCompleteTraversal(spec, plan);
+        long selectedRootRows = plannedRowCount(plan, plan.driverTable);
+        long relatedRows = Math.max(0, plan.totalRows - selectedRootRows);
+        ExecutionTelemetry selection = telemetry(job);
+        selection.requestedRootRows = requestedRootRows;
+        selection.selectedRootRows = selectedRootRows;
+        selection.relatedRows = relatedRows;
+        persistTelemetry(job, true);
+        assertExactRootRows(spec, plan.driverTable, requestedRootRows, selectedRootRows);
+        if (outputTarget) {
+            return runSubsetOutput(job, spec, src, sourceSchema, outputTargetType, eng, plan, ruleMap,
+                    profileRuleCache, profileByTable, colOverrideMap, softEdges);
         }
 
         TargetColumnProjection targetColumnProjection = targetColumnProjection(spec, targetTableMap);
@@ -1611,6 +1663,302 @@ public class ProvisioningService {
             out.commit();
         }
         return total;
+    }
+
+    private static void assertCompleteTraversal(JsonNode spec, SubsetService.SubsetPlan plan) {
+        if (spec.path("requireCompleteTraversal").asBoolean(false) && !plan.warnings.isEmpty()) {
+            throw ApiException.conflict("Approved requirement traversal could not be completed safely: "
+                    + String.join(" ", plan.warnings));
+        }
+    }
+
+    private static void assertExactRootRows(JsonNode spec, String driverTable,
+                                            long requestedRootRows, long selectedRootRows) {
+        if (spec.path("requireExactRootRows").asBoolean(false)
+                && requestedRootRows > 0 && selectedRootRows != requestedRootRows) {
+            throw ApiException.conflict("Approved requirement requested exactly " + requestedRootRows
+                    + " root records from " + driverTable + ", but only " + selectedRootRows
+                    + " matched the governed criteria. Broaden the approved criteria or lower the requested count.");
+        }
+    }
+
+    private static void assertExactRootOutputRows(JsonNode spec, String driverTable,
+                                                  long emittedRootRows) {
+        long requested = spec.path("maxDriverRows").asLong(0);
+        if (spec.path("requireExactRootRows").asBoolean(false) && requested > 0 && emittedRootRows != requested) {
+            throw ApiException.conflict("Approved requirement requested exactly " + requested
+                    + " root records from " + driverTable + ", but the output read produced " + emittedRootRows
+                    + ". Source records may have changed after subset selection. No artifact was published; "
+                    + "review the source and retry the approved request.");
+        }
+    }
+
+    private static List<SubsetService.TableDirective> mergeDirectiveCriteria(
+            List<SubsetService.TableDirective> directives,
+            List<SubsetService.TableCriterion> criteria) {
+        if (criteria == null || criteria.isEmpty()) return directives == null ? List.of() : List.copyOf(directives);
+        Map<String, SubsetService.TableCriterion> overlays = new LinkedHashMap<>();
+        for (SubsetService.TableCriterion criterion : criteria) {
+            if (criterion == null || criterion.table() == null || criterion.table().isBlank()) continue;
+            String key = criterion.table().toLowerCase(Locale.ROOT);
+            SubsetService.TableCriterion prior = overlays.get(key);
+            overlays.put(key, prior == null ? criterion : new SubsetService.TableCriterion(
+                    prior.table(), andFilterExpressions(prior.filter(), criterion.filter()),
+                    minimumPositive(prior.rowLimit(), criterion.rowLimit())));
+        }
+        List<SubsetService.TableDirective> out = new ArrayList<>();
+        Set<String> applied = new HashSet<>();
+        for (SubsetService.TableDirective directive : directives == null
+                ? List.<SubsetService.TableDirective>of() : directives) {
+            SubsetService.TableCriterion overlay = directive == null || directive.table() == null
+                    ? null : overlays.get(directive.table().toLowerCase(Locale.ROOT));
+            if (overlay == null) {
+                out.add(directive);
+                continue;
+            }
+            applied.add(directive.table().toLowerCase(Locale.ROOT));
+            out.add(new SubsetService.TableDirective(directive.table(), directive.included(),
+                    andFilterExpressions(directive.filterExpr(), overlay.filter()),
+                    directive.referentialStrategy(), directive.q1Mode(), directive.q2Mode(),
+                    minimumPositive(directive.rowLimit(), overlay.rowLimit())));
+        }
+        for (Map.Entry<String, SubsetService.TableCriterion> entry : overlays.entrySet()) {
+            if (applied.contains(entry.getKey())) continue;
+            throw ApiException.bad("Approved requirement criterion targets table '" + entry.getValue().table()
+                    + "', which is not included in the pinned DataScope blueprint");
+        }
+        return List.copyOf(out);
+    }
+
+    private static String andFilterExpressions(String left, String right) {
+        String first = left == null || left.isBlank() ? null : left.trim();
+        String second = right == null || right.isBlank() ? null : right.trim();
+        if (first == null) return second;
+        if (second == null) return first;
+        if (first.equalsIgnoreCase(second)) return first;
+        return "(" + first + ") AND (" + second + ")";
+    }
+
+    private static Integer minimumPositive(Integer left, Integer right) {
+        Integer first = left == null || left <= 0 ? null : left;
+        Integer second = right == null || right <= 0 ? null : right;
+        if (first == null) return second;
+        if (second == null) return first;
+        return Math.min(first, second);
+    }
+
+    private static long plannedRowCount(SubsetService.SubsetPlan plan, String table) {
+        if (plan == null || table == null || plan.rowCounts == null) return 0;
+        return plan.rowCounts.entrySet().stream()
+                .filter(entry -> table.equalsIgnoreCase(entry.getKey()))
+                .map(Map.Entry::getValue).filter(Objects::nonNull).mapToLong(Integer::longValue)
+                .findFirst().orElse(0);
+    }
+
+    /**
+     * Materialize an approved DataScope subset as a managed, encrypted file artifact. Selection has already
+     * completed; this path reads only the planned slices, applies the same publisher-owned field rules used by
+     * database provisioning, and never opens a target database connection.
+     */
+    private long runSubsetOutput(ProvisionJobEntity job, JsonNode spec, DataSourceEntity src,
+                                 String sourceSchema, String outputTargetType, MaskingEngine eng,
+                                 SubsetService.SubsetPlan plan,
+                                 Map<String, List<MaskingRuleEntity>> ruleMap,
+                                 Map<Long, Map<String, List<MaskingRuleEntity>>> profileRuleCache,
+                                 Map<String, TableProfileEntity> profileByTable,
+                                 Map<String, Map<String, ColumnOverrideEntity>> colOverrideMap,
+                                 List<SubsetService.UserRelEdge> softEdges) throws Exception {
+        if (executionOutputs == null) {
+            throw ApiException.conflict("Governed execution output service is not available");
+        }
+        if (!Set.of("XLSX", "CSV", "JSON", "SQL_SCRIPT").contains(outputTargetType.toUpperCase(Locale.ROOT))) {
+            throw ApiException.bad("DataScope extraction supports XLSX, CSV, JSON, or SQL_SCRIPT managed artifacts");
+        }
+        long entityId = spec.path("businessEntityId").asLong(0);
+        long executionPlanId = spec.path("executionPlanId").asLong(0);
+        if (entityId <= 0 || executionPlanId <= 0) {
+            throw ApiException.bad("Governed file extraction is missing Business Entity execution correlation");
+        }
+        List<BusinessEntityExecutionOutputService.OutputTable> outputTables = new ArrayList<>();
+        long total = 0;
+        long emittedRootRows = 0;
+        setJobPhase(job, "PROVISION");
+        initTableStates(job, plan.loadOrder, plan.rowCounts == null ? Map.of() : plan.rowCounts);
+        try (Connection in = connections.openForBulk(src)) {
+            sourceSchema = DataSourceService.normalizeSchema(in, sourceSchema);
+            ConnectionFactory.BulkReadConfig readConfig = connections.configureBulkRead(in, 2_000);
+            ExecutionTelemetry metrics = telemetry(job);
+            metrics.sourceEngine = readConfig.engine();
+            metrics.cursorMode = readConfig.cursorMode();
+            metrics.fetchRows = readConfig.fetchRows();
+            metrics.loaderStrategy = "MANAGED_" + outputTargetType.toUpperCase(Locale.ROOT) + "_ARTIFACT";
+            metrics.loaderRouteReason = "Approved self-service extraction output contract";
+            List<KeyEdge> keyEdges = collectKeyEdges(in, sourceSchema, plan.loadOrder, softEdges);
+            keySaltTL.set(buildKeyConsistencySalts(keyEdges));
+            for (String table : plan.loadOrder) {
+                checkCancelled(job);
+                SubsetService.TableSlice slice = plan.slices.get(table);
+                if (slice == null) continue;
+                setTableState(job, table, "RUNNING");
+                List<MaskingRuleEntity> tableRules = effectiveTableRules(ruleMap, profileRuleCache,
+                        profileByTable.get(table.toLowerCase(Locale.ROOT)), sourceSchema, table);
+                BusinessEntityExecutionOutputService.OutputTable output = extractOutputTable(
+                        job, in, sourceSchema, table, slice, eng, tableRules,
+                        colOverrideMap.getOrDefault(table.toLowerCase(Locale.ROOT), Map.of()), readConfig,
+                        spec.path("requireExactRootRows").asBoolean(false) && table.equalsIgnoreCase(plan.driverTable)
+                                ? plan.filter : null);
+                outputTables.add(output);
+                long tableRows = output.rows() == null ? 0 : output.rows().size();
+                if (table.equalsIgnoreCase(plan.driverTable)) {
+                    // Keyed slices query a set of distinct source PKs. Count those emitted source
+                    // rows, not distinct masked values or rows from related tables.
+                    emittedRootRows += tableRows;
+                    assertExactRootOutputRows(spec, plan.driverTable, emittedRootRows);
+                }
+                total += tableRows;
+                metrics.rowsWritten.addAndGet(tableRows);
+                updateTableRowProgress(job, table, tableRows);
+                setTableState(job, table, "DONE");
+                persistTelemetry(job, false);
+            }
+        } finally {
+            keySaltTL.remove();
+        }
+        // A missing driver slice must also fail before any otherwise-valid related output is stored.
+        assertExactRootOutputRows(spec, plan.driverTable, emittedRootRows);
+        Map<String, Object> outputConfiguration = spec.path("outputConfiguration").isObject()
+                ? json.convertValue(spec.path("outputConfiguration"),
+                new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {}) : Map.of();
+        executionOutputs.materializeSyntheticTarget(
+                new BusinessEntityExecutionOutputService.ExecutionContext(
+                        entityId, executionPlanId, String.valueOf(job.getId()),
+                        textOrNull(spec, "applicationSlice"), textOrNull(spec, "applicationSliceLabel")),
+                outputTargetType, outputConfiguration, outputTables);
+        synchronized (job) {
+            job.setRowsProcessed(total);
+            jobs.save(job);
+        }
+        telemetry(job).relatedRows = Math.max(0, total - telemetry(job).selectedRootRows);
+        persistTelemetry(job, true);
+        return total;
+    }
+
+    private BusinessEntityExecutionOutputService.OutputTable extractOutputTable(
+            ProvisionJobEntity job, Connection in, String sourceSchema, String table,
+            SubsetService.TableSlice slice, MaskingEngine eng, List<MaskingRuleEntity> tableRules,
+            Map<String, ColumnOverrideEntity> overrides,
+            ConnectionFactory.BulkReadConfig readConfig) throws SQLException {
+        return extractOutputTable(job, in, sourceSchema, table, slice, eng, tableRules, overrides, readConfig, null);
+    }
+
+    private BusinessEntityExecutionOutputService.OutputTable extractOutputTable(
+            ProvisionJobEntity job, Connection in, String sourceSchema, String table,
+            SubsetService.TableSlice slice, MaskingEngine eng, List<MaskingRuleEntity> tableRules,
+            Map<String, ColumnOverrideEntity> overrides,
+            ConnectionFactory.BulkReadConfig readConfig, String approvedRootPredicate) throws SQLException {
+        SubsetService.guardFilter(slice.filter());
+        SubsetService.guardFilter(approvedRootPredicate);
+        List<String> sourceColumns = columnsOf(in, sourceSchema, table);
+        Map<String, ColumnShape> shapes = columnShapes(in, sourceSchema, table);
+        List<ColumnPlan> plans = new ArrayList<>();
+        for (String column : sourceColumns) {
+            ColumnOverrideEntity override = overrides.get(column.toLowerCase(Locale.ROOT));
+            String overrideType = override == null || override.getOverrideType() == null
+                    ? "USE_POLICY" : override.getOverrideType().trim().toUpperCase(Locale.ROOT);
+            if ("SUPPRESS".equals(overrideType) || explicitlySuppressed(job, table, column, column)) continue;
+            if (override != null && hasCondition(override)) {
+                throw ApiException.conflict("Managed artifact extraction cannot safely evaluate the approved conditional "
+                        + "column override for " + table + "." + column + ". Use an Entity Architecture field rule "
+                        + "or remove the conditional override before publishing.");
+            }
+            if ("GENERATE".equals(explicitScalarAction(job, table, column, column)
+                    .map(EntityFieldAction::action).orElse(null))) {
+                throw ApiException.conflict("Extract-only output cannot generate " + table + "." + column);
+            }
+            ColumnShape shape = shapes.getOrDefault(column.toLowerCase(Locale.ROOT), ColumnShape.varchar());
+            plans.add(new ColumnPlan(column, column, override, shape.sqlType(), shape.size(), shape.scale()));
+        }
+        if (plans.isEmpty()) {
+            throw ApiException.conflict("Publisher controls suppress every output column for " + table);
+        }
+        Map<String, MaskingRuleEntity> ruleByColumn = new HashMap<>();
+        if (tableRules != null) {
+            for (MaskingRuleEntity rule : tableRules) {
+                if (rule != null && rule.getColumnName() != null) {
+                    ruleByColumn.put(rule.getColumnName().toLowerCase(Locale.ROOT), rule);
+                }
+            }
+        }
+        List<Integer> evaluationOrder = maskingEvaluationOrder(plans, ruleByColumn);
+        List<Map<String, String>> rows = new ArrayList<>();
+        SqlDialect sourceDialect = SqlDialect.fromConnection(in);
+        int keyChunkSize = Math.min(sourceDialect.maxInListExpressions(), KEY_CHUNK_SIZE);
+        List<String> orderedKeys = slice.keyless() || slice.pkValues() == null
+                ? null : new ArrayList<>(slice.pkValues());
+        if (orderedKeys != null) orderedKeys.sort(ProvisioningService::compareStableKeys);
+        List<List<String>> keyChunks = orderedKeys == null ? nullableChunk() : chunks(orderedKeys, keyChunkSize);
+        long limit = slice.rowLimit() == null || slice.rowLimit() <= 0 ? Long.MAX_VALUE : slice.rowLimit();
+        List<String> selectedColumns = plans.stream().map(ColumnPlan::sourceColumn).toList();
+        for (List<String> keyChunk : keyChunks) {
+            if (rows.size() >= limit) break;
+            String where = selectWhere(slice.pkColumn(), keyChunk, slice.filter(), null);
+            if (approvedRootPredicate != null && !approvedRootPredicate.isBlank()) {
+                // Root keys were selected earlier. For an exact approved artifact, the source row
+                // must still satisfy its frozen predicate before publisher masking/projection.
+                where += (where.isBlank() ? " WHERE " : " AND ") + "(" + approvedRootPredicate + ")";
+            }
+            String sql = "SELECT " + String.join(",", selectedColumns.stream().map(ProvisioningService::q).toList())
+                    + " FROM " + q(sourceSchema, table) + where;
+            try (PreparedStatement statement = in.prepareStatement(sql,
+                    ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
+                statement.setFetchSize(readConfig.fetchRows());
+                int bind = 1;
+                if (keyChunk != null) for (String key : keyChunk) bindValue(statement, bind++, key);
+                if (keyChunk == null && limit < Integer.MAX_VALUE) statement.setMaxRows((int) limit);
+                try (ResultSet result = statement.executeQuery()) {
+                    while (result.next() && rows.size() < limit) {
+                        MaskContext context = maskContext(rows.size() + 1L, tableRules);
+                        Map<String, Object> raw = new HashMap<>();
+                        Map<String, String> text = new HashMap<>();
+                        for (int index = 0; index < selectedColumns.size(); index++) {
+                            String key = selectedColumns.get(index).toLowerCase(Locale.ROOT);
+                            Object value = result.getObject(index + 1);
+                            raw.put(key, value);
+                            text.put(key, jdbcTextValue(value));
+                            context.row.put(key, text.get(key));
+                        }
+                        String[] rendered = new String[plans.size()];
+                        for (int index : evaluationOrder) {
+                            ColumnPlan column = plans.get(index);
+                            String sourceKey = column.sourceColumn().toLowerCase(Locale.ROOT);
+                            ColumnOverrideEntity override = column.override();
+                            String overrideType = override == null || override.getOverrideType() == null
+                                    ? "USE_POLICY" : override.getOverrideType().trim().toUpperCase(Locale.ROOT);
+                            Object value;
+                            if ("LITERAL".equals(overrideType)) value = override.getLiteralValue();
+                            else if ("NULL_OUT".equals(overrideType)) value = null;
+                            else value = applyPolicyMask(eng, table, column.sourceColumn(), column.targetColumn(),
+                                        raw.get(sourceKey), text.get(sourceKey), ruleByColumn, context);
+                            rendered[index] = value == null ? null : jdbcTextValue(value);
+                            if (rendered[index] != null) {
+                                context.masked.put(column.targetColumn().toLowerCase(Locale.ROOT), rendered[index]);
+                            }
+                        }
+                        Map<String, String> row = new LinkedHashMap<>();
+                        for (int index = 0; index < plans.size(); index++) {
+                            row.put(plans.get(index).targetColumn(), rendered[index]);
+                        }
+                        rows.add(row);
+                        telemetry(job).rowsRead.incrementAndGet();
+                    }
+                }
+            }
+        }
+        List<BusinessEntityExecutionOutputService.OutputColumn> columns = plans.stream()
+                .map(plan -> new BusinessEntityExecutionOutputService.OutputColumn(
+                        plan.targetColumn(), jdbcTypeName(plan.sqlType())))
+                .toList();
+        return new BusinessEntityExecutionOutputService.OutputTable(table, columns, rows);
     }
 
     private long runMixedSourceDataScopeMask(ProvisionJobEntity job, JsonNode spec, DataSetDefinitionEntity def,

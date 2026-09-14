@@ -29,13 +29,10 @@ import java.util.regex.Pattern;
 /**
  * The ForgeTDM masking engine. Pure Java, stateless, thread-safe, horizontally scalable.
  *
- * Guarantees:
- *  1. Deterministic & repeatable   (HMAC keyed on project secret + column salt)
- *  2. Irreversible                  (one-way HMAC; no decrypt path exists)
- *  3. Format-preserving             (16-digit cards stay 16 digits, dates stay dates)
- *  4. Referentially intact          (same source value -> same masked value everywhere)
- *  5. Semantically coherent         (city/state/zip move together; email matches masked name)
- *  6. Never emits deliverable email domains or real-looking SSN groups where avoidable
+ * Keyed transformations derive repeatable values from the project secret and logical salt.
+ * Output format, information retained, uniqueness, and contextual dependencies are function-specific.
+ * Generalization intentionally merges values; passthrough retains them. Neither the engine nor a
+ * function name establishes k-anonymity, cryptographic FPE, or end-to-end referential integrity.
  */
 public class MaskingEngine {
 
@@ -141,6 +138,8 @@ public class MaskingEngine {
             case REDACT_KEEP_LAST4: return redactKeepLast4(value);
             case NUMERIC_NOISE: return numericNoise(salt, value, param1, param2);
             case MIN_MAX: return minMax(salt, value, param1, param2);
+            case NUMERIC_BUCKET: return numericBucket(value, param1, param2);
+            case DATE_GENERALIZE: return dateGeneralize(value, param1, param2);
             case BANK_ACCOUNT: return bankAccount(salt, value, param1);
             case IBAN: return iban(salt, value, param1, param2);
             case SWIFT_BIC: return swiftBic(salt, value, param1);
@@ -1237,6 +1236,39 @@ public class MaskingEngine {
         BigDecimal[] bounds = decimalBounds(clampSpec);
         if (bounds != null) result = result.max(bounds[0]).min(bounds[1]);
         return result.setScale(Math.max(0, original.scale()), RoundingMode.HALF_UP).toPlainString();
+    }
+
+    /** Generalization only: values share a bucket lower bound, without a uniqueness/privacy guarantee. */
+    private static String numericBucket(String value, String widthSpec, String originSpec) {
+        MaskingRuleValidator.validate(MaskFunction.NUMERIC_BUCKET, widthSpec, originSpec);
+        try {
+            BigDecimal input = new BigDecimal(value.trim());
+            BigDecimal width = new BigDecimal(widthSpec.trim());
+            BigDecimal origin = originSpec == null || originSpec.isBlank()
+                    ? BigDecimal.ZERO : new BigDecimal(originSpec.trim());
+            BigDecimal bin = input.subtract(origin).divide(width, 0, RoundingMode.FLOOR);
+            return origin.add(bin.multiply(width)).stripTrailingZeros().toPlainString();
+        } catch (NumberFormatException e) {
+            throw new IllegalStateException("NUMERIC_BUCKET source value must be numeric");
+        }
+    }
+
+    /** Strict full-date input/output; no implicit wall clock or fallback on malformed source data. */
+    private static String dateGeneralize(String value, String periodSpec, String formatSpec) {
+        MaskingRuleValidator.validate(MaskFunction.DATE_GENERALIZE, periodSpec, formatSpec);
+        DateTimeFormatter formatter = MaskingRuleValidator.dateGeneralizationFormatter(formatSpec);
+        try {
+            LocalDate input = LocalDate.parse(value, formatter);
+            LocalDate generalized = switch (periodSpec.trim().toUpperCase(Locale.ROOT)) {
+                case "YEAR" -> input.withDayOfYear(1);
+                case "MONTH" -> input.withDayOfMonth(1);
+                case "DAY" -> input;
+                default -> throw new IllegalStateException("DATE_GENERALIZE period is unsupported");
+            };
+            return formatter.format(generalized);
+        } catch (DateTimeParseException e) {
+            throw new IllegalStateException("DATE_GENERALIZE source value does not match the configured full-date format");
+        }
     }
 
     /** Delphix-style min/max replacement for numeric values. */

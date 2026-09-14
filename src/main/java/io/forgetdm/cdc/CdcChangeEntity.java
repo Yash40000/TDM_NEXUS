@@ -13,6 +13,7 @@ public class CdcChangeEntity {
     @Column(name = "capture_id", nullable = false) private Long captureId;
     @Column(name = "data_source_id", nullable = false) private Long dataSourceId;
     private String lsn;
+    @Column(name = "source_event_key", length = 180) private String sourceEventKey;
     private Long xid;
     @Column(name = "schema_name") private String schemaName;
     @Column(name = "table_name", nullable = false) private String tableName;
@@ -31,6 +32,8 @@ public class CdcChangeEntity {
     public void setDataSourceId(Long v) { this.dataSourceId = v; }
     public String getLsn() { return lsn; }
     public void setLsn(String v) { this.lsn = v; }
+    public String getSourceEventKey() { return sourceEventKey; }
+    public void setSourceEventKey(String v) { this.sourceEventKey = v; }
     public Long getXid() { return xid; }
     public void setXid(Long v) { this.xid = v; }
     public String getSchemaName() { return schemaName; }

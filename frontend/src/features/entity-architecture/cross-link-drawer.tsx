@@ -20,6 +20,7 @@ import { useQuery } from '@tanstack/react-query';
 
 import { fetchColumns } from '@/features/synthetic/hooks';
 import { keys } from '@/lib/keys';
+import { ArchitectureSearchChoice } from './architecture-search-choice';
 import type { CrossDatabaseLink, CrossDatabaseLinkKind, LoadedApplication } from './types';
 
 type Props = {
@@ -66,16 +67,33 @@ export function CrossLinkDrawer({ opened, applications, links, onClose, onChange
     queryFn: () => fetchColumns(childApplication!.dataSourceId, childApplication!.schema, childTable)
   });
 
-  const applicationOptions = applications.map((application) => ({ value: application.id, label: application.label }));
-  const parentTableOptions = (parentApplication?.tables || []).map((value) => ({ value, label: value }));
-  const childTableOptions = (childApplication?.tables || []).map((value) => ({ value, label: value }));
+  const applicationOptions = applications.map((application) => ({
+    value: application.id,
+    label: application.label,
+    description: `${application.dataSourceName} · ${application.schema}`,
+    keywords: `${application.dataSourceName} ${application.schema}`
+  }));
+  const parentTableOptions = (parentApplication?.tables || []).map((value) => ({
+    value,
+    label: value,
+    description: parentApplication ? `${parentApplication.dataSourceName} · ${parentApplication.schema}` : undefined
+  }));
+  const childTableOptions = (childApplication?.tables || []).map((value) => ({
+    value,
+    label: value,
+    description: childApplication ? `${childApplication.dataSourceName} · ${childApplication.schema}` : undefined
+  }));
   const parentColumnOptions = useMemo(() => (parentColumns.data || []).map((column) => ({
     value: column.column,
-    label: `${column.column}${column.type ? ` - ${column.type}` : ''}`
+    label: column.column,
+    description: column.type || undefined,
+    keywords: column.type || undefined
   })), [parentColumns.data]);
   const childColumnOptions = useMemo(() => (childColumns.data || []).map((column) => ({
     value: column.column,
-    label: `${column.column}${column.type ? ` - ${column.type}` : ''}`
+    label: column.column,
+    description: column.type || undefined,
+    keywords: column.type || undefined
   })), [childColumns.data]);
 
   const ready = Boolean(
@@ -130,41 +148,41 @@ export function CrossLinkDrawer({ opened, applications, links, onClose, onChange
         <div className="entity-architecture-link-builder">
           <Text fw={760} mb="sm">Source endpoint</Text>
           <Group grow align="start">
-            <Select
-              searchable
+            <ArchitectureSearchChoice
               label="Application"
-              data={applicationOptions}
+              options={applicationOptions}
               value={parentSliceId}
-              allowDeselect={false}
-              nothingFoundMessage="No applications match your search"
+              modalTitle="Choose source application"
+              searchPlaceholder="Search applications, databases, or schemas"
+              emptyMessage="No source applications match your search."
               onChange={(value) => {
                 setParentSliceId(value || '');
                 setParentTable('');
                 setParentColumn('');
               }}
             />
-            <Select
-              searchable
+            <ArchitectureSearchChoice
               label="Table"
-              data={parentTableOptions}
+              options={parentTableOptions}
               value={parentTable || null}
               disabled={!parentApplication}
-              allowDeselect={false}
-              nothingFoundMessage="No tables match your search"
+              modalTitle="Choose source table"
+              searchPlaceholder="Search source tables"
+              emptyMessage="No source tables match your search."
               onChange={(value) => {
                 setParentTable(value || '');
                 setParentColumn('');
               }}
             />
-            <Select
-              searchable
+            <ArchitectureSearchChoice
               label="Source column"
-              data={parentColumnOptions}
+              options={parentColumnOptions}
               value={parentColumn || null}
               disabled={!parentTable || parentColumns.isLoading}
               placeholder={parentColumns.isLoading ? 'Loading columns...' : 'Select column'}
-              allowDeselect={false}
-              nothingFoundMessage="No columns match your search"
+              modalTitle="Choose source column"
+              searchPlaceholder="Search source columns or data types"
+              emptyMessage="No source columns match your search."
               onChange={(value) => setParentColumn(value || '')}
             />
           </Group>
@@ -175,41 +193,41 @@ export function CrossLinkDrawer({ opened, applications, links, onClose, onChange
 
           <Text fw={760} mb="sm">Related endpoint</Text>
           <Group grow align="start">
-            <Select
-              searchable
+            <ArchitectureSearchChoice
               label="Application"
-              data={applicationOptions}
+              options={applicationOptions}
               value={childSliceId}
-              allowDeselect={false}
-              nothingFoundMessage="No applications match your search"
+              modalTitle="Choose related application"
+              searchPlaceholder="Search applications, databases, or schemas"
+              emptyMessage="No related applications match your search."
               onChange={(value) => {
                 setChildSliceId(value || '');
                 setChildTable('');
                 setChildColumn('');
               }}
             />
-            <Select
-              searchable
+            <ArchitectureSearchChoice
               label="Table"
-              data={childTableOptions}
+              options={childTableOptions}
               value={childTable || null}
               disabled={!childApplication}
-              allowDeselect={false}
-              nothingFoundMessage="No tables match your search"
+              modalTitle="Choose related table"
+              searchPlaceholder="Search related tables"
+              emptyMessage="No related tables match your search."
               onChange={(value) => {
                 setChildTable(value || '');
                 setChildColumn('');
               }}
             />
-            <Select
-              searchable
+            <ArchitectureSearchChoice
               label="Related column"
-              data={childColumnOptions}
+              options={childColumnOptions}
               value={childColumn || null}
               disabled={!childTable || childColumns.isLoading}
               placeholder={childColumns.isLoading ? 'Loading columns...' : 'Select column'}
-              allowDeselect={false}
-              nothingFoundMessage="No columns match your search"
+              modalTitle="Choose related column"
+              searchPlaceholder="Search related columns or data types"
+              emptyMessage="No related columns match your search."
               onChange={(value) => setChildColumn(value || '')}
             />
           </Group>

@@ -372,7 +372,11 @@ public class BusinessEntityService {
         Long ownerUserId = existing.getOwnerUserId();
         String ownerUsername = existing.getOwnerUsername();
         Long ownerGroupId = existing.getOwnerGroupId();
-        String visibility = existing.getVisibility();
+        String visibility = normalizeVisibility(existing.getVisibility());
+        String requestedVisibility = body != null && body.isVisibilitySpecified()
+                ? normalizeVisibility(body.getVisibility()) : visibility;
+        boolean visibilityChanged = !Objects.equals(visibility, requestedVisibility);
+        if (visibilityChanged) assertOwnerOrAdminVisibilityChange(existing);
         BusinessEntityDefinitionEntity clean = cleanDefinition(body, existing);
         defs.findByName(clean.getName()).ifPresent(other -> {
             if (!Objects.equals(other.getId(), id)) throw ApiException.conflict("Business Entity name already exists: " + clean.getName());
@@ -380,11 +384,14 @@ public class BusinessEntityService {
         clean.setOwnerUserId(ownerUserId);
         clean.setOwnerUsername(ownerUsername);
         clean.setOwnerGroupId(ownerGroupId);
-        clean.setVisibility(body != null && body.isVisibilitySpecified()
-                ? normalizeVisibility(body.getVisibility()) : visibility);
+        clean.setVisibility(requestedVisibility);
         clean.setUpdatedAt(Instant.now());
         BusinessEntityDefinitionEntity saved = defs.save(clean);
         audit.log(currentUsername(), "BUSINESS_ENTITY_UPDATE", "Updated " + saved.getName());
+        if (visibilityChanged) {
+            audit.log(currentUsername(), "BUSINESS_ENTITY_VISIBILITY_CHANGE",
+                    "entity=" + id + " from=" + visibility + " to=" + requestedVisibility);
+        }
         return saved;
     }
 
@@ -712,6 +719,13 @@ public class BusinessEntityService {
             throw ApiException.bad("visibility must be PRIVATE, GROUP, or SHARED");
         }
         return normalized;
+    }
+
+    private static void assertOwnerOrAdminVisibilityChange(BusinessEntityDefinitionEntity entity) {
+        AccessContext.current().ifPresent(principal -> {
+            if (principal.isAdmin() || Objects.equals(principal.userId(), entity.getOwnerUserId())) return;
+            throw ApiException.forbidden("Only the Business Entity owner or a platform administrator can change visibility");
+        });
     }
 
     private static String currentUsername() {

@@ -131,6 +131,35 @@ class BusinessEntityTenancyTest {
         assertEquals(OwnershipGuard.PRIVATE, created.getVisibility());
     }
 
+    @Test
+    void onlyOwnerOrAdministratorCanChangeBusinessEntityVisibility() {
+        BusinessEntityDefinitionEntity groupMemberRequest = new BusinessEntityDefinitionEntity();
+        groupMemberRequest.setName("Alpha group entity");
+        groupMemberRequest.setVisibility(OwnershipGuard.SHARED);
+
+        ApiException denied = assertThrows(ApiException.class,
+                () -> as(alpha, () -> service.update(1L, groupMemberRequest)));
+        assertEquals(org.springframework.http.HttpStatus.FORBIDDEN, denied.getStatus());
+        assertEquals(OwnershipGuard.GROUP, rows.get(1L).getVisibility());
+        verify(definitions, never()).save(any());
+
+        BusinessEntityDefinitionEntity ownerRequest = new BusinessEntityDefinitionEntity();
+        ownerRequest.setName("Alpha group entity");
+        ownerRequest.setVisibility(OwnershipGuard.PRIVATE);
+        BusinessEntityDefinitionEntity ownerUpdated = as(alphaOwner, () -> service.update(1L, ownerRequest));
+        assertEquals(OwnershipGuard.PRIVATE, ownerUpdated.getVisibility());
+        verify(audit).log(eq("alpha-owner"), eq("BUSINESS_ENTITY_VISIBILITY_CHANGE"),
+                contains("from=GROUP to=PRIVATE"));
+
+        BusinessEntityDefinitionEntity adminRequest = new BusinessEntityDefinitionEntity();
+        adminRequest.setName("Alpha group entity");
+        adminRequest.setVisibility(OwnershipGuard.SHARED);
+        BusinessEntityDefinitionEntity adminUpdated = as(admin, () -> service.update(1L, adminRequest));
+        assertEquals(OwnershipGuard.SHARED, adminUpdated.getVisibility());
+        verify(audit).log(eq("admin"), eq("BUSINESS_ENTITY_VISIBILITY_CHANGE"),
+                contains("from=PRIVATE to=SHARED"));
+    }
+
     private static BusinessEntityDefinitionEntity entity(Long id, String name, Long ownerUserId,
                                                           String ownerUsername, Long ownerGroupId, String visibility) {
         BusinessEntityDefinitionEntity entity = new BusinessEntityDefinitionEntity();

@@ -22,6 +22,7 @@ public class CdcCaptureEntity {
     @Column(name = "tables_json") private String tablesJson;
     @Column(nullable = false) private String status = "INACTIVE";     // INACTIVE | ACTIVE | ERROR
     @Column(name = "confirmed_lsn") private String confirmedLsn;
+    @Column(name = "capture_epoch", nullable = false, length = 36) private String captureEpoch = "legacy";
     @Column(name = "restart_lsn") private String restartLsn;
     @Column(name = "rows_captured", nullable = false) private long rowsCaptured = 0;
     @Column(name = "last_error") private String lastError;
@@ -57,6 +58,8 @@ public class CdcCaptureEntity {
     public void setStatus(String v) { this.status = v; }
     public String getConfirmedLsn() { return confirmedLsn; }
     public void setConfirmedLsn(String v) { this.confirmedLsn = v; }
+    public String getCaptureEpoch() { return captureEpoch; }
+    public void setCaptureEpoch(String v) { this.captureEpoch = v; }
     public String getRestartLsn() { return restartLsn; }
     public void setRestartLsn(String v) { this.restartLsn = v; }
     public long getRowsCaptured() { return rowsCaptured; }

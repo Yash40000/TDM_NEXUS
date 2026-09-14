@@ -5,6 +5,7 @@ test('reconciled release loads protected target samples before certification', a
   let executionStatus = 'COMPLETED';
   let sampleRequests = 0;
   let certifyReviewToken = '';
+  let reservationStatus = 'ACTIVE';
   let releaseFirstSample: () => void = () => undefined;
   const firstSampleGate = new Promise<void>((resolve) => { releaseFirstSample = resolve; });
 
@@ -63,8 +64,17 @@ test('reconciled release loads protected target samples before certification', a
       { id: 102, version: 1, name: 'core-sit', kind: 'POSTGRES', role: 'TARGET', environment: 'SIT' }
     ]);
     if (url.pathname === '/api/policies') return json(route, []);
+    if (url.pathname === '/api/business-entities/13/reservations') return json(route, [{ id: 77, status: reservationStatus, expiresAt: '2099-01-01T00:00:00Z' }]);
+    if (url.pathname === '/api/business-entities/reservations/77/release') {
+      reservationStatus = 'RELEASED'; return json(route, { reservation: { id: 77, status: reservationStatus, expiresAt: '2099-01-01T00:00:00Z' } });
+    }
+    if (url.pathname === '/api/business-entities/13/snapshots') return json(route, { snapshot: { id: 99, status: 'AVAILABLE' } });
     if (url.pathname === '/api/datasources/native-loaders') return json(route, [{ engine: 'POSTGRES', strategy: 'COPY', ready: true }]);
     if (url.pathname === '/api/datasources/102/schemas') return json(route, [{ schema: 'core_tgt' }]);
+    if (/^\/api\/datasources\/(2|102)\/tables\/(customers|accounts)\/columns$/.test(url.pathname)) {
+      const table = url.pathname.split('/')[5];
+      return json(route, [{ column: table === 'customers' ? 'customer_id' : 'account_id', type: 'BIGINT', nullable: false, primaryKey: true }]);
+    }
     if (url.pathname === '/api/business-entities/13/execution-plans' && method === 'POST') return json(route, {
       id: 44,
       entityId: 13,
@@ -126,6 +136,15 @@ test('reconciled release loads protected target samples before certification', a
   await page.getByRole('dialog', { name: 'Choose target database' }).getByRole('button', { name: /core-sit/ }).click();
   await page.locator('.entity-route-card').getByRole('button', { name: 'Choose schema' }).click();
   await page.getByRole('dialog', { name: 'Choose target schema' }).getByRole('button', { name: 'core_tgt' }).click();
+  await page.getByText('Physical table mappings (2)', { exact: true }).click();
+  for (const table of ['customers', 'accounts']) {
+    const mapping = page.locator('.entity-route-table-mapping').filter({ has: page.getByRole('textbox', { name: `Target table for ${table}`, exact: true }) });
+    await mapping.getByRole('button', { name: 'Map columns', exact: true }).click();
+    const mapper = page.getByRole('dialog', { name: new RegExp(`Map columns.*${table}`) });
+    await expect(mapper.getByRole('button', { name: 'Save column mappings' })).toBeEnabled();
+    await mapper.getByRole('button', { name: 'Save column mappings' }).click();
+  }
+  await expect(page.getByRole('button', { name: 'Build execution plan' })).toBeEnabled();
   await page.getByRole('button', { name: 'Build execution plan' }).click();
   await page.getByRole('button', { name: 'Continue to approval' }).click();
   await page.getByRole('button', { name: 'Continue to run' }).click();
@@ -165,6 +184,12 @@ test('reconciled release loads protected target samples before certification', a
   await expect(page.getByText('Tester state lifecycle')).toBeVisible();
   expect(certifyReviewToken).toBe('review-token-plan-44');
   expect(sampleRequests).toBe(3);
+  await expect(page.getByText('#77 · ACTIVE', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Reserve 24 hours', exact: true })).toBeDisabled();
+  await page.getByRole('button', { name: 'Release reservation', exact: true }).click();
+  await expect(page.getByText('#77 · RELEASED', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Create bookmark', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Reserve 24 hours', exact: true })).toBeEnabled();
 });
 
 function executionFixture(status: string) {

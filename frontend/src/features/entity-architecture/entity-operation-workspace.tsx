@@ -12,7 +12,6 @@ import {
   NumberInput,
   Progress,
   ScrollArea,
-  Select,
   SegmentedControl,
   Stack,
   Switch,
@@ -50,6 +49,7 @@ import {
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { apiFetch, apiPost } from '@/lib/api';
+import { useConfirm } from '@/components/confirm';
 import { keys } from '@/lib/keys';
 import type { DataColumn, DataSource, DataSourceSchema, DriftReport } from '@/lib/types';
 import { usePermissions } from '@/lib/use-permissions';
@@ -59,7 +59,8 @@ import {
   type ExecutionRunLogApplication,
   type ExecutionRunLogFocus
 } from './entity-execution-run-logs';
-import type { ApplicationSlice, CreatedArchitecture } from './types';
+import type { ApplicationSlice, ArchitectureFieldRule, CreatedArchitecture, CrossDatabaseLink } from './types';
+import './entity-operation-workspace.css';
 
 type StepKey = 'TARGETS' | 'REVIEW' | 'APPROVAL' | 'RUN' | 'RECONCILE' | 'VALIDATE' | 'LIFECYCLE';
 type RunMonitorView = 'OVERVIEW' | 'LOGS';
@@ -153,6 +154,7 @@ type ApplicationTarget = {
   targetColumnMappings: TargetColumnMapping[];
   loaderStrategy: LoaderChoice;
   validationRules: string[];
+  confirmInPlaceSubsetDelete: boolean;
 };
 
 type ExecutionPlan = {
@@ -324,6 +326,8 @@ type Props = {
   opened: boolean;
   entity: CreatedArchitecture['entity'] | null;
   applications: ApplicationSlice[];
+  relationships: CrossDatabaseLink[];
+  fieldRules: ArchitectureFieldRule[];
   onClose: () => void;
 };
 
@@ -377,6 +381,13 @@ const LOAD_ACTION_OPTIONS: ArchitectureSearchChoiceOption[] = [
   { value: 'UPSERT', label: 'Upsert', description: 'Insert new rows and update matching rows.' },
   { value: 'UPDATE', label: 'Update', description: 'Update matching target rows without inserting new rows.' }
 ];
+
+const IN_PLACE_LOAD_ACTION: ArchitectureSearchChoiceOption = {
+  value: 'IN_PLACE',
+  label: 'In-place mask (same source)',
+  description: 'Mask the source tables in their current database and schema. No target copy is created.',
+  keywords: 'same database schema source destructive overwrite'
+};
 
 const TARGET_PREP_OPTIONS: ArchitectureSearchChoiceOption[] = [
   { value: 'NONE', label: 'No target preparation', description: 'Keep existing target rows before loading.' },
@@ -438,8 +449,18 @@ const GENERATION_DATASET_OPTIONS: Array<ArchitectureSearchChoiceOption & { value
   { value: 'REUSE_SAME', label: 'Reuse a prior dataset', description: 'Replay the identities and deterministic values retained by a completed compatible release.', keywords: 'same repeat reproduce previous' }
 ];
 
-export function EntityOperationWorkspace({ opened, entity, applications, onClose }: Props) {
+const SOURCE_DEPENDENT_SYNTHETIC_GENERATORS = new Set([
+  'API',
+  'TEMPLATE',
+  'COPY',
+  'LOOKUP',
+  'CASE',
+  'DATE_AFTER'
+]);
+
+export function EntityOperationWorkspace({ opened, entity, applications, relationships, fieldRules, onClose }: Props) {
   const { can } = usePermissions();
+  const { confirm, confirmElement } = useConfirm();
   const queryClient = useQueryClient();
   const canPreviewSamples = can('provision.read') && can('query.run');
   const canCertifyRelease = can('datascope.manage');
@@ -460,6 +481,7 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
   const [schemaBrowserFor, setSchemaBrowserFor] = useState<string | null>(null);
   const [columnMapperFor, setColumnMapperFor] = useState<{ systemName: string; sourceTable: string } | null>(null);
   const [browserSearch, setBrowserSearch] = useState('');
+  const [routeSearch, setRouteSearch] = useState('');
   const [snapshotCaptureMode, setSnapshotCaptureMode] = useState<SnapshotCaptureMode>('EVIDENCE_ONLY');
   const [lifecycleOpened, setLifecycleOpened] = useState(false);
   const [rollbackPreview, setRollbackPreview] = useState<RollbackPreview | null>(null);
@@ -478,6 +500,24 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
     [applications, entity?.id]
   );
   const sourceBaselineRequired = operationMode !== 'SYNTHETIC';
+
+  const reservationsQuery = useQuery({
+    queryKey: ['entity-operation-reservations', entity?.id],
+    queryFn: () => apiFetch<NonNullable<ReservationResult['reservation']>[]>(`/api/business-entities/${entity?.id}/reservations`),
+    enabled: opened && Boolean(entity?.id),
+    staleTime: 0,
+    retry: false
+  });
+  useEffect(() => {
+    if (!opened) return;
+    if (reservation) {
+      const current = reservationsQuery.data?.find(item => item.id === reservation.id);
+      if (current && (current.status !== reservation.status || current.expiresAt !== reservation.expiresAt)) setReservation(current);
+      return;
+    }
+    const active = reservationsQuery.data?.find(item => item.status === 'ACTIVE' && (!item.expiresAt || Date.parse(item.expiresAt) > Date.now()));
+    if (active) setReservation(active);
+  }, [opened, reservation, reservationsQuery.data]);
 
   const dataSourcesQuery = useQuery({
     queryKey: ['entity-operation-target-sources'],
@@ -586,7 +626,8 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
         targetTableMappings: application.tables.map((table) => previous.targetTableMappings?.find((mapping) => mapping.sourceTable === table) || { sourceTable: table, targetTable: table }),
         targetColumnMappings: (previous.targetColumnMappings || []).filter((mapping) => application.tables.some((table) => samePhysicalIdentifier(table, mapping.sourceTable))),
         loaderStrategy: previous.loaderStrategy || 'AUTO',
-        validationRules: previous.validationRules?.length ? previous.validationRules : ['ROW_COUNT', 'REFERENTIAL_INTEGRITY', 'PRIVACY']
+        validationRules: previous.validationRules?.length ? previous.validationRules : ['ROW_COUNT', 'REFERENTIAL_INTEGRITY', 'PRIVACY'],
+        confirmInPlaceSubsetDelete: previous.confirmInPlaceSubsetDelete === true
       } : {
         systemName: application.label,
         targetType: 'DATABASE',
@@ -601,7 +642,8 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
         targetTableMappings: application.tables.map((table) => ({ sourceTable: table, targetTable: table })),
         targetColumnMappings: [],
         loaderStrategy: 'AUTO',
-        validationRules: ['ROW_COUNT', 'REFERENTIAL_INTEGRITY', 'PRIVACY']
+        validationRules: ['ROW_COUNT', 'REFERENTIAL_INTEGRITY', 'PRIVACY'],
+        confirmInPlaceSubsetDelete: false
       };
     }));
     if (sourceContextChanged) {
@@ -615,6 +657,7 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
       setColumnMapperFor(null);
       setTargetBrowserFor(null);
       setSchemaBrowserFor(null);
+      setRouteSearch('');
     }
   }, [opened, entity?.name, applications, routeSourceContextKey, targetEnvironment]);
 
@@ -634,6 +677,10 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
     () => (dataSourcesQuery.data || []).filter((source) => ['TARGET', 'BOTH'].includes(String(source.role).toUpperCase())),
     [dataSourcesQuery.data]
   );
+  const availableDataSources = dataSourcesQuery.data || [];
+  const loadActionOptions = operationMode === 'SUBSET_MASK'
+    ? [...LOAD_ACTION_OPTIONS, IN_PLACE_LOAD_ACTION]
+    : LOAD_ACTION_OPTIONS;
   const policyOptions: ArchitectureSearchChoiceOption[] = (policiesQuery.data || []).map((policy) => ({
     value: String(policy.id),
     label: policy.name,
@@ -688,7 +735,7 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
   });
   const columnMappingDescriptors = useMemo<ColumnMappingDescriptor[]>(() => applications.flatMap((application) => {
     const route = routes.find((candidate) => candidate.systemName === application.label);
-    if (!route || savedTargetType(route.targetType) !== 'DATABASE') return [];
+    if (!route || savedTargetType(route.targetType) !== 'DATABASE' || route.loadAction === 'IN_PLACE') return [];
     return route.targetTableMappings.map((tableMapping) => ({
       key: columnMappingCoverageKey(application.id, tableMapping.sourceTable),
       application,
@@ -772,21 +819,34 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
       operationMode,
       application,
       route,
-      targetSources,
+      availableDataSources,
       nativeLoadersQuery.data || [],
-      columnMappingCoverage
+      columnMappingCoverage,
+      fieldRules
     ));
   const readinessIssues = requiredRouteEntries.flatMap(({ application, route }) => routeReadinessIssues(
     operationMode,
     application,
     route,
-    targetSources,
+    availableDataSources,
     nativeLoadersQuery.data || [],
-    columnMappingCoverage
+    columnMappingCoverage,
+    fieldRules
   ));
-  const buildPlanReady = routeReady && baselinesReady && maxRowsValue != null && generationSelectionReady;
+  const generationMappingIssues = syntheticRelationshipMappingIssues(
+    operationMode,
+    applications,
+    relationships,
+    fieldRules
+  );
+  const buildPlanReady = routeReady
+    && baselinesReady
+    && maxRowsValue != null
+    && generationSelectionReady
+    && generationMappingIssues.length === 0;
   const buildReadinessIssues = [
     ...readinessIssues,
+    ...generationMappingIssues,
     ...(maxRowsValue == null ? [operationMode === 'SYNTHETIC'
       ? 'Enter a positive whole-number exact row count per generated table.'
       : 'Enter a positive whole-number driver row limit.'] : []),
@@ -808,6 +868,17 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
     enabled: opened && Boolean(schemaRoute?.targetDataSourceId && schemaBrowserFor),
     staleTime: 30_000
   });
+  const filteredTargetSources = useMemo(() => {
+    const needle = browserSearch.trim().toLowerCase();
+    return targetSources.filter((source) => !needle || `${source.name} ${source.kind} ${source.environment || ''}`.toLowerCase().includes(needle));
+  }, [browserSearch, targetSources]);
+  const filteredTargetSchemas = useMemo(() => {
+    const needle = browserSearch.trim().toLowerCase();
+    return (schemasQuery.data || [])
+      .map((row) => String(row.schema || ''))
+      .filter(Boolean)
+      .filter((schema) => !needle || schema.toLowerCase().includes(needle));
+  }, [browserSearch, schemasQuery.data]);
 
   const captureMissingBaselines = useMutation({
     mutationFn: async () => {
@@ -950,7 +1021,8 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
   });
 
   useEffect(() => {
-    if (planQuery.data) setPlan(planQuery.data);
+    const refreshed = planQuery.data;
+    if (refreshed?.id) setPlan((current) => current?.id === refreshed.id ? refreshed : current);
   }, [planQuery.data]);
 
   useEffect(() => {
@@ -1041,7 +1113,9 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
     }),
     onSuccess: (result) => {
       setReservation(result.reservation || null);
-      notifications.show({ color: 'green', title: 'Entity reserved', message: 'The coordinated application data is reserved for 24 hours.' });
+      if (result.reservation) queryClient.setQueryData<NonNullable<ReservationResult['reservation']>[]>(['entity-operation-reservations', entity?.id], items => [result.reservation!, ...(items || []).filter(item => item.id !== result.reservation?.id)]);
+      void queryClient.invalidateQueries({ queryKey: ['entity-operation-reservations', entity?.id] });
+      notifications.show({ color: 'green', title: 'Record keys reserved', message: 'The captured root and member keys are reserved for 24 hours. This does not lock the entire delivered dataset.' });
     },
     onError: showError('Could not reserve entity')
   });
@@ -1050,7 +1124,9 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
     mutationFn: () => apiPost<ReservationResult>(`/api/business-entities/reservations/${reservation?.id}/release`, {}),
     onSuccess: (result) => {
       setReservation(result.reservation || { ...reservation, status: 'RELEASED' });
-      notifications.show({ color: 'green', title: 'Reservation released', message: 'The environment is available for the next tester.' });
+      queryClient.setQueryData<NonNullable<ReservationResult['reservation']>[]>(['entity-operation-reservations', entity?.id], items => items?.map(item => item.id === reservation?.id ? { ...item, status: 'RELEASED' } : item));
+      void queryClient.invalidateQueries({ queryKey: ['entity-operation-reservations', entity?.id] });
+      notifications.show({ color: 'green', title: 'Reservation released', message: 'The keys held by this reservation are available again. Other active reservations remain protected.' });
     },
     onError: showError('Could not release reservation')
   });
@@ -1199,6 +1275,37 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
     setReservation(null);
   }
 
+  async function selectLoadAction(application: ApplicationSlice, value: string | null) {
+    const nextAction = value || 'INSERT';
+    if (nextAction !== 'IN_PLACE') {
+      updateRoute(application.label, {
+        loadAction: nextAction,
+        confirmInPlaceSubsetDelete: false
+      });
+      return;
+    }
+
+    const accepted = await confirm({
+      title: 'In-place masking changes the source',
+      danger: true,
+      okText: 'Use in-place masking',
+      message: `ForgeTDM will mask the source tables in ${application.dataSourceName} / ${application.schema}; no copy is created.\n\nBecause this entity run has a driver row limit or subset criteria, rows outside the selected scope may be permanently deleted from those source tables. Use this only on a recoverable, non-production copy. Continue?`
+    });
+    if (!accepted) return;
+
+    updateRoute(application.label, {
+      targetType: 'DATABASE',
+      targetDataSourceId: application.dataSourceId,
+      targetSchema: application.schema,
+      loadAction: 'IN_PLACE',
+      targetPrep: 'NONE',
+      loaderStrategy: 'JDBC',
+      targetTableMappings: application.tables.map((table) => ({ sourceTable: table, targetTable: table })),
+      targetColumnMappings: [],
+      confirmInPlaceSubsetDelete: true
+    });
+  }
+
   function saveColumnMappings(mappings: TargetColumnMapping[]) {
     if (!columnMapperFor || !columnMapperRoute) return;
     const retained = (columnMapperRoute.targetColumnMappings || []).filter(
@@ -1313,7 +1420,7 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
               const active = activeStep === step.key;
               const available = stepAvailable(step.key);
               return (
-                <button key={step.key} type="button" className={active ? 'active' : ''} disabled={!available} onClick={() => available && setActiveStep(step.key)}>
+                <button key={step.key} type="button" className={active ? 'active' : ''} aria-current={active ? 'step' : undefined} disabled={!available} onClick={() => available && setActiveStep(step.key)}>
                   <span>{index + 1}</span>{step.label}
                 </button>
               );
@@ -1322,7 +1429,7 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
 
           <section className="entity-operation-context">
             <div className="entity-operation-context-run">
-              <TextInput label="Run name" value={planName} onChange={(event) => { setPlanName(event.currentTarget.value); setPlan(null); }} spellCheck={false} />
+              <TextInput label="Run name" value={planName} readOnly={activeStep !== 'TARGETS'} onChange={(event) => { setPlanName(event.currentTarget.value); setPlan(null); setLaunched(false); }} spellCheck={false} />
             </div>
             <ArchitectureSearchChoice
               className="entity-operation-context-environment"
@@ -1331,7 +1438,8 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
               options={ENVIRONMENT_OPTIONS}
               modalTitle="Choose target environment"
               searchPlaceholder="Search environments"
-              onChange={(value) => { setTargetEnvironment(value || 'SIT'); setPlan(null); }}
+              disabled={activeStep !== 'TARGETS'}
+              onChange={(value) => { setTargetEnvironment(value || 'SIT'); setPlan(null); setLaunched(false); }}
             />
             <ArchitectureSearchChoice
               className="entity-operation-context-operation"
@@ -1340,12 +1448,25 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
               options={OPERATION_OPTIONS}
               modalTitle="Choose delivery operation"
               searchPlaceholder="Search mask, generate, extract, or passthrough"
+              disabled={activeStep !== 'TARGETS'}
               onChange={(value) => {
                 const nextMode = (value as OperationMode) || 'SUBSET_MASK';
                 setOperationMode(nextMode);
                 if (nextMode === 'SYNTHETIC') {
                   setBaselineCaptureOpened(false);
                   setBaselineCaptureReason('');
+                }
+                if (nextMode !== 'SUBSET_MASK') {
+                  setRoutes((current) => current.map((route) => route.loadAction === 'IN_PLACE' ? {
+                    ...route,
+                    targetDataSourceId: null,
+                    targetSchema: '',
+                    loadAction: 'INSERT',
+                    targetPrep: 'NONE',
+                    loaderStrategy: 'AUTO',
+                    targetColumnMappings: [],
+                    confirmInPlaceSubsetDelete: false
+                  } : route));
                 }
                 setPlan(null);
                 setLaunched(false);
@@ -1358,15 +1479,12 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
           </section>
 
           {activeStep === 'TARGETS' ? (
-            <section className="entity-operation-stage">
+            <section className="entity-operation-stage entity-operation-targets-stage">
               <StageHeader title="Route each application" description="Choose a database, downloadable artifact, or governed API receiver independently for every application." />
+              <div className="entity-operation-reuse">
               <div className="entity-plan-guardrails entity-saved-job-control">
                 <IconFolderOpen size={20} />
                 <Group justify="space-between" align="flex-end" wrap="wrap" style={{ flex: 1 }}>
-                  <div>
-                    <Text size="sm" fw={800}>Reuse a saved delivery job</Text>
-                    <Text size="xs" c="dimmed">Restore operation, row settings, receiver types, output settings, database mappings, and explicit omissions.</Text>
-                  </div>
                   <div className="entity-saved-job-choice">
                     <ArchitectureSearchChoice
                       label="Saved job"
@@ -1395,10 +1513,6 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
               <div className="entity-plan-guardrails entity-prior-run-control">
                 <IconHistory size={20} />
                 <Group justify="space-between" align="flex-end" wrap="wrap" style={{ flex: 1 }}>
-                  <div>
-                    <Text size="sm" fw={800}>Open a prior coordinated run</Text>
-                    <Text size="xs" c="dimmed">Inspect retained status and logs without replacing the target routes currently being edited.</Text>
-                  </div>
                   <div className="entity-saved-job-choice">
                     <ArchitectureSearchChoice
                       label="Prior run"
@@ -1418,15 +1532,11 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
                   </div>
                 </Group>
               </div>
-              <div className="entity-plan-guardrails"><IconRoute size={20} /><Text size="sm"><b>{operationLabel(operationMode)}:</b> {operationExplanation(operationMode)}</Text></div>
-              <div className="entity-plan-guardrails">
-                <IconDatabase size={20} />
-                <Group justify="space-between" align="flex-end" wrap="wrap" style={{ flex: 1 }}>
-                  <div>
-                    <Text size="sm" fw={800}>{rowLimitLabel(operationMode)}</Text>
-                    <Text size="xs" c="dimmed">{rowLimitExplanation(operationMode)}</Text>
-                  </div>
+              </div>
+              <div className="entity-operation-volume">
                   <NumberInput
+                    label={rowLimitLabel(operationMode)}
+                    description={rowLimitExplanation(operationMode)}
                     aria-label={rowLimitLabel(operationMode)}
                     value={maxRows}
                     min={1}
@@ -1434,16 +1544,12 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
                     allowDecimal={false}
                     allowNegative={false}
                     thousandSeparator=","
-                    w={230}
                     disabled={operationMode === 'SYNTHETIC' && generationDatasetMode === 'REUSE_SAME'}
                     error={maxRowsValue == null ? 'Enter a positive whole number' : undefined}
                     onChange={(value) => { setMaxRows(value); setPlan(null); setLaunched(false); }}
                   />
-                </Group>
-              </div>
               {operationMode === 'SYNTHETIC' ? (
-                <div className="entity-plan-guardrails">
-                  <IconRefresh size={20} />
+                <div className="entity-operation-generation">
                   <Group align="flex-end" wrap="wrap" style={{ flex: 1 }} grow>
                     <ArchitectureSearchChoice
                       label="Generated dataset"
@@ -1484,9 +1590,17 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
                   </Group>
                 </div>
               ) : null}
+              </div>
+              <Text size="xs" c="dimmed">{operationExplanation(operationMode)}</Text>
               {sourceBaselineRequired ? (
-                <div className="entity-plan-guardrails">
-                  <IconShieldCheck size={20} />
+                <details className="entity-operation-baselines" open={Boolean(missingBaselines.length || baselineErrors.length || blockingDrift.length)}>
+                  <summary>
+                    <IconShieldCheck size={16} />
+                    <Text span size="sm" fw={650}>Source schema checks</Text>
+                    <Badge size="sm" color={baselineLoading ? 'gray' : baselineErrors.length || blockingDrift.length ? 'red' : missingBaselines.length ? 'yellow' : 'green'} variant="light">
+                      {baselineLoading ? 'Checking' : baselineErrors.length || blockingDrift.length ? 'Needs review' : missingBaselines.length ? 'Baseline required' : 'Ready'}
+                    </Badge>
+                  </summary>
                   <Stack gap={7} style={{ flex: 1 }}>
                   <Group justify="space-between" align="center" wrap="wrap">
                     <div>
@@ -1532,26 +1646,27 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
                   {!can('provision.approve') && missingBaselines.length ? <Text size="xs" c="orange">An authorized provision approver must capture the missing baselines.</Text> : null}
                   {blockingDrift.length ? <Text size="xs" c="red">Blocking drift must be reviewed and accepted in each application&apos;s DataScope Guardrails; capturing a fresh baseline here is not offered as a shortcut.</Text> : null}
                   </Stack>
-                </div>
+                </details>
               ) : (
-                <div className="entity-plan-guardrails">
-                  <IconShieldCheck size={20} />
-                  <Stack gap={4} style={{ flex: 1 }}>
-                    <Group justify="space-between" align="center" wrap="wrap">
-                      <div>
-                        <Text size="sm" fw={800}>Source-independent exact generation</Text>
-                        <Text size="xs" c="dimmed">ForgeTDM generates from the frozen architecture mappings without reading source rows or source-schema drift baselines. Target readiness and generator contracts are still validated.</Text>
-                      </div>
-                      <Badge color="blue" variant="light">SOURCE BASELINE NOT REQUIRED</Badge>
-                    </Group>
-                  </Stack>
-                </div>
+                <Text size="xs" c="dimmed">Source baseline not required for generation. Target readiness and generator rules are checked before execution.</Text>
               )}
+              {applications.length > 1 ? <TextInput
+                className="entity-operation-route-search"
+                leftSection={<IconSearch size={16} />}
+                aria-label="Find an application route"
+                placeholder="Find an application, database, schema, or table"
+                value={routeSearch}
+                onChange={(event) => setRouteSearch(event.currentTarget.value)}
+                rightSection={routeSearch ? <Button size="compact-xs" variant="subtle" aria-label="Clear application search" onClick={() => setRouteSearch('')}><IconX size={14} /></Button> : undefined}
+              /> : null}
               <div className="entity-route-list">
                 {applications.map((application) => {
+                  const matchesSearch = `${application.label} ${application.dataSourceName} ${application.schema} ${application.tables.join(' ')}`.toLowerCase().includes(routeSearch.trim().toLowerCase());
+                  if (!matchesSearch) return null;
                   const route = routes.find((candidate) => candidate.systemName === application.label);
                   const source = (dataSourcesQuery.data || []).find((candidate) => candidate.id === application.dataSourceId);
-                  const target = targetSources.find((candidate) => candidate.id === route?.targetDataSourceId);
+                  const target = availableDataSources.find((candidate) => candidate.id === route?.targetDataSourceId);
+                  const inPlace = route?.loadAction === 'IN_PLACE';
                   return (
                     <article className="entity-route-card" key={application.id}>
                       <header className="entity-route-card-header">
@@ -1583,7 +1698,7 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
                                 outputConfiguration: defaultOutputConfiguration(application.label, targetType),
                                 ...(targetType === 'DATABASE'
                                   ? {}
-                                  : { loadAction: 'INSERT', targetPrep: 'NONE', loaderStrategy: 'AUTO' })
+                                  : { loadAction: 'INSERT', targetPrep: 'NONE', loaderStrategy: 'AUTO', confirmInPlaceSubsetDelete: false })
                               });
                             }}
                           />
@@ -1591,22 +1706,22 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
                             <>
                           <div className="entity-route-field entity-route-field-database">
                             <Text component="span" className="entity-route-field-label">Target database</Text>
-                            <Button variant="default" fullWidth className="entity-route-picker" leftSection={<IconDatabase size={16} />} onClick={() => { setBrowserSearch(''); setTargetBrowserFor(application.label); }}>
+                            <Button variant="default" fullWidth className="entity-route-picker" leftSection={<IconDatabase size={16} />} disabled={inPlace} onClick={() => { setBrowserSearch(''); setTargetBrowserFor(application.label); }}>
                               {target ? `${target.name} · ${target.kind}` : 'Choose target database'}
                             </Button>
                           </div>
                           <div className="entity-route-field entity-route-field-schema">
                             <Text component="span" className="entity-route-field-label">Target schema</Text>
-                            <Button variant="default" fullWidth className="entity-route-picker" disabled={!route?.targetDataSourceId} onClick={() => { setBrowserSearch(''); setSchemaBrowserFor(application.label); }}>
+                            <Button variant="default" fullWidth className="entity-route-picker" disabled={!route?.targetDataSourceId || inPlace} onClick={() => { setBrowserSearch(''); setSchemaBrowserFor(application.label); }}>
                               {route?.targetSchema || 'Choose schema'}
                             </Button>
                           </div>
                           <ArchitectureSearchChoice
                             label="Load action"
                             value={route?.loadAction || 'INSERT'}
-                            options={LOAD_ACTION_OPTIONS}
+                            options={loadActionOptions}
                             modalTitle={`Choose load action for ${application.label}`}
-                            onChange={(value) => updateRoute(application.label, { loadAction: value || 'INSERT' })}
+                            onChange={(value) => { void selectLoadAction(application, value); }}
                           />
                           <ArchitectureSearchChoice
                             label="Target preparation"
@@ -1614,6 +1729,7 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
                             options={TARGET_PREP_OPTIONS}
                             modalTitle={`Choose target preparation for ${application.label}`}
                             searchPlaceholder="Search target preparation"
+                            disabled={inPlace}
                             onChange={(value) => updateRoute(application.label, { targetPrep: value || 'NONE' })}
                           />
                             </>
@@ -1653,6 +1769,7 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
                               options={LOADER_OPTIONS}
                               modalTitle={`Choose loader strategy for ${application.label}`}
                               searchPlaceholder="Search loader strategies"
+                              disabled={inPlace}
                               onChange={(value) => updateRoute(application.label, { loaderStrategy: (value as LoaderChoice) || 'AUTO' })}
                             />
                           ) : null}
@@ -1669,6 +1786,29 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
                             nothingFoundMessage="No matching validation rules"
                           />
                         </div>
+                        {inPlace ? (
+                          <Alert mt="sm" color={route?.confirmInPlaceSubsetDelete ? 'orange' : 'red'} icon={<IconAlertTriangle size={18} />}>
+                            <Group justify="space-between" align="center" wrap="wrap">
+                              <div>
+                                <Text size="sm" fw={800}>Source tables will be changed in place</Text>
+                                <Text size="xs">
+                                  No target copy is created. The database and schema are locked to {application.dataSourceName} / {application.schema}. Masked values overwrite source values, and rows outside the selected subset or driver row limit may be permanently deleted.
+                                </Text>
+                                {String(source?.role || '').toUpperCase() !== 'BOTH' ? (
+                                  <Text size="xs" fw={750} c="red" mt={4}>This connection is {String(source?.role || 'SOURCE').toUpperCase()}-only. Change its connection role to BOTH before building this in-place plan.</Text>
+                                ) : null}
+                              </div>
+                              <Group gap="xs">
+                                <Badge color={route?.confirmInPlaceSubsetDelete ? 'orange' : 'red'} variant="light">
+                                  {route?.confirmInPlaceSubsetDelete ? 'DESTRUCTIVE SCOPE CONFIRMED' : 'CONFIRMATION REQUIRED'}
+                                </Badge>
+                                {!route?.confirmInPlaceSubsetDelete ? (
+                                  <Button size="xs" color="red" variant="light" onClick={() => { void selectLoadAction(application, 'IN_PLACE'); }}>Confirm in-place changes</Button>
+                                ) : null}
+                              </Group>
+                            </Group>
+                          </Alert>
+                        ) : null}
                         {route && savedTargetType(route.targetType) === 'DATABASE' ? (
                           <details className="entity-route-mappings">
                             <summary><Text span size="sm" fw={750}>Physical table mappings ({route.targetTableMappings.length})</Text></summary>
@@ -1680,15 +1820,16 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
                                   <TextInput
                                     aria-label={`Target table for ${mapping.sourceTable}`}
                                     value={mapping.targetTable}
+                                    readOnly={inPlace}
                                     onChange={(event) => updateRoute(application.label, {
                                       targetTableMappings: route.targetTableMappings.map((candidate, index) => index === mappingIndex ? { ...candidate, targetTable: event.currentTarget.value } : candidate),
                                       targetColumnMappings: (route.targetColumnMappings || []).filter((columnMapping) => !samePhysicalIdentifier(columnMapping.sourceTable, mapping.sourceTable))
                                     })}
                                   />
-                                  <TargetColumnMappingStatus
+                                  {inPlace ? <Badge variant="light" color="orange">SAME SOURCE TABLE</Badge> : <TargetColumnMappingStatus
                                     coverage={columnMappingCoverage.get(columnMappingCoverageKey(application.id, mapping.sourceTable))}
-                                  />
-                                  <Button
+                                  />}
+                                  {!inPlace ? <Button
                                     type="button"
                                     size="xs"
                                     variant="light"
@@ -1700,7 +1841,7 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
                                     onClick={() => setColumnMapperFor({ systemName: application.label, sourceTable: mapping.sourceTable })}
                                   >
                                     Map columns
-                                  </Button>
+                                  </Button> : null}
                                 </div>
                               ))}
                             </Stack>
@@ -1711,8 +1852,14 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
                   );
                 })}
               </div>
-              {!buildPlanReady ? <Text size="sm" c="red">{buildReadinessIssues.length ? buildReadinessIssues.join(' · ') : 'Add at least one application route before building the plan.'}</Text> : null}
+              {routeSearch.trim() && !applications.some((application) => `${application.label} ${application.dataSourceName} ${application.schema} ${application.tables.join(' ')}`.toLowerCase().includes(routeSearch.trim().toLowerCase())) ? <Text c="dimmed" size="sm" ta="center" py="lg">No applications match this search. Your configured routes are unchanged.</Text> : null}
               <StageActions>
+                <div className="entity-operation-build-status" aria-live="polite">
+                  {buildPlanReady ? <Text size="sm" c="green">All application routes are ready for review.</Text> : buildReadinessIssues.length ? <details>
+                    <summary>{buildReadinessIssues.length} item{buildReadinessIssues.length === 1 ? '' : 's'} to resolve before review</summary>
+                    <ul>{buildReadinessIssues.map((issue, index) => <li key={`${index}-${issue}`}>{issue}</li>)}</ul>
+                  </details> : <Text size="sm" c="dimmed">Add an application route to begin.</Text>}
+                </div>
                 <Button variant="default" leftSection={<IconDeviceFloppy size={16} />} onClick={() => saveJob.mutate()} loading={saveJob.isPending} disabled={!entity?.id || !planName.trim() || !buildPlanReady}>Save job</Button>
                 <Button onClick={() => createPlan.mutate()} loading={createPlan.isPending} disabled={!entity?.id || !planName.trim() || !buildPlanReady}>Build execution plan</Button>
               </StageActions>
@@ -2010,7 +2157,7 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
               <StageHeader title="Tester state lifecycle" description="Bookmark the certified state, reserve it for a tester, then release it without rebuilding the entity architecture." />
               <div className="entity-lifecycle-grid">
                 <LifecycleAction number="1" title="Bookmark" detail={snapshot ? `#${snapshot.id} · ${snapshot.status || 'CREATED'}` : snapshotCaptureMode === 'PHYSICAL_SNAPSHOT' ? 'Capture physical application snapshots that can be restored.' : 'Capture immutable execution and row-count evidence.'} icon={<IconBookmark size={22} />} action={<Stack gap="xs"><Text size="xs" fw={700}>Capture mode</Text><SegmentedControl aria-label="Bookmark capture mode" fullWidth size="xs" data={[{ value: 'EVIDENCE_ONLY', label: 'Evidence' }, { value: 'PHYSICAL_SNAPSHOT', label: 'Physical' }]} value={snapshotCaptureMode} disabled={Boolean(snapshot)} onChange={(value) => setSnapshotCaptureMode((value as SnapshotCaptureMode) || 'EVIDENCE_ONLY')} /><Button disabled={!certified || Boolean(snapshot)} loading={createBookmark.isPending} onClick={() => createBookmark.mutate()}>Create bookmark</Button></Stack>} />
-                <LifecycleAction number="2" title="Reserve" detail={reservation ? `#${reservation.id} · ${reservation.status || 'ACTIVE'}` : 'Reserve all application slices as one testing unit.'} icon={<IconShieldCheck size={22} />} action={<Button disabled={!snapshot?.id || Boolean(reservation)} loading={reserve.isPending} onClick={() => reserve.mutate()}>Reserve 24 hours</Button>} />
+                <LifecycleAction number="2" title="Reserve record keys" detail={reservation ? `#${reservation.id} · ${reservation.status || 'ACTIVE'}` : 'Reserve one root key and sampled source-member keys for 24 hours—not the entire target release.'} icon={<IconShieldCheck size={22} />} action={<Button disabled={!snapshot?.id || Boolean(reservation && reservation.status !== 'RELEASED' && reservation.status !== 'EXPIRED' && (!reservation.expiresAt || Date.parse(reservation.expiresAt) > Date.now()))} loading={reserve.isPending} onClick={() => reserve.mutate()}>Reserve 24 hours</Button>} />
                 <LifecycleAction number="3" title="Refresh / rewind" detail={snapshotCaptureMode === 'PHYSICAL_SNAPSHOT' ? 'Preview and restore every mapped VDB from this coordinated bookmark.' : 'A physical snapshot is required for refresh or rewind.'} icon={<IconRefresh size={22} />} action={<Button variant="default" disabled={!snapshot?.id || snapshotCaptureMode !== 'PHYSICAL_SNAPSHOT'} onClick={() => { setRollbackPreview(null); setRollbackConfirm(''); setLifecycleOpened(true); }}>Open lifecycle controls</Button>} />
                 <LifecycleAction number="4" title="Release" detail="Release ownership while retaining immutable execution evidence." icon={<IconX size={22} />} action={<Button color="red" variant="light" disabled={!reservation?.id || reservation.status === 'RELEASED'} loading={release.isPending} onClick={() => release.mutate()}>Release reservation</Button>} />
               </div>
@@ -2032,21 +2179,25 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
       <Modal opened={Boolean(targetBrowserFor)} onClose={() => setTargetBrowserFor(null)} title="Choose target database" size="xl" centered>
         <TextInput mb="md" leftSection={<IconSearch size={16} />} placeholder="Search connection or engine" value={browserSearch} onChange={(event) => setBrowserSearch(event.currentTarget.value)} />
         <div className="entity-target-browser">
-          {targetSources.filter((source) => `${source.name} ${source.kind} ${source.environment || ''}`.toLowerCase().includes(browserSearch.toLowerCase())).map((source) => (
-            <button key={source.id} type="button" onClick={() => { if (targetBrowserFor) updateRoute(targetBrowserFor, { targetDataSourceId: source.id, targetSchema: '', targetColumnMappings: [] }); setTargetBrowserFor(null); }}>
+          {dataSourcesQuery.isPending ? <Group justify="center" py="xl"><Loader size="sm" /><Text size="sm" c="dimmed">Loading target databases…</Text></Group> : null}
+          {dataSourcesQuery.isError ? <Text c="red" size="sm" ta="center" py="xl">Could not load target databases.</Text> : null}
+          {!dataSourcesQuery.isPending && !dataSourcesQuery.isError ? filteredTargetSources.map((source) => (
+            <button key={source.id} type="button" onClick={() => { if (targetBrowserFor) updateRoute(targetBrowserFor, { targetDataSourceId: source.id, targetSchema: '', targetColumnMappings: [], confirmInPlaceSubsetDelete: false }); setTargetBrowserFor(null); }}>
               <IconDatabase size={22} /><span><b>{source.name}</b><small>{source.kind} · {source.role} · {source.environment || 'environment not set'}</small></span>
             </button>
-          ))}
+          )) : null}
+          {!dataSourcesQuery.isPending && !dataSourcesQuery.isError && !filteredTargetSources.length ? <Text c="dimmed" size="sm" ta="center" py="xl">{targetSources.length ? 'No target databases match your search.' : 'No TARGET or BOTH data sources are available.'}</Text> : null}
         </div>
       </Modal>
 
       <Modal opened={Boolean(schemaBrowserFor)} onClose={() => setSchemaBrowserFor(null)} title="Choose target schema" size="lg" centered>
         <TextInput mb="md" leftSection={<IconSearch size={16} />} placeholder="Search schemas" value={browserSearch} onChange={(event) => setBrowserSearch(event.currentTarget.value)} />
-        {schemasQuery.isLoading ? <Loader size="sm" /> : (
+        {schemasQuery.isLoading ? <Group justify="center" py="xl"><Loader size="sm" /><Text size="sm" c="dimmed">Loading target schemas…</Text></Group> : schemasQuery.isError ? <Text c="red" size="sm" ta="center" py="xl">Could not load target schemas.</Text> : (
           <div className="entity-schema-browser">
-            {(schemasQuery.data || []).map((row) => String(row.schema || '')).filter((schema) => schema.toLowerCase().includes(browserSearch.toLowerCase())).map((schema) => (
-              <button key={schema} type="button" onClick={() => { if (schemaBrowserFor) updateRoute(schemaBrowserFor, { targetSchema: schema, targetColumnMappings: [] }); setSchemaBrowserFor(null); }}>{schema}</button>
+            {filteredTargetSchemas.map((schema) => (
+              <button key={schema} type="button" onClick={() => { if (schemaBrowserFor) updateRoute(schemaBrowserFor, { targetSchema: schema, targetColumnMappings: [], confirmInPlaceSubsetDelete: false }); setSchemaBrowserFor(null); }}>{schema}</button>
             ))}
+            {!filteredTargetSchemas.length ? <Text c="dimmed" size="sm" ta="center" py="xl">{(schemasQuery.data || []).length ? 'No target schemas match your search.' : 'This target database returned no visible schemas.'}</Text> : null}
           </div>
         )}
       </Modal>
@@ -2150,6 +2301,7 @@ export function EntityOperationWorkspace({ opened, entity, applications, onClose
           </Group>
         </Stack>
       </Modal>
+      {confirmElement}
     </>
   );
 }
@@ -2710,21 +2862,21 @@ function TargetColumnMappingModal({
                         <Table.Td>
                           <Stack gap={4}>
                             <Group gap={6} wrap="nowrap" align="flex-start">
-                              <Select
-                                aria-label={`Target column for ${row.sourceColumn}`}
+                              <ArchitectureSearchChoice
+                                label={`Target column for ${row.sourceColumn}`}
+                                hideLabel
                                 placeholder={row.mappingAction === 'OMIT_DEFAULT' ? 'Omitted — target default' : 'Incomplete — search target columns'}
-                                data={options}
+                                options={options}
                                 value={row.mappingAction === 'MAP' ? row.targetColumn || null : null}
                                 disabled={row.mappingAction === 'OMIT_DEFAULT'}
+                                modalTitle={`Choose target column for ${row.sourceColumn}`}
+                                searchPlaceholder="Search target columns"
+                                emptyMessage="No target columns match your search."
                                 onChange={(value) => setDraft((current) => current.map((candidate) => samePhysicalIdentifier(candidate.sourceColumn, row.sourceColumn)
                                   ? { ...candidate, targetColumn: value || '', mappingAction: value ? 'MAP' : null }
                                   : candidate))}
-                                searchable
                                 clearable
-                                nothingFoundMessage="No target columns match"
-                                maxDropdownHeight={260}
-                                comboboxProps={{ withinPortal: true }}
-                                style={{ flex: 1 }}
+                                className="entity-column-target-choice"
                               />
                               <Button
                                 type="button"
@@ -3171,7 +3323,8 @@ function savedSliceRoute(application: ApplicationSlice, slice: Record<string, un
     targetTableMappings,
     targetColumnMappings,
     loaderStrategy,
-    validationRules: validationRules.length ? validationRules : ['ROW_COUNT', 'REFERENTIAL_INTEGRITY', 'PRIVACY']
+    validationRules: validationRules.length ? validationRules : ['ROW_COUNT', 'REFERENTIAL_INTEGRITY', 'PRIVACY'],
+    confirmInPlaceSubsetDelete: slice.confirmInPlaceSubsetDelete === true
   };
 }
 
@@ -3577,7 +3730,9 @@ function targetColumnOptions(
     .filter((column) => !usedByOtherRows.has(physicalIdentifierKey(column.column)))
     .map((column) => ({
       value: column.column,
-      label: `${column.column} · ${columnTypeLabel(column)}`
+      label: column.column,
+      description: columnTypeLabel(column),
+      keywords: columnTypeLabel(column)
     }));
 }
 
@@ -3748,6 +3903,16 @@ function sensitiveHeaderName(value: unknown) {
 }
 
 function routeLoader(route: ApplicationTarget, target: DataSource | undefined, loaders: NativeLoaderStatus[]) {
+  if (route.loadAction === 'IN_PLACE') {
+    const writableSource = String(target?.role || '').toUpperCase() === 'BOTH';
+    return {
+      ready: Boolean(target) && writableSource && route.loaderStrategy === 'JDBC',
+      label: writableSource ? 'Portable JDBC in-place masking' : 'Source connection role must be BOTH'
+    };
+  }
+  if (target && !['TARGET', 'BOTH'].includes(String(target.role || '').toUpperCase())) {
+    return { ready: false, label: 'Connection is not target-capable' };
+  }
   const engine = normalizeEngine(target?.kind);
   const native = loaders.find((loader) => [loader.engine, loader.database, loader.label, loader.strategy].some((value) => engineMatches(engine, normalizeEngine(value))));
   const nativeReady = Boolean(native && (native.ready ?? native.available ?? native.nativeAvailable ?? native.enabled));
@@ -3760,15 +3925,70 @@ function routeLoaderReady(route: ApplicationTarget, targets: DataSource[], loade
   return routeLoader(route, targets.find((target) => target.id === route.targetDataSourceId), loaders).ready;
 }
 
+function syntheticRelationshipMappingIssues(
+  operationMode: OperationMode,
+  applications: ApplicationSlice[],
+  relationships: CrossDatabaseLink[],
+  fieldRules: ArchitectureFieldRule[]
+) {
+  if (operationMode !== 'SYNTHETIC') return [];
+  const scalarMappings = new Map(fieldRules
+    .filter((rule) => !String(rule.fieldPath || '').trim())
+    .map((rule) => [relationshipEndpointKey(rule.sliceId, rule.table, rule.column), rule]));
+  const missing = new Map<string, { sliceId: string; table: string; column: string }>();
+  relationships
+    .filter((relationship) => {
+      const preference = String(relationship.preference || '').trim().toUpperCase();
+      const kind = String(relationship.kind || 'PARENT_CHILD').trim().toUpperCase();
+      return relationship.enabled !== false
+        && preference !== 'NONE'
+        && (kind === 'PARENT_CHILD' || kind === 'SAME_AS');
+    })
+    .forEach((relationship) => {
+      const endpoints = [
+        { sliceId: relationship.parentSliceId, table: relationship.parentTable, column: relationship.parentColumn },
+        { sliceId: relationship.childSliceId, table: relationship.childTable, column: relationship.childColumn }
+      ];
+      endpoints.forEach((endpoint) => {
+        const key = relationshipEndpointKey(endpoint.sliceId, endpoint.table, endpoint.column);
+        const rule = scalarMappings.get(key);
+        const generator = String(rule?.generator || '').trim().toUpperCase();
+        if (!rule
+          || String(rule.executionAction || '').trim().toUpperCase() !== 'GENERATE'
+          || !generator
+          || SOURCE_DEPENDENT_SYNTHETIC_GENERATORS.has(generator)) {
+          missing.set(key, endpoint);
+        }
+      });
+    });
+  if (!missing.size) return [];
+  const labels = [...missing.values()].map((endpoint) => {
+    const application = applications.find((candidate) => String(candidate.id).trim().toLowerCase() === String(endpoint.sliceId).trim().toLowerCase());
+    return `${application?.label || endpoint.sliceId} / ${endpoint.table}.${endpoint.column}`;
+  });
+  const visible = labels.slice(0, 8).join(', ');
+  const remainder = labels.length > 8 ? ` and ${labels.length - 8} more` : '';
+  return [`Synthetic generation is missing complete linked scalar generation mappings for ${visible}${remainder}. Open Field intelligence in Edit mode and apply a Generate default before building the plan.`];
+}
+
+function relationshipEndpointKey(sliceId: string, table: string, column: string) {
+  return `${String(sliceId || '').trim().toLowerCase()}\u001f${String(table || '').trim().toLowerCase()}\u001f${String(column || '').trim().toLowerCase()}`;
+}
+
 function routeTargetReady(
   operationMode: OperationMode,
   application: ApplicationSlice,
   route: ApplicationTarget,
   targets: DataSource[],
   loaders: NativeLoaderStatus[],
-  coverageByTable: ReadonlyMap<string, ColumnMappingCoverage>
+  coverageByTable: ReadonlyMap<string, ColumnMappingCoverage>,
+  fieldRules: ArchitectureFieldRule[]
 ) {
-  return routeReadinessIssues(operationMode, application, route, targets, loaders, coverageByTable).length === 0;
+  return routeReadinessIssues(operationMode, application, route, targets, loaders, coverageByTable, fieldRules).length === 0;
+}
+
+function supportsNonDatabaseOutput(operationMode: OperationMode, targetType: TargetType) {
+  return operationMode === 'SYNTHETIC' || (operationMode === 'SUBSET_MASK' && isFileTarget(targetType));
 }
 
 function routeReadinessIssues(
@@ -3777,21 +3997,46 @@ function routeReadinessIssues(
   route: ApplicationTarget,
   targets: DataSource[],
   loaders: NativeLoaderStatus[],
-  coverageByTable: ReadonlyMap<string, ColumnMappingCoverage>
+  coverageByTable: ReadonlyMap<string, ColumnMappingCoverage>,
+  fieldRules: ArchitectureFieldRule[]
 ) {
   const issues: string[] = [];
   const targetType = savedTargetType(route.targetType);
   if (targetType !== 'DATABASE') {
-    if (operationMode !== 'SYNTHETIC') {
-      issues.push(`${route.systemName}: ${targetTypeLabel(targetType)} output currently supports Synthetic generation; choose Synthetic generation or use a Database target`);
+    if (!supportsNonDatabaseOutput(operationMode, targetType)) {
+      issues.push(targetType === 'HTTP_API'
+        ? `${route.systemName}: ${targetTypeLabel(targetType)} output currently supports Synthetic generation; choose Synthetic generation or use a Database target`
+        : `${route.systemName}: ${targetTypeLabel(targetType)} output supports Synthetic generation or Subset and mask; choose one of these operations or use a Database target`);
     }
     outputConfigurationIssues(route.systemName, targetType, route.outputConfiguration, application.tables.length).forEach((issue) => issues.push(issue));
     return issues;
   }
+  const inPlace = route.loadAction === 'IN_PLACE';
+  const selectedTarget = targets.find((target) => target.id === route.targetDataSourceId);
   if (!route.targetDataSourceId) issues.push(`${route.systemName}: choose a target database`);
   if (!route.targetSchema.trim()) issues.push(`${route.systemName}: choose a target schema`);
+  if (inPlace) {
+    if (operationMode !== 'SUBSET_MASK') issues.push(`${route.systemName}: in-place masking is available only for Subset and mask`);
+    if (route.targetDataSourceId !== application.dataSourceId) issues.push(`${route.systemName}: in-place target database must be the application source database`);
+    if (!samePhysicalIdentifier(route.targetSchema, application.schema)) issues.push(`${route.systemName}: in-place target schema must be the application source schema`);
+    if (String(selectedTarget?.role || '').toUpperCase() !== 'BOTH') issues.push(`${route.systemName}: change the source connection role to BOTH before using it for in-place masking`);
+    if (route.targetPrep !== 'NONE') issues.push(`${route.systemName}: in-place masking requires no target preparation`);
+    if (route.loaderStrategy !== 'JDBC') issues.push(`${route.systemName}: in-place masking requires the portable JDBC loader`);
+    const generatedFields = fieldRules.filter((rule) => rule.sliceId === application.id && rule.executionAction === 'GENERATE');
+    if (generatedFields.length) {
+      issues.push(`${route.systemName}: in-place masking cannot generate ${generatedFields.length} configured field${generatedFields.length === 1 ? '' : 's'}; change each GENERATE action to MASK or PASSTHROUGH, or choose a separate target`);
+    }
+    if (route.targetTableMappings.length !== application.tables.length
+      || route.targetTableMappings.some((mapping) => !samePhysicalIdentifier(mapping.sourceTable, mapping.targetTable))
+      || application.tables.some((table) => route.targetTableMappings.filter((mapping) => samePhysicalIdentifier(mapping.sourceTable, table)).length !== 1)) {
+      issues.push(`${route.systemName}: in-place masking requires every source table to remain mapped to itself`);
+    }
+    if (!route.confirmInPlaceSubsetDelete) issues.push(`${route.systemName}: confirm that subset rows outside the selected scope may be permanently deleted in place`);
+  } else if (route.targetDataSourceId && !['TARGET', 'BOTH'].includes(String(selectedTarget?.role || '').toUpperCase())) {
+    issues.push(`${route.systemName}: choose a target-capable database connection (TARGET or BOTH)`);
+  }
   if (route.targetTableMappings.some((mapping) => !mapping.targetTable.trim())) issues.push(`${route.systemName}: complete every physical table mapping`);
-  route.targetTableMappings.filter((mapping) => mapping.targetTable.trim()).forEach((mapping) => {
+  if (!inPlace) route.targetTableMappings.filter((mapping) => mapping.targetTable.trim()).forEach((mapping) => {
     const coverage = coverageByTable.get(columnMappingCoverageKey(application.id, mapping.sourceTable));
     if (!coverage?.configured) return;
     if (coverage.loading) {
@@ -3871,7 +4116,9 @@ function ReceiverReadiness({
     return <Group gap="xs"><Badge size="xs" color={readiness.ready ? 'green' : 'red'} variant="light">{readiness.ready ? 'LOADER READY' : 'NOT READY'}</Badge><Text size="xs" c="dimmed">{readiness.label}</Text></Group>;
   }
   const issues = [
-    ...(operationMode === 'SYNTHETIC' ? [] : [`${targetTypeLabel(targetType)} currently requires Synthetic generation`]),
+    ...(supportsNonDatabaseOutput(operationMode, targetType) ? [] : [targetType === 'HTTP_API'
+      ? `${targetTypeLabel(targetType)} currently requires Synthetic generation`
+      : `${targetTypeLabel(targetType)} requires Synthetic generation or Subset and mask`]),
     ...outputConfigurationIssues(route.systemName, targetType, route.outputConfiguration, application.tables.length)
   ];
   return (

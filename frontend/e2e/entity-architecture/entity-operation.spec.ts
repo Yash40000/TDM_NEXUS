@@ -6,6 +6,10 @@ test('plan and provision keeps searchable route controls usable across wide and 
   const compiledDatasetsGate = new Promise<void>((resolve) => { releaseCompiledDatasets = () => resolve(); });
   let compiledDatasetsFulfilled = false;
   let driftRequestCount = 0;
+  const fixtureColumns: Record<string, string[]> = {
+    customers: ['customer_id'], accounts: ['account_id', 'customer_id'], loans: ['loan_id', 'customer_id'],
+    cards: ['card_id', 'customer_id'], card_transactions: ['transaction_id', 'card_id']
+  };
 
   await page.route('**/api/**', (route) => {
     const url = new URL(route.request().url());
@@ -97,7 +101,11 @@ test('plan and provision keeps searchable route controls usable across wide and 
               enabled: true
             }
           ],
-          fieldRules: [],
+          fieldRules: Object.entries(fixtureColumns).flatMap(([table, columns]) => columns.map((column) => ({
+            sliceId: ['cards', 'card_transactions'].includes(table) ? 'card-servicing' : 'banking-core',
+            table, column, executionAction: 'GENERATE', generator: 'SEQUENCE',
+            generatorParam1: '1', generatorParam2: '0'
+          }))),
           tablePlans: [],
           layout: { nodes: {}, groups: {} },
           expandedTableIds: [],
@@ -201,6 +209,13 @@ test('plan and provision keeps searchable route controls usable across wide and 
 
     if (url.pathname === '/api/datasources/103/schemas') {
       return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([{ schema: 'CARD_BANKING_TGT' }]) });
+    }
+
+    if (/^\/api\/datasources\/(2|3|102|103)\/tables\/[^/]+\/columns$/.test(url.pathname)) {
+      const table = url.pathname.split('/')[5];
+      return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(
+        (fixtureColumns[table] || []).map((column) => ({ column, type: 'BIGINT', nullable: false }))
+      ) });
     }
 
     if (url.pathname === '/api/business-entities/13/execution-plans' && route.request().method() === 'POST') {
@@ -324,12 +339,9 @@ test('plan and provision keeps searchable route controls usable across wide and 
   const syntheticOperationValue = syntheticOperationTrigger.locator('.architecture-search-choice-value');
   await expect(syntheticOperationValue).toHaveText('Synthetic generation');
   expect(await syntheticOperationValue.evaluate((element) => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
-  const operationGuardrail = page.locator('.entity-plan-guardrails').filter({ hasText: 'Synthetic generation:' });
-  await expect(operationGuardrail).toContainText('Synthetic generation:');
-  await expect(operationGuardrail).toContainText('source values are not used for generated fields');
+  await expect(page.getByText('GENERATE fields use their configured generators; source values are not used for generated fields.', { exact: true })).toBeVisible();
   await expect(page.getByRole('textbox', { name: 'Exact rows per generated table' })).toHaveValue('1,000');
-  await expect(page.getByText('Source-independent exact generation')).toBeVisible();
-  await expect(page.getByText('SOURCE BASELINE NOT REQUIRED')).toBeVisible();
+  await expect(page.getByText(/Source baseline not required for generation/)).toBeVisible();
   await expect(page.getByText('Retail Banking Core · BASELINE v1')).toHaveCount(0);
   await expect(page.getByText('Card Servicing · BASELINE v1')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Capture missing baselines' })).toHaveCount(0);
@@ -341,6 +353,8 @@ test('plan and provision keeps searchable route controls usable across wide and 
   const subsetDialog = page.getByRole('dialog', { name: 'Choose delivery operation' });
   await subsetDialog.getByPlaceholder('Search mask, generate, extract, or passthrough').fill('subset');
   await subsetDialog.getByRole('option', { name: /Subset and mask/ }).click();
+  await expect(page.getByText('Source schema checks', { exact: true }).locator('..')).toContainText('Ready');
+  await page.getByText('Source schema checks', { exact: true }).click();
   await expect(page.getByText('Retail Banking Core · BASELINE v1')).toBeVisible();
   await expect(page.getByText('Card Servicing · BASELINE v1')).toBeVisible();
   await expect.poll(() => driftRequestCount).toBe(2);
@@ -349,7 +363,7 @@ test('plan and provision keeps searchable route controls usable across wide and 
   const restoreSyntheticDialog = page.getByRole('dialog', { name: 'Choose delivery operation' });
   await restoreSyntheticDialog.getByPlaceholder('Search mask, generate, extract, or passthrough').fill('synt');
   await restoreSyntheticDialog.getByRole('option', { name: /Synthetic generation/ }).click();
-  await expect(page.getByText('SOURCE BASELINE NOT REQUIRED')).toBeVisible();
+  await expect(page.getByText(/Source baseline not required for generation/)).toBeVisible();
 
   const firstRoute = page.locator('.entity-route-card').filter({ hasText: 'Retail Banking Core' });
   await expect(firstRoute).toBeVisible();
@@ -398,6 +412,17 @@ test('plan and provision keeps searchable route controls usable across wide and 
   await oracleRoute.getByRole('button', { name: 'Choose schema' }).click();
   await page.getByRole('dialog', { name: 'Choose target schema' }).getByRole('button', { name: 'CARD_BANKING_TGT' }).click();
 
+  for (const [card, tables] of [[firstRoute, ['customers', 'accounts', 'loans']], [oracleRoute, ['cards', 'card_transactions']]] as const) {
+    await card.getByText(`Physical table mappings (${tables.length})`, { exact: true }).click();
+    for (const table of tables) {
+      const mapping = card.locator('.entity-route-table-mapping').filter({ has: page.getByRole('textbox', { name: `Target table for ${table}`, exact: true }) });
+      await mapping.getByRole('button', { name: 'Map columns', exact: true }).click();
+      const mapper = page.getByRole('dialog', { name: new RegExp(`Map columns.*${table}`) });
+      await expect(mapper.getByRole('button', { name: 'Save column mappings' })).toBeEnabled();
+      await mapper.getByRole('button', { name: 'Save column mappings' }).click();
+    }
+  }
+  await expect(page.getByRole('button', { name: 'Build execution plan' })).toBeEnabled();
   await page.getByRole('button', { name: 'Build execution plan' }).click();
   await expect(page.getByText('Review frozen execution plan')).toBeVisible();
   await page.getByRole('button', { name: 'Continue to approval' }).click();

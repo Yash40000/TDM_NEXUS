@@ -13,6 +13,7 @@ export type ArchitectureSearchChoiceOption = {
 
 type Props = {
   label: string;
+  description?: string;
   value: string | null;
   options: ArchitectureSearchChoiceOption[];
   onChange: (value: string | null) => void;
@@ -23,10 +24,12 @@ type Props = {
   disabled?: boolean;
   clearable?: boolean;
   className?: string;
+  hideLabel?: boolean;
 };
 
 export function ArchitectureSearchChoice({
   label,
+  description,
   value,
   options,
   onChange,
@@ -36,7 +39,8 @@ export function ArchitectureSearchChoice({
   emptyMessage = 'No matching choices.',
   disabled,
   clearable,
-  className
+  className,
+  hideLabel
 }: Props) {
   const [opened, setOpened] = useState(false);
   const [search, setSearch] = useState('');
@@ -55,7 +59,10 @@ export function ArchitectureSearchChoice({
 
   return (
     <div className={['architecture-search-choice', className].filter(Boolean).join(' ')}>
-      <Text component="span" className="architecture-search-choice-label">{label}</Text>
+      {!hideLabel ? <>
+        <Text component="span" className="architecture-search-choice-label">{label}</Text>
+        {description ? <Text component="span" className="architecture-search-choice-description">{description}</Text> : null}
+      </> : null}
       <Button
         type="button"
         variant="default"
@@ -72,7 +79,14 @@ export function ArchitectureSearchChoice({
         </span>
       </Button>
 
-      <Modal opened={opened} onClose={() => setOpened(false)} title={modalTitle} size="lg" centered>
+      <Modal
+        opened={opened}
+        onClose={() => setOpened(false)}
+        title={modalTitle}
+        closeButtonProps={{ 'aria-label': `Close ${modalTitle}` }}
+        size="lg"
+        centered
+      >
         <Stack gap="md">
           <TextInput
             leftSection={<IconSearch size={16} />}

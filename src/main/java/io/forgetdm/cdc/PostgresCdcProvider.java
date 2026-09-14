@@ -29,8 +29,9 @@ import java.util.concurrent.TimeUnit;
  * Uses a logical replication slot with the built-in {@code test_decoding} output plugin
  * (present on every stock Postgres, so no server-side extension is required). Each poll
  * resumes from the last confirmed LSN, decodes only the WAL records written since then,
- * and flushes the new LSN back so the server can advance the slot and reclaim WAL. No
- * table is re-read — only rows actually changed are emitted.
+ * returns a complete-commit boundary. The stream is acknowledged only after the caller
+ * durably commits its buffer/checkpoint; failed persistence leaves WAL retained. No table
+ * is re-read — only rows actually changed are emitted.
  */
 @Component
 public class PostgresCdcProvider implements CdcProvider {
@@ -164,28 +165,42 @@ public class PostgresCdcProvider implements CdcProvider {
         String slot = capture.getSlotName();
         Map<String, List<String>> pkCache = new LinkedHashMap<>();
         List<DecodedChange> out = new ArrayList<>();
-        String confirmed = capture.getConfirmedLsn();
+        List<DecodedChange> transaction = new ArrayList<>();
         boolean reachedEnd = false;
+        Connection repl = null;
+        PGReplicationStream stream = null;
 
-        try (Connection repl = openReplication(ds)) {
+        try {
+            LogSequenceNumber start = parseLsn(capture.getConfirmedLsn());
+            if (start == null) {
+                throw ApiException.bad("The stored PostgreSQL CDC checkpoint is missing or invalid; polling cannot safely resume");
+            }
+            validateResumePoint(ds, capture, start);
+            repl = openReplication(ds);
             PGConnection pg = repl.unwrap(PGConnection.class);
             var builder = pg.getReplicationAPI().replicationStream().logical()
                     .withSlotName(slot)
                     .withSlotOption("include-xids", true)
                     .withSlotOption("skip-empty-xacts", true)
+                    .withAutomaticFlush(false)
                     .withStatusInterval(10, TimeUnit.SECONDS);
-            LogSequenceNumber start = parseLsn(capture.getConfirmedLsn());
-            if (start != null) builder = builder.withStartPosition(start);
+            builder = builder.withStartPosition(start);
 
-            PGReplicationStream stream = builder.start();
+            stream = builder.start();
             long deadline = System.currentTimeMillis() + Math.max(250, budgetMillis);
-            LogSequenceNumber last = start;
+            LogSequenceNumber committed = start;
             Long curXid = null;
+            long ordinal = 0;
+            long transactionStarted = 0;
+            long transactionBytes = 0;
 
             boolean inTransaction = false;
             boolean stopAfterCommit = false;
             while ((!stopAfterCommit && out.size() < maxChanges && System.currentTimeMillis() < deadline)
                     || inTransaction) {
+                if (inTransaction && monotonicMillis() - transactionStarted > maximumTransactionMillis()) {
+                    throw ApiException.bad("PostgreSQL CDC transaction exceeded the 60-second capture safety window; checkpoint retained. Use a bounded transaction or a qualified streaming adapter.");
+                }
                 ByteBuffer buf = stream.readPending();
                 if (buf == null) {
                     reachedEnd = true;
@@ -194,51 +209,143 @@ public class PostgresCdcProvider implements CdcProvider {
                     continue;
                 }
                 reachedEnd = false;
+                transactionBytes = Math.addExact(transactionBytes, buf.remaining());
+                if (transactionBytes > maximumTransactionBytes()) {
+                    throw ApiException.bad("PostgreSQL CDC transaction exceeded the 16 MiB capture safety limit; checkpoint retained. Use a bounded transaction or a qualified streaming adapter.");
+                }
                 String line = decode(buf);
                 LogSequenceNumber lsn = stream.getLastReceiveLSN();
-                last = lsn;
-
-                if (line.startsWith("BEGIN")) { curXid = tailLong(line); inTransaction = true; continue; }
+                if (line.startsWith("BEGIN")) {
+                    if (inTransaction) throw ApiException.bad("Nested PostgreSQL CDC transaction envelope; checkpoint retained");
+                    curXid = tailLong(line);
+                    if (curXid == null) throw ApiException.bad("PostgreSQL CDC transaction has no valid identity; checkpoint retained");
+                    inTransaction = true;
+                    transactionStarted = monotonicMillis();
+                    transactionBytes = buf.remaining();
+                    ordinal = 0;
+                    transaction.clear();
+                    continue;
+                }
                 if (line.startsWith("COMMIT")) {
+                    if (!inTransaction || !java.util.Objects.equals(curXid, tailLong(line)) || lsn == null) {
+                        throw ApiException.bad("Incomplete PostgreSQL CDC transaction envelope; checkpoint retained");
+                    }
+                    // Servers may replay a previously acknowledged transaction after reconnect.
+                    // Its complete commit boundary, not row values, proves it is already durable.
+                    if (start == null || lsn.compareTo(start) > 0) out.addAll(transaction);
+                    if (committed == null || lsn.compareTo(committed) > 0) committed = lsn;
+                    transaction.clear();
+                    transactionBytes = 0;
                     curXid = null;
                     inTransaction = false;
-                    if (stopAfterCommit || out.size() >= maxChanges || System.currentTimeMillis() >= deadline) break;
+                    stopAfterCommit = out.size() >= maxChanges || System.currentTimeMillis() >= deadline;
+                    if (stopAfterCommit) break;
                     continue;
                 }
 
                 DecodedChange ch = parseChangeLine(line);
-                if (ch == null) continue;
+                if (ch == null) {
+                    if (line.startsWith("table ")) {
+                        throw ApiException.bad("Unsupported PostgreSQL CDC row operation or encoding; checkpoint retained for review");
+                    }
+                    continue;
+                }
+                if (!inTransaction || curXid == null || lsn == null) {
+                    throw ApiException.bad("PostgreSQL CDC row is outside a complete transaction envelope; checkpoint retained");
+                }
                 ch.lsn = lsn == null ? null : lsn.asString();
                 ch.xid = curXid;
+                ch.eventKey = lsn.asString() + ":" + curXid + ":" + (++ordinal);
+                if (ch.values.isEmpty()) throw ApiException.bad("PostgreSQL CDC row has no decodable values; checkpoint retained for review");
                 attachPk(ch, pkCache, ds);
-                out.add(ch);
-                if (out.size() >= maxChanges || System.currentTimeMillis() >= deadline) stopAfterCommit = true;
+                if (!ch.oldKey.isEmpty()) {
+                    if (ch.pk.isEmpty()) throw ApiException.bad("Cannot validate the old/new PostgreSQL CDC key. Restore primary-key metadata visibility before retrying; checkpoint retained.");
+                    for (Map.Entry<String, String> key : ch.pk.entrySet()) {
+                        if (!ch.oldKey.containsKey(key.getKey()) || !java.util.Objects.equals(ch.oldKey.get(key.getKey()), key.getValue())) {
+                            throw ApiException.bad("Primary-key-changing PostgreSQL CDC updates are not supported by this replay path. Use a new consistent baseline or a key-change-capable adapter; checkpoint retained.");
+                        }
+                    }
+                }
+                transaction.add(ch);
+                if (transaction.size() > maximumTransactionChanges()) {
+                    throw ApiException.bad("PostgreSQL CDC transaction exceeded the 100,000-event safety limit; checkpoint retained. Use a bounded transaction or a qualified streaming adapter.");
+                }
+                if (out.size() + transaction.size() >= maxChanges || System.currentTimeMillis() >= deadline) stopAfterCommit = true;
             }
 
-            // Confirm/flush so the server advances the slot and reclaims WAL.
-            if (last != null) {
-                stream.setAppliedLSN(last);
-                stream.setFlushedLSN(last);
-                stream.forceUpdateStatus();
-                confirmed = last.asString();
-            }
-            stream.close();
+            if (inTransaction) throw ApiException.bad("PostgreSQL CDC transaction was not complete; checkpoint retained");
+            PGReplicationStream ownedStream = stream;
+            Connection ownedConnection = repl;
+            LogSequenceNumber durableBoundary = committed;
+            return new PollResult(out, committed == null ? capture.getConfirmedLsn() : committed.asString(), reachedEnd,
+                    () -> acknowledge(ownedStream, durableBoundary),
+                    () -> closePollResources(ownedStream, ownedConnection));
         } catch (ApiException e) {
+            closeAfterFailure(stream, repl, e);
             throw e;
         } catch (Exception e) {
+            closeAfterFailure(stream, repl, e);
             throw ApiException.bad("CDC poll failed for slot '" + slot + "': " + rootMessage(e));
         }
-        return new PollResult(out, confirmed, reachedEnd);
+    }
+
+    // Hard limits are fail-closed: an oversized/incomplete envelope is never partly committed or acknowledged.
+    int maximumTransactionChanges() { return 100_000; }
+    long maximumTransactionBytes() { return 16L * 1024 * 1024; }
+    long maximumTransactionMillis() { return 60_000; }
+    long monotonicMillis() { return System.nanoTime() / 1_000_000; }
+
+    private void validateResumePoint(DataSourceEntity ds, CdcCaptureEntity capture, LogSequenceNumber durable) throws Exception {
+        // START_REPLICATION begins at max(requested, server-confirmed). A previously premature
+        // acknowledgement must not silently conceal a gap in the application buffer on upgrade.
+        try (Connection connection = openNormal(ds); PreparedStatement query = connection.prepareStatement(
+                "SELECT plugin, database = current_database(), confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = ?")) {
+            query.setString(1, capture.getSlotName());
+            try (ResultSet rows = query.executeQuery()) {
+                if (!rows.next()) throw ApiException.bad("PostgreSQL CDC slot is missing; establish a new consistent baseline before resuming capture");
+                if (!"test_decoding".equals(rows.getString(1)) || !rows.getBoolean(2)) {
+                    throw ApiException.bad("PostgreSQL CDC slot plugin/database differs from this capture; checkpoint retained for review");
+                }
+                LogSequenceNumber source = parseLsn(rows.getString(3));
+                if (source == null || source.compareTo(durable) > 0) {
+                    throw ApiException.bad("PostgreSQL CDC source acknowledgement is ahead of or incompatible with the durable buffer checkpoint. History may be missing; establish a new consistent baseline instead of silently skipping changes.");
+                }
+            }
+        }
+    }
+
+    private static void acknowledge(PGReplicationStream stream, LogSequenceNumber committed) {
+        if (committed == null) return;
+        try {
+            stream.setAppliedLSN(committed);
+            stream.setFlushedLSN(committed);
+            stream.forceUpdateStatus();
+        } catch (Exception e) {
+            throw ApiException.bad("CDC changes are durable, but PostgreSQL acknowledgement failed; retry from the stored checkpoint");
+        }
+    }
+
+    private static void closePollResources(PGReplicationStream stream, Connection connection) {
+        Exception failure = null;
+        try { if (stream != null) stream.close(); } catch (Exception e) { failure = e; }
+        try { if (connection != null) connection.close(); } catch (Exception e) {
+            if (failure == null) failure = e; else failure.addSuppressed(e);
+        }
+        if (failure != null) throw ApiException.bad("Could not close PostgreSQL CDC poll resources");
+    }
+
+    private static void closeAfterFailure(PGReplicationStream stream, Connection connection, Exception original) {
+        try { closePollResources(stream, connection); } catch (RuntimeException closeFailure) { original.addSuppressed(closeFailure); }
     }
 
     // ------------------------------------------------------------------ connections
 
-    private Connection openNormal(DataSourceEntity ds) throws Exception {
+    Connection openNormal(DataSourceEntity ds) throws Exception {
         Properties p = credentials(ds);
         return DriverManager.getConnection(ds.getJdbcUrl(), p);
     }
 
-    private Connection openReplication(DataSourceEntity ds) throws Exception {
+    Connection openReplication(DataSourceEntity ds) throws Exception {
         Properties p = credentials(ds);
         PGProperty.REPLICATION.set(p, "database");
         PGProperty.ASSUME_MIN_SERVER_VERSION.set(p, "9.4");
@@ -329,14 +436,32 @@ public class PostgresCdcProvider implements CdcProvider {
         if (ch.op == null) return null;
 
         // FULL replica identity splits old-key / new-tuple.
-        int nt = body.indexOf("new-tuple:");
+        int nt = "U".equals(ch.op) ? tupleMarkerIndex(body, "new-tuple:") : -1;
         if (nt >= 0) {
+            String before = body.substring(0, nt).trim();
+            if (before.startsWith("old-key:")) ch.oldKey = parseTuples(before.substring("old-key:".length()).trim());
             body = body.substring(nt + "new-tuple:".length()).trim();
         } else if (body.startsWith("old-key:")) {
             body = body.substring("old-key:".length()).trim();
         }
         ch.values = parseTuples(body);
         return ch;
+    }
+
+    /** Envelope tokens inside quoted user values are data, never decoding instructions. */
+    private static int tupleMarkerIndex(String text, String marker) {
+        char quote = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (quote != 0) {
+                if (ch == quote) {
+                    if (i + 1 < text.length() && text.charAt(i + 1) == quote) i++;
+                    else quote = 0;
+                }
+            } else if (ch == '\'' || ch == '"') quote = ch;
+            else if ((i == 0 || Character.isWhitespace(text.charAt(i - 1))) && text.startsWith(marker, i)) return i;
+        }
+        return -1;
     }
 
     /** Split "schema.table" honoring double-quoted identifiers. */
@@ -426,10 +551,7 @@ public class PostgresCdcProvider implements CdcProvider {
     // ------------------------------------------------------------------ small helpers
 
     private static String decode(ByteBuffer buf) {
-        int offset = buf.arrayOffset();
-        byte[] source = buf.array();
-        int length = source.length - offset;
-        return new String(source, offset, length, StandardCharsets.UTF_8);
+        return StandardCharsets.UTF_8.decode(buf.asReadOnlyBuffer()).toString();
     }
 
     private static LogSequenceNumber parseLsn(String s) {

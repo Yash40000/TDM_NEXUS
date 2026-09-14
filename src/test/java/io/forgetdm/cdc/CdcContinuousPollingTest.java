@@ -96,10 +96,10 @@ class CdcContinuousPollingTest {
         when(repository.findByDataSourceId(7L)).thenReturn(java.util.Optional.of(capture));
         when(changes.countByDataSourceId(7L)).thenReturn(9L);
         when(provider.supports(source)).thenReturn(true);
-        when(provider.mechanism()).thenReturn("PostgreSQL logical replication");
+        when(provider.mechanism(source)).thenReturn("PostgreSQL logical replication");
         when(provider.lagUnit()).thenReturn("bytes");
-        when(provider.currentLogPosition(source)).thenReturn("0/180");
-        when(provider.lag(source, "0/100")).thenReturn(128L);
+        when(provider.currentLogPosition(source, capture)).thenReturn("0/180");
+        when(provider.lag(source, capture, "0/100")).thenReturn(128L);
 
         CdcService.Status status = service(repository, changes, dataSources, List.of(provider), ownership)
                 .status(7L);

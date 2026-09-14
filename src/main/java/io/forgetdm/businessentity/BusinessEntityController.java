@@ -2,6 +2,7 @@ package io.forgetdm.businessentity;
 
 import jakarta.transaction.Transactional;
 import org.springframework.http.CacheControl;
+import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -11,6 +12,7 @@ import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBo
 
 import java.util.List;
 import java.util.Map;
+import java.nio.charset.StandardCharsets;
 
 @RestController
 @RequestMapping("/api/business-entities")
@@ -403,7 +405,9 @@ public class BusinessEntityController {
                 .cacheControl(CacheControl.noStore())
                 .header("X-Content-Type-Options", "nosniff")
                 .header(HttpHeaders.CONTENT_DISPOSITION,
-                        "attachment; filename=\"" + file.filename().replace("\"", "") + "\"")
+                        ContentDisposition.attachment()
+                                .filename(file.filename(), StandardCharsets.UTF_8)
+                                .build().toString())
                 .contentLength(file.sizeBytes())
                 .contentType(MediaType.parseMediaType(file.contentType()))
                 .body(body);

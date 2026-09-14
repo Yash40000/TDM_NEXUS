@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ActionIcon, Alert, Badge, Group, Text, Tooltip } from '@mantine/core';
+import { ActionIcon, Alert, Badge, Button, Group, Modal, ScrollArea, Stack, Text, TextInput, Tooltip, UnstyledButton } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import {
   IconAlertTriangle,
@@ -14,6 +14,7 @@ import {
   IconFocusCentered,
   IconLayoutGrid,
   IconListDetails,
+  IconSearch,
   IconShieldSearch,
   IconTable,
   IconTrash,
@@ -26,7 +27,6 @@ import {
   BackgroundVariant,
   ConnectionMode,
   ConnectionLineType,
-  Controls,
   Handle,
   MarkerType,
   MiniMap,
@@ -59,8 +59,9 @@ type Props = {
   expandedTableIds: string[];
   entityName?: string | null;
   readOnly: boolean;
+  focusRequest?: { applicationId: string; sequence: number } | null;
   onCrossLinksChange: (links: CrossDatabaseLink[]) => void;
-  onRemoveTable: (applicationId: string, table: string) => void;
+  onRemoveTables: (tables: Array<{ applicationId: string; table: string }>) => void;
   onOpenFields: (applicationId: string, table: string) => void;
   onOpenPlan: (applicationId: string, table: string) => void;
   onTablePlansChange: (plans: EntityTablePlan[]) => void;
@@ -109,10 +110,12 @@ type ApplicationDragState = {
 };
 
 const TABLE_WIDTH = 330;
+const TABLE_HEADER_HEIGHT = 78;
 const APP_GAP = 96;
 const LEVEL_GAP = 92;
 const ROW_GAP = 34;
 const DEFAULT_ZOOM = 0.82;
+const MIN_ZOOM = 0.08;
 const nodeTypes = { architecture: ArchitectureObjectNode };
 const defaultEdgeOptions = {
   type: 'default',
@@ -133,8 +136,9 @@ export function ArchitectureCanvas({
   expandedTableIds,
   entityName,
   readOnly,
+  focusRequest,
   onCrossLinksChange,
-  onRemoveTable,
+  onRemoveTables,
   onOpenFields,
   onOpenPlan,
   onTablePlansChange,
@@ -145,10 +149,18 @@ export function ArchitectureCanvas({
   const positionOverrides = useMemo(() => ({ ...(layout.nodes || {}), ...(layout.groups || {}) }), [layout]);
   const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
   const flowRef = useRef<ReactFlowInstance<ArchitectureFlowNode, Edge> | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  // Start empty so restored applications enter the same pending-reveal lifecycle
+  // as newly added ones. Discovery can materially reshape an initially provisional
+  // layout, so keep them pending until their graph metadata has settled and refit.
+  const knownStructureIdsRef = useRef(new Set<string>());
+  const pendingRevealIdsRef = useRef(new Set<string>());
   const applicationDragRef = useRef<ApplicationDragState | null>(null);
   const [zoom, setZoom] = useState(DEFAULT_ZOOM);
   const [expandedWorkspace, setExpandedWorkspace] = useState(false);
   const [showSteps, setShowSteps] = useState(false);
+  const [navigatorOpened, setNavigatorOpened] = useState(false);
+  const [navigatorSearch, setNavigatorSearch] = useState('');
 
   const tableRefs = useMemo(() => applications.flatMap((application) => application.tables.map((table) => ({
     id: tableNodeId(application.id, table), application, table
@@ -179,13 +191,14 @@ export function ArchitectureCanvas({
   }, [expandedTableIds, onExpandedTableIdsChange]);
 
   const persistPositions = useCallback((next: PositionMap | ((current: PositionMap) => PositionMap)) => {
+    if (readOnly) return;
     const merged = { ...(layout.nodes || {}), ...(layout.groups || {}) };
     const resolved = typeof next === 'function' ? next(merged) : next;
     onLayoutChange({
       nodes: Object.fromEntries(Object.entries(resolved).filter(([id]) => !id.startsWith('app:'))),
       groups: Object.fromEntries(Object.entries(resolved).filter(([id]) => id.startsWith('app:')))
     });
-  }, [layout, onLayoutChange]);
+  }, [layout, onLayoutChange, readOnly]);
 
   const updateTraversal = useCallback((sliceId: string, table: string, direction: 'parents' | 'children', enabled: boolean) => {
     const existing = tablePlans.find((plan) => plan.sliceId === sliceId && normalize(plan.table) === normalize(table));
@@ -196,8 +209,11 @@ export function ArchitectureCanvas({
     ]);
   }, [onTablePlansChange, tablePlans]);
 
-  const modelNodes = useMemo<ArchitectureFlowNode[]>(() => baseModel.nodes.map((node) => {
-    const override = positionOverrides[node.id];
+  const positionedModelNodes = useMemo(
+    () => resolveApplicationPositions(baseModel.nodes, positionOverrides),
+    [baseModel.nodes, positionOverrides]
+  );
+  const modelNodes = useMemo<ArchitectureFlowNode[]>(() => positionedModelNodes.map((node) => {
     const focus = !focusNodeId || node.data.kind !== 'TABLE'
       ? null
       : node.id === focusNodeId ? 'selected'
@@ -206,14 +222,14 @@ export function ArchitectureCanvas({
             : traced?.all.has(node.id) ? 'related' : 'dim';
     return {
       ...node,
-      position: override || node.position,
+      draggable: !readOnly && node.draggable !== false,
       className: `${node.className || ''}${focus ? ` is-${focus}` : ''}`,
       data: {
         ...node.data,
         focus,
         onToggle: node.data.kind === 'TABLE' ? () => toggleTable(node.id) : undefined,
         onRemove: !readOnly && node.data.kind === 'TABLE' && node.data.applicationId && node.data.table
-          ? () => onRemoveTable(node.data.applicationId as string, node.data.table as string) : undefined,
+          ? () => onRemoveTables([{ applicationId: node.data.applicationId as string, table: node.data.table as string }]) : undefined,
         onOpenFields: node.data.kind === 'TABLE' && node.data.applicationId && node.data.table
           ? () => onOpenFields(node.data.applicationId as string, node.data.table as string) : undefined,
         onOpenPlan: node.data.kind === 'TABLE' && node.data.applicationId && node.data.table
@@ -223,7 +239,7 @@ export function ArchitectureCanvas({
         readOnly
       }
     };
-  }), [baseModel.nodes, focusNodeId, onOpenFields, onOpenPlan, onRemoveTable, positionOverrides, readOnly, toggleTable, traced, updateTraversal]);
+  }), [focusNodeId, onOpenFields, onOpenPlan, onRemoveTables, positionedModelNodes, readOnly, toggleTable, traced, updateTraversal]);
   const modelEdges = useMemo<Edge[]>(() => baseModel.edges.map((edge) => ({
     ...edge,
     className: `${edge.className || ''}${focusNodeId && traced && !(traced.all.has(edge.source) && traced.all.has(edge.target)) ? ' is-dim' : ''}`
@@ -236,8 +252,6 @@ export function ArchitectureCanvas({
   const edgeModelVersion = useMemo(() => JSON.stringify(modelEdges), [modelEdges]);
   const modelNodesRef = useRef(modelNodes);
   const modelEdgesRef = useRef(modelEdges);
-  modelNodesRef.current = modelNodes;
-  modelEdgesRef.current = modelEdges;
 
   const [nodes, setNodes, onNodesChange] = useNodesState<ArchitectureFlowNode>(modelNodes);
   const [edges, setEdges, onEdgesChange] = useEdgesState<Edge>(modelEdges);
@@ -249,6 +263,19 @@ export function ArchitectureCanvas({
     [applications, crossLinks, selectedRelationship]
   );
   const steps = useMemo(() => traversalSteps(baseModel.edges, nodes), [baseModel.edges, nodes]);
+  const navigationResults = useMemo(() => {
+    const terms = navigatorSearch.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+    return modelNodes.filter((node) => {
+      if (node.data.kind === 'ENTITY') return false;
+      const application = applications.find((item) => item.id === node.data.applicationId);
+      const searchable = [node.data.title, node.data.table, application?.label, application?.dataSourceName, application?.schema].join(' ').toLocaleLowerCase();
+      return terms.every((term) => searchable.includes(term));
+    });
+  }, [applications, modelNodes, navigatorSearch]);
+  useEffect(() => {
+    modelNodesRef.current = modelNodes;
+    modelEdgesRef.current = modelEdges;
+  }, [modelEdges, modelNodes]);
   useEffect(() => {
     setNodes((current) => reconcileModelNodes(current, modelNodesRef.current));
   }, [nodeModelVersion, setNodes]);
@@ -262,10 +289,89 @@ export function ArchitectureCanvas({
     return () => { document.body.style.overflow = previous; };
   }, [expandedWorkspace]);
 
+  const fitVisibleCanvas = useCallback((targetNodes: ArchitectureFlowNode[], duration = 240) => {
+    const instance = flowRef.current;
+    const viewport = viewportRef.current;
+    if (!instance || !viewport || !targetNodes.length) return false;
+    const bounds = canvasNodeBounds(targetNodes);
+    if (!bounds) return false;
+    const padding = 34;
+    const availableWidth = Math.max(1, viewport.clientWidth - padding * 2);
+    const availableHeight = Math.max(1, viewport.clientHeight - padding * 2);
+    const zoom = Math.max(MIN_ZOOM, Math.min(DEFAULT_ZOOM, availableWidth / bounds.width, availableHeight / bounds.height));
+    viewport.scrollTo({ left: 0, top: 0, behavior: 'auto' });
+    void instance.setViewport({
+      x: padding - bounds.left * zoom,
+      y: padding - bounds.top * zoom,
+      zoom
+    }, { duration });
+    return true;
+  }, []);
+
+  const fitArchitecture = useCallback((duration = 240) => {
+    fitVisibleCanvas(modelNodesRef.current, duration);
+  }, [fitVisibleCanvas]);
+
+  useEffect(() => {
+    if (!focusRequest) return;
+    const applicationNodes = modelNodesRef.current.filter((node) => node.data.applicationId === focusRequest.applicationId);
+    setFocusNodeId(null);
+    setNodes((current) => current.map((node) => node.selected ? { ...node, selected: false } : node));
+    fitVisibleCanvas(applicationNodes);
+  }, [fitVisibleCanvas, focusRequest, setNodes]);
+
+  const locateNode = (node: ArchitectureFlowNode) => {
+    const isTable = node.data.kind === 'TABLE';
+    const targets = modelNodesRef.current.filter((candidate) => isTable
+      ? candidate.id === node.id
+      : candidate.data.applicationId === node.data.applicationId);
+    setFocusNodeId(isTable ? node.id : null);
+    setNodes((current) => current.map((candidate) => ({ ...candidate, selected: isTable && candidate.id === node.id })));
+    setEdges((current) => current.map((edge) => edge.selected ? { ...edge, selected: false } : edge));
+    fitVisibleCanvas(targets);
+    setNavigatorOpened(false);
+  };
+
+  const applicationStructureVersion = useMemo(
+    () => canvasStructureIds(applications).join('|'),
+    [applications]
+  );
+  useEffect(() => {
+    const currentIds = new Set(canvasStructureIds(applications));
+    const addedIds = [...currentIds].filter((id) => !knownStructureIdsRef.current.has(id));
+    knownStructureIdsRef.current = currentIds;
+    addedIds.forEach((id) => pendingRevealIdsRef.current.add(id));
+    pendingRevealIdsRef.current.forEach((id) => {
+      if (!currentIds.has(id)) pendingRevealIdsRef.current.delete(id);
+    });
+    const pendingIds = [...pendingRevealIdsRef.current];
+    if (!pendingIds.length) return;
+    const pendingApplications = applications.filter((application) =>
+      canvasStructureIds([application]).some((id) => pendingRevealIdsRef.current.has(id))
+    );
+    const waitingForGraph = pendingApplications.some((application) => application.graphLoading);
+
+    let animationFrame = 0;
+    let attempts = 0;
+    const revealAddedApplications = () => {
+      attempts += 1;
+      const allNodes = modelNodesRef.current;
+      if (flowRef.current && viewportRef.current && allNodes.some((node) => pendingIds.includes(node.id))) {
+        fitVisibleCanvas(allNodes, 320);
+        if (!waitingForGraph) pendingIds.forEach((id) => pendingRevealIdsRef.current.delete(id));
+        return;
+      }
+      if (attempts < 12) animationFrame = requestAnimationFrame(revealAddedApplications);
+    };
+    animationFrame = requestAnimationFrame(revealAddedApplications);
+    return () => cancelAnimationFrame(animationFrame);
+  }, [applicationStructureVersion, applications, fitVisibleCanvas]);
+
   const autoLayout = () => {
+    if (readOnly) return;
     persistPositions({});
     setNodes(modelNodesRef.current.map((node) => ({ ...node, position: baseModel.nodes.find((candidate) => candidate.id === node.id)?.position || node.position })));
-    requestAnimationFrame(() => flowRef.current?.fitView({ padding: 0.12, duration: 320 }));
+    requestAnimationFrame(() => fitArchitecture(320));
   };
   const removeSelectedLink = useCallback(() => {
     if (readOnly) return;
@@ -279,9 +385,9 @@ export function ArchitectureCanvas({
       const reference = tableReference(node.id, applications);
       return reference ? [reference] : [];
     });
-    selected.forEach((reference) => onRemoveTable(reference.application.id, reference.table));
+    onRemoveTables(selected.map((reference) => ({ applicationId: reference.application.id, table: reference.table })));
     setFocusNodeId(null);
-  }, [applications, onRemoveTable, readOnly, selectedTables]);
+  }, [applications, onRemoveTables, readOnly, selectedTables]);
 
   const updateSelectedRelationship = useCallback((patch: Partial<CrossDatabaseLink>) => {
     if (readOnly || !selectedRelationship) return;
@@ -409,22 +515,30 @@ export function ArchitectureCanvas({
     <section className={`entity-architecture-canvas${expandedWorkspace ? ' is-expanded' : ''}`}>
       {applications.some((application) => application.graphError) ? <Alert className="entity-architecture-canvas-alert" color="yellow" icon={<IconAlertTriangle size={16} />}>Tables are shown from your selection. Some relationship metadata could not be loaded, so affected catalog links are omitted.</Alert> : null}
       <div className="entity-architecture-diagram-head">
-        <div><Text fw={760}>Multi-application entity architecture</Text><Text size="sm" c="dimmed">Expand tables to connect any column to any column. Port side controls the visual route, not whether a column is a database key. Use Ctrl/Shift or drag an empty area to move several tables together.</Text></div>
+        <Text fw={760}>{readOnly ? 'Published architecture' : 'Architecture canvas'}</Text>
         <Group gap="xs"><Badge variant="light">{applications.length} application{applications.length === 1 ? '' : 's'}</Badge><Badge variant="light" color="gray">{tableRefs.length} tables</Badge><Badge variant="light" color="teal">{baseModel.edges.filter((edge) => edge.id.startsWith('db:')).length} catalog relationships</Badge>{crossLinks.some((link) => link.source !== 'DB_CATALOG') ? <Badge variant="light" color="violet">{crossLinks.filter((link) => link.source !== 'DB_CATALOG').length} manual relationship{crossLinks.filter((link) => link.source !== 'DB_CATALOG').length === 1 ? '' : 's'}</Badge> : null}</Group>
       </div>
       <div className="entity-architecture-diagram-toolbar">
         <Group gap={6}>
+          <Button size="compact-sm" variant="default" leftSection={<IconSearch size={15} />} onClick={() => { setNavigatorSearch(''); setNavigatorOpened(true); }}>Find on canvas</Button>
           <Tooltip label="Zoom out" withArrow><ActionIcon variant="default" aria-label="Zoom out" onClick={() => void flowRef.current?.zoomOut({ duration: 180 })}><IconZoomOut size={16} /></ActionIcon></Tooltip>
           <Tooltip label="Zoom in" withArrow><ActionIcon variant="default" aria-label="Zoom in" onClick={() => void flowRef.current?.zoomIn({ duration: 180 })}><IconZoomIn size={16} /></ActionIcon></Tooltip>
-          <Tooltip label="Fit architecture" withArrow><ActionIcon variant="default" aria-label="Fit architecture" onClick={() => void flowRef.current?.fitView({ padding: 0.12, duration: 240 })}><IconFocusCentered size={16} /></ActionIcon></Tooltip>
-          <Tooltip label="Auto-layout tables" withArrow><ActionIcon variant="default" aria-label="Auto-layout tables" onClick={autoLayout}><IconLayoutGrid size={16} /></ActionIcon></Tooltip>
+          <Tooltip label="Fit architecture" withArrow><ActionIcon variant="default" aria-label="Fit architecture" onClick={() => fitArchitecture()}><IconFocusCentered size={16} /></ActionIcon></Tooltip>
+          <Tooltip label={readOnly ? 'Choose Edit to change the saved layout' : 'Auto-layout tables'} withArrow><ActionIcon variant="default" aria-label="Auto-layout tables" disabled={readOnly} onClick={autoLayout}><IconLayoutGrid size={16} /></ActionIcon></Tooltip>
           <Tooltip label="Explain traversal" withArrow><ActionIcon variant={showSteps ? 'filled' : 'default'} aria-label="Show traversal steps" onClick={() => setShowSteps((value) => !value)}><IconListDetails size={16} /></ActionIcon></Tooltip>
           <Tooltip label={expandedWorkspace ? 'Exit expanded workspace' : 'Expand workspace'} withArrow><ActionIcon variant="default" aria-label={expandedWorkspace ? 'Exit expanded workspace' : 'Expand architecture workspace'} onClick={() => setExpandedWorkspace((value) => !value)}>{expandedWorkspace ? <IconArrowsMinimize size={16} /> : <IconArrowsMaximize size={16} />}</ActionIcon></Tooltip>
           <Text size="xs" c="dimmed" ml={4}>{Math.round(zoom * 100)}%</Text>
         </Group>
         <Group gap="sm">
           {!readOnly && selectedEdge?.id.startsWith('cross:') ? <button className="entity-architecture-delete-link" type="button" onClick={removeSelectedLink}><IconTrash size={14} /> Delete selected link</button> : null}
-          <Group gap="md" className="entity-architecture-legend"><span className="entity-architecture-legend-chip is-parent">Upstream chain</span><span className="entity-architecture-legend-chip is-child">Downstream chain</span><span className="entity-architecture-legend-chip is-related">Connected chain</span><span className="entity-architecture-legend-chip is-cross">Manual relationship</span></Group>
+          <details className="entity-architecture-canvas-guide">
+            <summary>Legend &amp; help</summary>
+            <div>
+              <Text size="sm">Select a table to highlight its connected chain. Q1 includes required parents; Q2 includes dependent children.</Text>
+              <Group gap="sm" className="entity-architecture-legend"><span className="entity-architecture-legend-chip is-parent">Upstream chain</span><span className="entity-architecture-legend-chip is-child">Downstream chain</span><span className="entity-architecture-legend-chip is-related">Connected chain</span><span className="entity-architecture-legend-chip is-cross">Manual relationship</span></Group>
+              <Text size="xs" c="dimmed">Expand a table to connect any column. Left and right ports only change the visual route.</Text>
+            </div>
+          </details>
         </Group>
       </div>
       <div className="entity-architecture-viewport-shell">
@@ -476,7 +590,7 @@ export function ArchitectureCanvas({
           <Group justify="space-between"><div><b>Traversal steps</b><small>Execution order follows the active governed relationships.</small></div><button type="button" onClick={() => setShowSteps(false)}>Close</button></Group>
           {steps.length ? <ol>{steps.map((step) => <li key={step.id}><b>{step.title}</b><span>{step.description}</span></li>)}</ol> : <Text size="sm" c="dimmed">No Q1 or Q2 relationship traversal is active. Root criteria will select rows independently.</Text>}
         </div> : null}
-        <div className="entity-architecture-viewport">
+        <div className="entity-architecture-viewport" ref={viewportRef}>
           <div className="entity-architecture-flow-board" style={{ width: boardSize.width, height: boardSize.height }}>
             <ReactFlow<ArchitectureFlowNode, Edge>
               nodes={nodes} edges={edges} nodeTypes={nodeTypes} onNodesChange={onNodesChange} onEdgesChange={onEdgesChange}
@@ -484,29 +598,54 @@ export function ArchitectureCanvas({
               onNodeDragStart={startNodeDrag} onNodeDrag={dragNode} onNodeDragStop={stopNodeDrag}
               onConnect={connect} onEdgesDelete={deleteEdges}
               onPaneClick={() => setFocusNodeId(null)}
-              onInit={(instance) => { flowRef.current = instance; setZoom(instance.getZoom()); }} onMoveEnd={(_, viewport) => setZoom(viewport.zoom)}
+              onInit={(instance) => {
+                flowRef.current = instance;
+                setZoom(instance.getZoom());
+                requestAnimationFrame(() => fitVisibleCanvas(modelNodesRef.current, 0));
+              }} onMoveEnd={(_, viewport) => setZoom(viewport.zoom)}
               connectionMode={ConnectionMode.Loose} connectionRadius={26} connectionLineType={ConnectionLineType.Bezier} defaultEdgeOptions={defaultEdgeOptions}
               selectionOnDrag selectionMode={SelectionMode.Partial} panOnDrag={panButtons} multiSelectionKeyCode={multiSelectionKeys}
-              deleteKeyCode={readOnly ? null : deleteKeys} minZoom={0.28} maxZoom={1.6} defaultViewport={defaultViewport} zoomOnScroll={false}
+              nodesDraggable={!readOnly}
+              deleteKeyCode={readOnly ? null : deleteKeys} minZoom={MIN_ZOOM} maxZoom={1.6} defaultViewport={defaultViewport} zoomOnScroll={false}
             >
-              <Background variant={BackgroundVariant.Dots} gap={20} size={1.1} /><Controls showInteractive={false} /><MiniMap pannable zoomable nodeColor={(node) => node.data?.kind === 'APPLICATION' ? '#dbeafe' : node.data?.tone === 1 ? '#0ca678' : node.data?.tone === 2 ? '#f59f00' : '#228be6'} />
+              <Background variant={BackgroundVariant.Dots} gap={20} size={1.1} /><MiniMap pannable zoomable nodeColor={(node) => node.data?.kind === 'APPLICATION' ? '#dbeafe' : node.data?.tone === 1 ? '#0ca678' : node.data?.tone === 2 ? '#f59f00' : '#228be6'} />
             </ReactFlow>
           </div>
         </div>
       </div>
       <div className="entity-architecture-diagram-foot">
         {focusNodeId ? <Group justify="space-between" gap="md"><Text size="xs"><b>{nodes.find((node) => node.id === focusNodeId)?.data.title}</b> connects to {traced?.parents.size || 0} parent and {traced?.children.size || 0} child table{traced?.children.size === 1 ? '' : 's'}.</Text><button type="button" onClick={() => setFocusNodeId(null)}>Clear focus</button></Group>
-          : <Text size="xs" c="dimmed">Drag an application header to move its complete database group. Tables remain independently movable; drag an empty area to select several tables, and use middle/right drag to pan.</Text>}
+          : <Text size="xs" c="dimmed">{readOnly ? 'Review mode. Search or locate an application to explore it; choose Edit entity application to change the design.' : 'Drag tables or an application header to move them. Ctrl/Shift selects several tables; middle/right drag pans. Expand a table to connect any column.'}</Text>}
       </div>
+      <Modal opened={navigatorOpened} onClose={() => setNavigatorOpened(false)} title="Find on canvas" size="lg" centered zIndex={600} closeButtonProps={{ 'aria-label': 'Close canvas search' }}>
+        <Stack gap="sm">
+          <TextInput data-autofocus aria-label="Search canvas tables and applications" placeholder="Search table, application, database, or schema" leftSection={<IconSearch size={16} />} value={navigatorSearch} onChange={(event) => setNavigatorSearch(event.currentTarget.value)} />
+          <Text size="xs" c="dimmed" aria-live="polite">{navigationResults.length} result{navigationResults.length === 1 ? '' : 's'} · Select a result to bring it into view.</Text>
+          <ScrollArea.Autosize mah={420}>
+            <Stack gap={6}>
+              {navigationResults.slice(0, 100).map((node) => {
+                const application = applications.find((item) => item.id === node.data.applicationId);
+                return <UnstyledButton key={node.id} className="entity-architecture-navigator-result" aria-label={`Locate ${node.data.kind === 'APPLICATION' ? 'application' : 'table'} ${node.data.title} in ${application?.label || 'architecture'}`} onClick={() => locateNode(node)}>
+                  {node.data.kind === 'APPLICATION' ? <IconDatabase size={19} /> : <IconTable size={19} />}
+                  <div><Text fw={650} size="sm">{node.data.title}</Text><Text size="xs" c="dimmed">{[application?.label, application?.dataSourceName, application?.schema].filter(Boolean).join(' / ')}</Text></div>
+                  <Badge variant="light" color={node.data.kind === 'APPLICATION' ? 'blue' : 'gray'} size="xs">{node.data.kind === 'APPLICATION' ? 'Application' : 'Table'}</Badge>
+                </UnstyledButton>;
+              })}
+              {!navigationResults.length ? <Text size="sm" c="dimmed" py="lg" ta="center">No matching tables or applications. Try a table name, database, or schema.</Text> : null}
+              {navigationResults.length > 100 ? <Text size="xs" c="dimmed">Showing the first 100 results. Refine your search to find a specific table.</Text> : null}
+            </Stack>
+          </ScrollArea.Autosize>
+        </Stack>
+      </Modal>
     </section>
   );
 }
 
 function ArchitectureObjectNode({ data, selected }: NodeProps<ArchitectureFlowNode>) {
-  if (data.kind === 'APPLICATION') return <div className={`entity-architecture-flow-app tone-${data.tone || 0}`}><div className="entity-architecture-flow-app-icon"><IconDatabase size={18} /></div><div><b>{data.title}</b><small>{data.subtitle}</small></div></div>;
-  if (data.kind === 'ENTITY') return <div className="entity-architecture-flow-entity"><small>GOVERNED BUSINESS ENTITY</small><b>{data.title}</b></div>;
+  if (data.kind === 'APPLICATION') return <div className={`entity-architecture-flow-app tone-${data.tone || 0}`} data-application-id={data.applicationId}><div className="entity-architecture-flow-app-icon"><IconDatabase size={18} /></div><div><b>{data.title}</b><small>{data.subtitle}</small></div></div>;
+  if (data.kind === 'ENTITY') return <div className="entity-architecture-flow-entity"><small>GOVERNED BUSINESS ENTITY</small><b>{data.title}</b><Handle type="source" position={Position.Bottom} id="identity:out" isConnectable={false} /></div>;
   return (
-    <div className={`entity-architecture-flow-table tone-${data.tone || 0}${data.piiCount ? ' has-pii' : ''}${selected ? ' is-selected' : ''}${data.focus ? ` is-${data.focus}` : ''}`}>
+    <div className={`entity-architecture-flow-table tone-${data.tone || 0}${data.piiCount ? ' has-pii' : ''}${selected ? ' is-selected' : ''}${data.focus ? ` is-${data.focus}` : ''}`} data-application-id={data.applicationId}>
       <div className="entity-architecture-flow-table-head">
         <IconTable size={15} /><div><b className="entity-architecture-table-title" title={data.title}>{data.title}</b><small title={data.subtitle}>{data.subtitle}</small></div>
         <Badge size="xs" variant="light" color={data.piiCount ? 'red' : 'gray'}>{data.piiCount || 0} PII</Badge>
@@ -589,9 +728,18 @@ function buildFlowModel(applications: LoadedApplication[], anchors: IdentityAnch
         const graphNode = graphNodes.get(normalize(table));
         const columnState = columnsByNode.get(id) || { columns: [], loading: false, error: null };
         const rows = architectureRows(application, table, graphNode, crossLinks, fieldRules, expanded.has(id) ? columnState.columns : []);
+        anchors.filter((anchor) => anchor.sliceId === application.id && normalize(anchor.table) === normalize(table)).forEach((anchor) => {
+          const existing = rows.find((row) => normalize(row.column) === normalize(anchor.column));
+          if (existing) {
+            existing.input = true;
+            if (!existing.badges.includes('LINK')) existing.badges.push('LINK');
+          } else if (!expanded.has(id) || !columnState.columns.length) {
+            rows.push({ key: `identity:${normalize(anchor.column)}`, column: anchor.column, type: 'EXPAND FOR TYPE', badges: ['LINK'], input: true, output: true });
+          }
+        });
         const plan = findTablePlan(tablePlans, application.id, table);
         const governedPiiCount = fieldRules.filter((rule) => rule.sliceId === application.id && normalize(rule.table) === normalize(table) && normalize(rule.piiStatus) === 'approved' && rule.piiType).length;
-        const estimatedHeight = 58 + Math.max(1, rows.length) * 36;
+        const estimatedHeight = TABLE_HEADER_HEIGHT + Math.max(1, rows.length) * 36;
         nodes.push({ id, type: 'architecture', position: { x: appStartX + level * (TABLE_WIDTH + LEVEL_GAP), y }, className: 'entity-architecture-table-node', dragHandle: '.entity-architecture-flow-table-head', deletable: false, data: { kind: 'TABLE', title: graphNode?.label || table, subtitle: `${application.label} / ${application.schema}`, applicationId: application.id, table, tone: appIndex % 4, piiCount: Math.max(governedPiiCount, Number(graphNode?.piiCount || graphNode?.piiColumns?.length || 0)), rows, expanded: expanded.has(id), loadingColumns: columnState.loading, columnsError: columnState.error, plan } });
         y += estimatedHeight + ROW_GAP; appBottom = Math.max(appBottom, y);
       });
@@ -641,13 +789,14 @@ function buildFlowModel(applications: LoadedApplication[], anchors: IdentityAnch
       relationship: { ...link, enabled }
     }));
   });
-  const globalLayout = applyGlobalRelationshipLayout(nodes, edges);
-  maxHeight = Math.max(maxHeight, globalLayout.height);
-  appStartX = Math.max(appStartX, globalLayout.width);
   if (anchors.length) {
     const entityId = 'entity:governed';
     nodes.push({ id: entityId, type: 'architecture', position: { x: Math.max(28, (appStartX - APP_GAP) / 2 - 130), y: -86 }, draggable: true, deletable: false, className: 'entity-architecture-entity-node', data: { kind: 'ENTITY', title: entityName || 'Identity crosswalk' } });
-    anchors.forEach((anchor) => { const target = tableNodeId(anchor.sliceId, anchor.table); if (nodes.some((node) => node.id === target)) edges.push({ id: `identity:${anchor.sliceId}`, source: entityId, target, label: anchor.column, type: 'default', deletable: false, className: 'entity-architecture-edge is-identity', style: { stroke: '#7950f2', strokeDasharray: '6 4', strokeLinecap: 'round', strokeLinejoin: 'round' }, markerEnd: { type: MarkerType.ArrowClosed, color: '#7950f2', width: 13, height: 13 } }); });
+    anchors.forEach((anchor) => {
+      const target = tableNodeId(anchor.sliceId, anchor.table);
+      const targetColumn = renderedColumn(nodes, target, anchor.column);
+      if (targetColumn) edges.push({ id: `identity:${anchor.sliceId}`, source: entityId, sourceHandle: 'identity:out', target, targetHandle: encodeHandle('in:', targetColumn), label: anchor.column, type: 'default', deletable: false, className: 'entity-architecture-edge is-identity', style: { stroke: '#7950f2', strokeDasharray: '6 4', strokeLinecap: 'round', strokeLinejoin: 'round' }, markerEnd: { type: MarkerType.ArrowClosed, color: '#7950f2', width: 13, height: 13 } });
+    });
   }
   return { nodes, edges, width: Math.max(1180, appStartX + 80), height: maxHeight };
 }
@@ -797,42 +946,6 @@ function catalogRelationship(
   };
 }
 
-function applyGlobalRelationshipLayout(nodes: ArchitectureFlowNode[], edges: Edge[]) {
-  const tables = nodes.filter((node) => node.data.kind === 'TABLE');
-  if (!tables.length) return { width: 1180, height: 720 };
-  const ids = tables.map((node) => node.id);
-  const levels = relationshipLevels(ids, edges
-    .filter((edge) => edge.source.startsWith('table:') && edge.target.startsWith('table:'))
-    .map((edge) => ({ source: edge.source, target: edge.target })));
-  const byLevel = new Map<number, ArchitectureFlowNode[]>();
-  tables.forEach((node) => {
-    const level = levels.get(node.id) || 0;
-    byLevel.set(level, [...(byLevel.get(level) || []), node]);
-  });
-  let maxX = 0;
-  let maxY = 0;
-  [...byLevel.entries()].sort(([left], [right]) => left - right).forEach(([level, levelNodes]) => {
-    let y = 126;
-    levelNodes.sort((left, right) => `${left.data.applicationId}:${left.data.title}`.localeCompare(`${right.data.applicationId}:${right.data.title}`));
-    levelNodes.forEach((node) => {
-      node.position = { x: 36 + level * (TABLE_WIDTH + LEVEL_GAP), y };
-      const height = 76 + Math.max(1, node.data.rows?.length || 0) * 36;
-      y += height + ROW_GAP;
-      maxX = Math.max(maxX, node.position.x + TABLE_WIDTH);
-      maxY = Math.max(maxY, y);
-    });
-  });
-  nodes.filter((node) => node.data.kind === 'APPLICATION').forEach((group) => {
-    const members = tables.filter((node) => node.data.applicationId === group.data.applicationId);
-    if (!members.length) return;
-    group.position = {
-      x: Math.min(...members.map((node) => node.position.x)),
-      y: Math.max(24, Math.min(...members.map((node) => node.position.y)) - 78)
-    };
-  });
-  return { width: Math.max(1180, maxX + 180), height: Math.max(720, maxY + 120) };
-}
-
 function traversalSteps(edges: Edge[], nodes: ArchitectureFlowNode[]) {
   const titleById = new Map(nodes.map((node) => [node.id, node.data.title]));
   return edges.flatMap((edge) => {
@@ -922,6 +1035,87 @@ function reconcileModelEdges(current: Edge[], model: Edge[]) {
     ...edge,
     selected: currentById.get(edge.id)?.selected || false
   }));
+}
+function resolveApplicationPositions(nodes: ArchitectureFlowNode[], overrides: PositionMap) {
+  const resolved = nodes.map((node) => ({
+    ...node,
+    position: validPosition(overrides[node.id]) || node.position
+  }));
+  const applicationIds = resolved.flatMap((node) =>
+    node.data.kind === 'APPLICATION' && node.data.applicationId ? [node.data.applicationId] : []
+  );
+  const manuallyPositioned = new Set(applicationIds.filter((applicationId) =>
+    resolved.some((node) => node.data.applicationId === applicationId && validPosition(overrides[node.id]))
+  ));
+  applicationIds.forEach((applicationId) => {
+    const headerId = `app:${applicationId}`;
+    const baseHeader = nodes.find((node) => node.id === headerId);
+    const movedHeader = validPosition(overrides[headerId]);
+    if (!baseHeader || !movedHeader) return;
+    const dx = movedHeader.x - baseHeader.position.x;
+    const dy = movedHeader.y - baseHeader.position.y;
+    resolved.forEach((node) => {
+      if (node.data.applicationId !== applicationId || validPosition(overrides[node.id])) return;
+      node.position = { x: node.position.x + dx, y: node.position.y + dy };
+    });
+  });
+  const occupied = applicationIds.flatMap((applicationId) => {
+    if (!manuallyPositioned.has(applicationId)) return [];
+    const bounds = canvasNodeBounds(resolved.filter((node) => node.data.applicationId === applicationId));
+    return bounds ? [bounds] : [];
+  });
+
+  applicationIds.forEach((applicationId) => {
+    if (manuallyPositioned.has(applicationId)) return;
+    const members = resolved.filter((node) => node.data.applicationId === applicationId);
+    let bounds = canvasNodeBounds(members);
+    if (!bounds) return;
+    if (occupied.length) {
+      const rightmost = occupied.reduce((candidate, current) => current.right > candidate.right ? current : candidate);
+      const shiftX = rightmost.right + APP_GAP - bounds.left;
+      const shiftY = rightmost.top - bounds.top;
+      members.forEach((node) => {
+        node.position = { x: node.position.x + shiftX, y: node.position.y + shiftY };
+      });
+      bounds = canvasNodeBounds(members) || bounds;
+    }
+    if (bounds) occupied.push(bounds);
+  });
+  return resolved;
+}
+type CanvasBounds = { left: number; top: number; right: number; bottom: number; width: number; height: number };
+function canvasNodeBounds(nodes: ArchitectureFlowNode[]): CanvasBounds | null {
+  if (!nodes.length) return null;
+  const left = Math.min(...nodes.map((node) => node.position.x));
+  const top = Math.min(...nodes.map((node) => node.position.y));
+  const right = Math.max(...nodes.map((node) => node.position.x + nodeDimensions(node).width));
+  const bottom = Math.max(...nodes.map((node) => node.position.y + nodeDimensions(node).height));
+  return {
+    left,
+    top,
+    right,
+    bottom,
+    width: Math.max(1, right - left),
+    height: Math.max(1, bottom - top)
+  };
+}
+function nodeDimensions(node: ArchitectureFlowNode) {
+  const measuredWidth = Number(node.measured?.width);
+  const measuredHeight = Number(node.measured?.height);
+  const width = Number.isFinite(measuredWidth) && measuredWidth > 0 ? measuredWidth : TABLE_WIDTH;
+  if (Number.isFinite(measuredHeight) && measuredHeight > 0) return { width, height: measuredHeight };
+  if (node.data.kind === 'APPLICATION') return { width, height: 58 };
+  if (node.data.kind === 'ENTITY') return { width, height: 54 };
+  return { width, height: TABLE_HEADER_HEIGHT + Math.max(1, node.data.rows?.length || 0) * 36 };
+}
+function validPosition(position?: { x: number; y: number } | null) {
+  return position && Number.isFinite(position.x) && Number.isFinite(position.y) ? position : null;
+}
+function canvasStructureIds(applications: LoadedApplication[]) {
+  return applications.flatMap((application) => [
+    `app:${application.id}`,
+    ...application.tables.map((table) => tableNodeId(application.id, table))
+  ]);
 }
 function tableReference(nodeId: string, applications: LoadedApplication[]) { for (const application of applications) { const table = application.tables.find((candidate) => tableNodeId(application.id, candidate) === nodeId); if (table) return { application, table }; } return null; }
 function flowBoardSize(nodes: ArchitectureFlowNode[], baseWidth: number, baseHeight: number) { const maxX = nodes.reduce((value, node) => Math.max(value, node.position.x + (node.measured?.width || TABLE_WIDTH)), baseWidth); const maxY = nodes.reduce((value, node) => Math.max(value, node.position.y + (node.measured?.height || 200)), baseHeight); return { width: Math.max(baseWidth, maxX + 180), height: Math.max(baseHeight, maxY + 180) }; }

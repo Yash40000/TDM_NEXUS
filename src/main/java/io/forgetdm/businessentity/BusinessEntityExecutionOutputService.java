@@ -71,7 +71,7 @@ public class BusinessEntityExecutionOutputService {
             "fileName", "compression", "includeHeader", "delimiter", "quoteCharacter", "encoding",
             "jsonLayout", "prettyPrint", "sqlDialect", "includeDdl", "insertBatchSize",
             "endpointUrl", "httpMethod", "contentType", "deliveryMode", "batchSize", "timeoutSeconds",
-            "idempotencyHeader", "secretRef", "headers");
+            "idempotencyHeader", "secretRef", "headers", "retentionDays");
 
     private final JdbcTemplate jdbc;
     private final ManagedFileVault vault;
@@ -133,6 +133,8 @@ public class BusinessEntityExecutionOutputService {
         }
 
         LinkedHashMap<String, Object> out = new LinkedHashMap<>();
+        out.put("retentionDays", integer(supplied.get("retentionDays"), 1, RETENTION_DAYS, retentionDays,
+                "outputConfiguration.retentionDays"));
         putText(out, "fileName", supplied.get("fileName"));
         String compression = upper(supplied.get("compression"), "AUTO");
         if (!Set.of("AUTO", "NONE", "ZIP").contains(compression)) {
@@ -249,6 +251,8 @@ public class BusinessEntityExecutionOutputService {
             throw ApiException.bad("HTTP CSV/JSON delivery cannot package multiple tables as ZIP; use application/json DOCUMENT layout");
         }
         String filename = safeFilename(text(target.configuration().get("fileName")), context, format.extension());
+        int artifactRetentionDays = integer(target.configuration().get("retentionDays"), 1, RETENTION_DAYS,
+                retentionDays, "outputConfiguration.retentionDays");
         ManagedFileVault.OutputHandle handle = vault.createOutput();
         boolean stored = false;
         try {
@@ -260,7 +264,7 @@ public class BusinessEntityExecutionOutputService {
             long artifactId = insertArtifact(context, target.targetType(), filename, format.contentType(), handle,
                     rowCount, "HTTP_API".equals(target.targetType()) ? "STORED" : "READY",
                     "HTTP_API".equals(target.targetType()) ? "PENDING" : null,
-                    endpointHost(target));
+                    endpointHost(target), artifactRetentionDays);
             stored = true;
             Map<String, Object> metadata;
             if ("HTTP_API".equals(target.targetType())) {
@@ -323,11 +327,19 @@ public class BusinessEntityExecutionOutputService {
             Instant expires = rs.getTimestamp("expiresAt").toInstant();
             row.put("createdAt", created.toString());
             row.put("expiresAt", expires.toString());
+            row.put("retentionDays", Math.toIntExact(ChronoUnit.DAYS.between(created, expires)));
             row.put("downloadUrl", "/api/business-entities/execution-plans/" + planId
                     + "/artifacts/" + id + "/download");
             return row;
         }, planId, Timestamp.from(Instant.now()));
-        return Map.of("planId", planId, "retentionDays", retentionDays, "items", items);
+        Integer planRetentionDays = items.isEmpty() ? retentionDays : items.stream()
+                .map(item -> (Integer) item.get("retentionDays")).distinct().limit(2).count() == 1
+                ? (Integer) items.get(0).get("retentionDays") : null;
+        LinkedHashMap<String, Object> response = new LinkedHashMap<>();
+        response.put("planId", planId);
+        response.put("retentionDays", planRetentionDays);
+        response.put("items", items);
+        return java.util.Collections.unmodifiableMap(response);
     }
 
     public Download download(Long planId, Long artifactId) {
@@ -654,7 +666,7 @@ public class BusinessEntityExecutionOutputService {
 
     private long insertArtifact(ExecutionContext context, String targetType, String filename, String contentType,
                                 ManagedFileVault.OutputHandle handle, long rows, String status,
-                                String deliveryStatus, String endpointHost) {
+                                String deliveryStatus, String endpointHost, int artifactRetentionDays) {
         Instant now = Instant.now();
         KeyHolder key = new GeneratedKeyHolder();
         jdbc.update(connection -> {
@@ -686,7 +698,7 @@ public class BusinessEntityExecutionOutputService {
             ps.setString(++i, endpointHost);
             ps.setString(++i, actor());
             ps.setTimestamp(++i, Timestamp.from(now));
-            ps.setTimestamp(++i, Timestamp.from(now.plus(retentionDays, ChronoUnit.DAYS)));
+            ps.setTimestamp(++i, Timestamp.from(now.plus(artifactRetentionDays, ChronoUnit.DAYS)));
             return ps;
         }, key);
         Number id = key.getKey();

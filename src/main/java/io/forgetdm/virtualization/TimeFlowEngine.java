@@ -40,6 +40,38 @@ public class TimeFlowEngine {
     // ---------------------------------------------------------------- ingest
 
     public IngestResult ingest(Connection c, String schema) {
+        // Own one consistent read for ordinary POOL snapshots. CDC callers may supply
+        // their own established transaction; this does NOT align a source WAL/SCN point.
+        boolean owned = false;
+        int originalIsolation = Connection.TRANSACTION_NONE;
+        try {
+            if (c.getAutoCommit()) {
+                originalIsolation = c.getTransactionIsolation();
+                if (!c.getMetaData().supportsTransactionIsolationLevel(Connection.TRANSACTION_SERIALIZABLE))
+                    throw ApiException.bad("This source cannot provide a serializable logical snapshot; use a qualified physical snapshot provider");
+                c.setAutoCommit(false);
+                owned = true;
+                c.setTransactionIsolation(Connection.TRANSACTION_SERIALIZABLE);
+            }
+            return ingestWithinTransaction(c, schema);
+        } catch (ApiException e) { throw e; }
+        catch (SQLException e) { throw ApiException.bad("Could not establish a consistent snapshot read"); }
+        finally {
+            if (owned) {
+                // A read-only workflow must never commit caller work or leave a long-lived read open.
+                try {
+                    c.rollback();
+                    c.setAutoCommit(true);
+                    c.setTransactionIsolation(originalIsolation);
+                } catch (SQLException cleanupFailure) {
+                    closeAfterFailure(c, cleanupFailure);
+                    throw ApiException.bad("Snapshot read connection could not be reset safely");
+                }
+            }
+        }
+    }
+
+    private IngestResult ingestWithinTransaction(Connection c, String schema) {
         try {
             List<String> tables = userTables(c, schema);
             List<SnapshotManifest.TableManifest> tableManifests = new ArrayList<>();
@@ -122,15 +154,25 @@ public class TimeFlowEngine {
      * Create tables (PKs inline), stream chunk data in, then add FK constraints.
      *
      * If any table already exists in the target schema (e.g. from a prior failed
-     * or partial materialization) it is dropped first so the operation is idempotent.
+     * or partial materialization) it is dropped first after validating all chunk content.
      * FK constraints are dropped alongside their child tables via CASCADE where the
      * dialect supports it, or by dropping FKs explicitly first otherwise.
      */
     public long materialize(Connection target, SqlDialect dialect, SnapshotManifest manifest) {
+        return materialize(target, dialect, manifest, null);
+    }
+
+    /** Restore a replacement and remove obsolete prior-manifest tables in the same
+     * transaction where transactional DDL is supported. Never pre-commit a separate DROP phase.
+     */
+    public long materialize(Connection target, SqlDialect dialect, SnapshotManifest manifest, SnapshotManifest previousManifest) {
         long rows = 0;
         try {
-            boolean auto = target.getAutoCommit();
+            validateRestoreManifest(manifest);
+            if (!target.getAutoCommit()) throw ApiException.bad("Snapshot restore requires a dedicated connection without an active transaction");
+            if (previousManifest != null) validateDropManifest(previousManifest);
             target.setAutoCommit(false);
+            boolean resetAllowed = true;
             try (Statement st = target.createStatement()) {
                 String schema = normalizedTargetSchema(target, manifest.schemaName());
 
@@ -139,38 +181,105 @@ public class TimeFlowEngine {
                 ensureSchema(target, st, dialect, schema);
 
                 // 1) Drop existing tables children-first so FK constraints don't block the drop
+                if (previousManifest != null) {
+                    dropTablesIfExist(st, dialect, previousManifest, normalizedTargetSchema(target, previousManifest.schemaName()));
+                }
                 dropTablesIfExist(st, dialect, manifest, schema);
-                target.commit();
 
                 // 2) Create tables (PKs inline, FKs deferred)
                 for (SnapshotManifest.TableManifest t : manifest.tables()) {
                     st.execute(createTableDdl(t, dialect, schema));
                 }
-                target.commit();
 
                 // 3) Load data
                 for (SnapshotManifest.TableManifest t : manifest.tables()) {
                     rows += loadTable(target, schema, t);
-                    target.commit();
                 }
 
                 // 4) Add FK constraints after data is fully loaded (avoids ordering issues)
                 for (String fk : foreignKeyDdl(manifest, dialect, schema)) {
-                    try {
-                        st.execute(fk);
-                    } catch (SQLException e) {
-                        // Non-fatal: FK may reference a table that was excluded from the snapshot.
-                        // Log as a warning and continue rather than aborting the whole materialize.
-                    }
+                    // external references are excluded by foreignKeyDdl; every included FK is required.
+                    st.execute(fk);
                 }
-                target.commit();
                 verifyMaterialization(target, dialect, manifest, schema);
+                target.commit();
+            } catch (Exception failure) {
+                try { target.rollback(); } catch (SQLException rollbackFailure) {
+                    resetAllowed = false;
+                    failure.addSuppressed(rollbackFailure);
+                    closeAfterFailure(target, failure);
+                }
+                throw failure;
             } finally {
-                target.setAutoCommit(auto);
+                if (resetAllowed) {
+                    try { target.setAutoCommit(true); }
+                    catch (SQLException resetFailure) { closeAfterFailure(target, resetFailure); throw resetFailure; }
+                }
             }
             return rows;
         } catch (ApiException e) { throw e; }
         catch (Exception e) { throw ApiException.bad("Materialize VDB failed: " + e.getMessage()); }
+    }
+
+    public void validateRestore(SnapshotManifest manifest) {
+        try { validateRestoreManifest(manifest); }
+        catch (ApiException failure) { throw failure; }
+        catch (Exception failure) { throw ApiException.bad("Snapshot content could not be validated before restore"); }
+    }
+
+    private static void closeAfterFailure(Connection connection, Exception failure) {
+        try { connection.close(); } catch (SQLException closeFailure) { failure.addSuppressed(closeFailure); }
+    }
+
+    private static void validateDropManifest(SnapshotManifest manifest) {
+        if (manifest.tables() == null || manifest.foreignKeys() == null)
+            throw ApiException.bad("Incomplete previous snapshot manifest");
+        if (manifest.schemaName() != null && !manifest.schemaName().isBlank()) q(manifest.schemaName());
+        for (SnapshotManifest.TableManifest table : manifest.tables()) q(table.name());
+    }
+
+    /** Validate every chunk before any destructive DDL, keeping only one chunk in memory.
+     * DDL is transactional on PostgreSQL, but H2/Oracle/MySQL may commit DDL implicitly;
+     * callers still need a safety snapshot and compensation for those providers.
+     */
+    private void validateRestoreManifest(SnapshotManifest manifest) throws Exception {
+        if (manifest == null || manifest.formatVersion() != 1 || manifest.tables() == null || manifest.foreignKeys() == null)
+            throw ApiException.bad("Unsupported or incomplete snapshot manifest");
+        Map<String, Set<String>> tableColumns = new HashMap<>();
+        for (SnapshotManifest.TableManifest table : manifest.tables()) {
+            if (table == null || table.columns() == null || table.columns().isEmpty()
+                    || table.chunks() == null || table.primaryKey() == null || table.rowCount() < 0)
+                throw ApiException.bad("Incomplete snapshot table manifest");
+            q(table.name());
+            Set<String> names = new HashSet<>();
+            for (SnapshotManifest.ColumnInfo column : table.columns()) {
+                q(column.name());
+                if (!names.add(column.name())) throw ApiException.bad("Duplicate snapshot column: " + table.name() + "." + column.name());
+            }
+            if (tableColumns.putIfAbsent(table.name(), names) != null) throw ApiException.bad("Duplicate snapshot table: " + table.name());
+            if (!names.containsAll(table.primaryKey())) throw ApiException.bad("Snapshot primary key references missing columns: " + table.name());
+            long actual = 0;
+            for (String hash : table.chunks()) {
+                List<List<String>> batch = json.readValue(pool.get(hash), json.getTypeFactory().constructCollectionType(List.class,
+                        json.getTypeFactory().constructCollectionType(List.class, String.class)));
+                if (batch == null) throw ApiException.bad("Snapshot chunk has no row array: " + table.name());
+                for (List<String> row : batch) {
+                    if (row == null || row.size() != table.columns().size()) throw ApiException.bad("Snapshot row width does not match columns: " + table.name());
+                }
+                actual = Math.addExact(actual, batch.size());
+            }
+            if (actual != table.rowCount()) throw ApiException.bad("Snapshot row count mismatch for " + table.name()
+                    + ": expected " + table.rowCount() + ", found " + actual);
+        }
+        for (SnapshotManifest.FkInfo fk : manifest.foreignKeys()) {
+            if (fk == null || fk.childColumns() == null || fk.parentColumns() == null
+                    || fk.childColumns().isEmpty() || fk.childColumns().size() != fk.parentColumns().size())
+                throw ApiException.bad("Invalid snapshot relationship");
+            if (tableColumns.containsKey(fk.childTable()) && tableColumns.containsKey(fk.parentTable())
+                    && (!tableColumns.get(fk.childTable()).containsAll(fk.childColumns())
+                    || !tableColumns.get(fk.parentTable()).containsAll(fk.parentColumns())))
+                throw ApiException.bad("Snapshot relationship references missing columns");
+        }
     }
 
     /**
@@ -178,7 +287,7 @@ public class TimeFlowEngine {
      * Uses DROP TABLE IF EXISTS where the dialect supports it; otherwise suppresses
      * "table does not exist" errors from a plain DROP TABLE.
      */
-    private void dropTablesIfExist(Statement st, SqlDialect dialect, SnapshotManifest manifest, String schema) {
+    private void dropTablesIfExist(Statement st, SqlDialect dialect, SnapshotManifest manifest, String schema) throws SQLException {
         List<String> order = new ArrayList<>(manifest.tables().stream()
                 .map(SnapshotManifest.TableManifest::name).toList());
         // Children before parents: sort by FK depth descending
@@ -187,8 +296,10 @@ public class TimeFlowEngine {
             try {
                 String sql = dropIfExistsSql(dialect, schema, table);
                 st.execute(sql);
-            } catch (SQLException ignored) {
-                // Dialect doesn't support IF EXISTS (DB2 < 10.5, older Oracle) — already dropped or never existed
+            } catch (SQLException error) {
+                // Other dialects express IF EXISTS in SQL. Never hide permissions, locks or connection loss.
+                if (dialect != SqlDialect.DB2 || !(error.getErrorCode() == -204 || "42704".equals(error.getSQLState())))
+                    throw error;
             }
         }
     }
@@ -217,14 +328,26 @@ public class TimeFlowEngine {
     /** Drop the manifest's tables from a target (children before parents). Missing tables are skipped. */
     public void dropTables(Connection target, SnapshotManifest manifest) {
         try {
-            boolean auto = target.getAutoCommit();
+            validateDropManifest(manifest);
+            if (!target.getAutoCommit()) throw ApiException.bad("Clearing snapshot tables requires a dedicated connection without an active transaction");
             target.setAutoCommit(false);
+            boolean resetAllowed = true;
             try (Statement st = target.createStatement()) {
                 String schema = normalizedTargetSchema(target, manifest.schemaName());
                 dropTablesIfExist(st, SqlDialect.fromConnection(target), manifest, schema);
                 target.commit();
+            } catch (Exception failure) {
+                try { target.rollback(); } catch (SQLException rollbackFailure) {
+                    resetAllowed = false;
+                    failure.addSuppressed(rollbackFailure);
+                    closeAfterFailure(target, failure);
+                }
+                throw failure;
             } finally {
-                target.setAutoCommit(auto);
+                if (resetAllowed) {
+                    try { target.setAutoCommit(true); }
+                    catch (SQLException resetFailure) { closeAfterFailure(target, resetFailure); throw resetFailure; }
+                }
             }
         } catch (ApiException e) { throw e; }
         catch (Exception e) { throw ApiException.bad("Could not clear VDB target tables: " + e.getMessage()); }
@@ -412,6 +535,13 @@ public class TimeFlowEngine {
         if (!missing.isEmpty()) {
             throw ApiException.bad("Provisioned schema '" + String.valueOf(schema)
                     + "' is missing table(s): " + String.join(", ", missing));
+        }
+        for (SnapshotManifest.TableManifest table : manifest.tables()) {
+            try (Statement statement = target.createStatement();
+                 ResultSet count = statement.executeQuery("SELECT COUNT(*) FROM " + q(schema, table.name()))) {
+                if (!count.next() || count.getLong(1) != table.rowCount())
+                    throw ApiException.bad("Restored row count does not match snapshot: " + table.name());
+            }
         }
     }
 

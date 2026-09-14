@@ -3,6 +3,7 @@ package io.forgetdm.virtualization;
 import io.forgetdm.audit.AuditService;
 import io.forgetdm.common.ApiException;
 import io.forgetdm.datasource.ConnectionFactory;
+import io.forgetdm.datasource.DataSourceEntity;
 import io.forgetdm.datasource.DataSourceRepository;
 import io.forgetdm.datasource.DataSourceService;
 import io.forgetdm.security.AccessContext;
@@ -36,6 +37,8 @@ class VirtualizationAuditCoverageTest {
                 "label", "Provision VDB customer360",
                 "status", "RUNNING",
                 "stages", List.of(Map.of("name", "materialize", "status", "RUNNING"))));
+        when(ops.run(eq("SNAPSHOT"), any(), any())).thenReturn("op-123");
+        asOperator(() -> service.startSnapshot(1L, "public", "Authorized capture", null, "POOL"));
 
         asOperator(() -> service.cancelOperation("op-123"));
 
@@ -63,12 +66,17 @@ class VirtualizationAuditCoverageTest {
     }
 
     private static VirtualizationService service(AuditService audit, VirtOps ops) {
+        DataSourceService dataSources = mock(DataSourceService.class);
+        DataSourceEntity source = new DataSourceEntity();
+        source.setId(1L);
+        source.setName("Authorized source");
+        when(dataSources.get(1L)).thenReturn(source);
         return new VirtualizationService(
                 mock(VirtualSnapshotRepository.class),
                 mock(VirtualDatabaseRepository.class),
                 mock(TimeFlowRepository.class),
                 mock(DataSourceRepository.class),
-                mock(DataSourceService.class),
+                dataSources,
                 mock(ConnectionFactory.class),
                 audit,
                 mock(TimeFlowEngine.class),

@@ -71,6 +71,7 @@ public final class Generators {
             spec("ROUTING_NUMBER_US", "Finance", "ABA-style routing number with check digit.", "", "", "021000021"),
             spec("CURRENCY_USD", "Finance", "Decimal amount from 1 to max.", "max", "", "128.45"),
             spec("IBAN_LIKE", "Finance", "IBAN-shaped value for interface testing.", "", "", "DE89370400440532013000"),
+            spec("IBAN", "Finance", "Country-format and mod-97 checksum-valid synthetic IBAN for DE, GB or NL. Not a registered account or a uniqueness guarantee.", "country DE|GB|NL", "COMPACT|SPACED", "DE89370400440532013000"),
             spec("BIC", "Finance", "BIC/SWIFT-shaped code.", "", "", "DEUTDEFF"),
             spec("RISK_SCORE", "Finance", "Risk score between 0 and 1.", "", "", "0.742"),
 
@@ -90,6 +91,9 @@ public final class Generators {
             spec("ALPHA", "Technical", "Random letters.", "length", "", "AbcDef"),
             spec("NUMERIC_STRING", "Technical", "Random digits preserving leading zeros.", "length", "", "004219"),
             spec("ALPHANUMERIC", "Technical", "Random letters and digits.", "length", "", "A7K9P2"),
+            spec("PATTERN", "Technical", "Bounded template: # digit, A uppercase, a lowercase, * alphanumeric; backslash escapes a literal. Up to 1024 characters; not regex or unique.", "template, e.g. CC-########", "", "CC-00429108"),
+            spec("INT_RANGE", "Numeric", "Whole number between inclusive ordered bounds.", "minimum", "maximum", "42"),
+            spec("DECIMAL_RANGE", "Numeric", "Number sampled between ordered bounds, then rounded to two decimal places; use cent-aligned bounds for strict containment.", "minimum", "maximum", "42.50"),
             spec("BOOLEAN", "Technical", "True or false.", "", "", "true"),
             spec("BOOLEAN_WEIGHTED", "Technical", "Boolean with configurable true percentage.", "true %", "", "true"),
             spec("ENUM", "Technical", "Pick from pipe-delimited values.", "A|B|C", "", "B"),
@@ -112,7 +116,7 @@ public final class Generators {
             spec("MAC_ADDRESS", "Network", "Locally administered MAC address.", "", "", "02:42:ac:11:00:02"),
             spec("NORMAL_INT", "Distribution", "Integer from a normal distribution (mean, stddev).", "1000", "250", "1024"),
             spec("NORMAL_DECIMAL", "Distribution", "Decimal from a normal distribution (mean, stddev).", "500.0", "120.0", "517.42"),
-            spec("WEIGHTED", "Distribution", "Pick a value by weight, e.g. ACTIVE:80|DORMANT:15|CLOSED:5.", "ACTIVE:80|DORMANT:15|CLOSED:5", "", "ACTIVE"),
+            spec("WEIGHTED", "Distribution", "Probabilistic value selection by integer weights; observed counts are not exact quotas. E.g. ACTIVE:80|DORMANT:15|CLOSED:5.", "ACTIVE:80|DORMANT:15|CLOSED:5", "", "ACTIVE"),
             spec("PADDED_SEQUENCE", "Technical", "Zero-padded sequence for unique ids (width, prefix).", "10", "AC", "AC0000000001"),
             spec("TEMPLATE", "Derived", "${column} / ${column:mod} (lower,upper,slug,nospace,initial); ${domain} = random email domain; ${rand:a|b|c} = random pick.", "${full_name:slug}@${domain}", "", "andrew.chen@qa-mail.test"),
             spec("COPY", "Derived", "Copy another column's value from the same row.", "first_name", "", "Maya"),
@@ -132,6 +136,10 @@ public final class Generators {
 
     public static List<GeneratorSpec> catalogDetails() {
         return SPECS;
+    }
+
+    public static void validateConfiguration(String name, String param1, String param2) {
+        GeneratorConfiguration.validate(name, param1, param2);
     }
 
     public static long fullNameSpace(String locale, String gender) {
@@ -158,7 +166,8 @@ public final class Generators {
      */
     public static BiFunction<Long, Random, String> of(String name, String p1, String p2,
                                                        long seed, String namespace, Long sequenceOffset) {
-        switch (String.valueOf(name).toUpperCase(Locale.ROOT)) {
+        validateConfiguration(name, p1, p2);
+        switch (name.trim().toUpperCase(Locale.ROOT)) {
             case "FIRST_NAME":
             case "FIRST_NAME_BY_LOCALE": return firstName(p1, p2);
             case "MALE_FIRST_NAME": return firstName(p1, "M");
@@ -176,7 +185,7 @@ public final class Generators {
                                                 .format(DateTimeFormatter.ISO_LOCAL_DATE);
             case "AGE": return (i, r) -> String.valueOf(between(r, intOr(p1, 18), intOr(p2, 79)));
             case "GENDER": return (i, r) -> pick(r, List.of("M", "F", "X"));
-            case "GENDER_WEIGHTED": return (i, r) -> weighted(r, p1 == null || p1.isBlank() ? "F:50|M:50|X:0" : p1);
+            case "GENDER_WEIGHTED": return weightedGenerator(p1 == null || p1.isBlank() ? "F:50|M:50|X:0" : p1);
 
             case "CREDIT_CARD_VISA": return uniqueCardGenerator("CREDIT_CARD_VISA", new String[]{"4"}, 16, seed, namespace);
             case "CREDIT_CARD_MC":   return uniqueCardGenerator("CREDIT_CARD_MC", new String[]{"51", "52", "53", "54", "55"}, 16, seed, namespace);
@@ -189,6 +198,7 @@ public final class Generators {
             case "ROUTING_NUMBER_US": return (i, r) -> routingNumber(r);
             case "CURRENCY_USD": return (i, r) -> money(1, doubleOr(p1, 10000), r);
             case "IBAN_LIKE": return (i, r) -> String.format(Locale.US, "DE%02d%018d", 10 + r.nextInt(89), Math.abs(r.nextLong()) % 1_000_000_000_000_000_000L);
+            case "IBAN": return ibanGenerator(p1, p2);
             case "BIC": return (i, r) -> letters(r, 4).toUpperCase(Locale.ROOT) + "DE" + letters(r, 2).toUpperCase(Locale.ROOT);
             case "RISK_SCORE": return (i, r) -> String.format(Locale.US, "%.3f", r.nextDouble());
 
@@ -240,6 +250,7 @@ public final class Generators {
             case "ALPHA": return (i, r) -> letters(r, intOr(p1, 12));
             case "NUMERIC_STRING": return (i, r) -> digits(r, intOr(p1, 10));
             case "ALPHANUMERIC": return (i, r) -> alphanumeric(r, intOr(p1, 12));
+            case "PATTERN": return PatternGenerator.compile(p1);
             case "BOOLEAN": return (i, r) -> String.valueOf(r.nextBoolean());
             case "BOOLEAN_WEIGHTED": return (i, r) -> String.valueOf(r.nextInt(100) < Math.max(0, Math.min(100, intOr(p1, 50))));
             case "ENUM":
@@ -253,9 +264,20 @@ public final class Generators {
             case "IPV4": return (i, r) -> "10." + r.nextInt(256) + "." + r.nextInt(256) + "." + (1 + r.nextInt(254));
             case "IPV6": return (i, r) -> "fd00:" + hex(r) + ":" + hex(r) + ":" + hex(r) + ":" + hex(r) + ":" + hex(r) + ":" + hex(r) + ":" + hex(r);
             case "MAC_ADDRESS": return (i, r) -> "02:" + macByte(r) + ":" + macByte(r) + ":" + macByte(r) + ":" + macByte(r) + ":" + macByte(r);
-            case "NORMAL_INT": return (i, r) -> String.valueOf((int) Math.round(doubleOr(p1, 0) + r.nextGaussian() * doubleOr(p2, 1)));
-            case "NORMAL_DECIMAL": return (i, r) -> String.format(Locale.US, "%.2f", doubleOr(p1, 0) + r.nextGaussian() * doubleOr(p2, 1));
-            case "WEIGHTED": return (i, r) -> weighted(r, (p1 == null || p1.isBlank()) ? "A:1" : p1);
+            case "NORMAL_INT": return (i, r) -> {
+                double sample = doubleOr(p1, 0) + r.nextGaussian() * doubleOr(p2, 1);
+                long rounded = Math.round(sample);
+                if (!Double.isFinite(sample) || rounded < Integer.MIN_VALUE || rounded > Integer.MAX_VALUE)
+                    throw new IllegalArgumentException("NORMAL_INT sample exceeds the 32-bit range; adjust mean and standard deviation");
+                return String.valueOf(rounded);
+            };
+            case "NORMAL_DECIMAL": return (i, r) -> {
+                double sample = doubleOr(p1, 0) + r.nextGaussian() * doubleOr(p2, 1);
+                if (!Double.isFinite(sample))
+                    throw new IllegalArgumentException("NORMAL_DECIMAL sample is not finite; adjust mean and standard deviation");
+                return String.format(Locale.US, "%.2f", sample);
+            };
+            case "WEIGHTED": return weightedGenerator((p1 == null || p1.isBlank()) ? "A:1" : p1);
             case "PADDED_SEQUENCE": return (i, r) -> {
                 int w = Math.max(1, intOr(p1, 8));
                 long offset = sequenceOffset == null ? 0L : Math.max(0L, sequenceOffset);
@@ -267,7 +289,7 @@ public final class Generators {
             case "CASE":
             case "DATE_AFTER":
             case "LOOKUP": return (i, r) -> null;
-            default: return (i, r) -> "GEN(" + name + ")#" + i;
+            default: throw new IllegalArgumentException("Generator has no runtime implementation: " + name);
         }
     }
 
@@ -368,7 +390,7 @@ public final class Generators {
         return rows.stream().filter(row -> wanted.contains(row.split(",")[1].toUpperCase(Locale.ROOT))).toList();
     }
 
-    private static String weighted(Random r, String spec) {
+    private static BiFunction<Long, Random, String> weightedGenerator(String spec) {
         String[] parts = spec.split("\\|");
         int total = 0;
         List<String> labels = new ArrayList<>();
@@ -382,13 +404,16 @@ public final class Generators {
             weights.add(w);
             total += w;
         }
-        if (labels.isEmpty()) return "F";
-        int pick = r.nextInt(total);
-        for (int i = 0; i < labels.size(); i++) {
-            pick -= weights.get(i);
-            if (pick < 0) return labels.get(i);
-        }
-        return labels.get(labels.size() - 1);
+        if (labels.isEmpty()) throw new IllegalArgumentException("At least one weight must be positive");
+        final int totalWeight = total;
+        return (row, random) -> {
+            int selection = random.nextInt(totalWeight);
+            for (int i = 0; i < labels.size(); i++) {
+                selection -= weights.get(i);
+                if (selection < 0) return labels.get(i);
+            }
+            throw new IllegalStateException("Weighted selection is outside the configured domain");
+        };
     }
 
     private static int intOr(String s, int d) {
@@ -404,8 +429,9 @@ public final class Generators {
     }
 
     private static int between(Random r, int min, int max) {
-        int lo = Math.min(min, max), hi = Math.max(min, max);
-        return lo + r.nextInt(Math.max(1, hi - lo + 1));
+        long span = (long) max - min + 1;
+        return span <= Integer.MAX_VALUE ? min + r.nextInt((int) span)
+                : (int) (min + r.nextLong(span));
     }
 
     private static double doubleBetween(Random r, double min, double max) {
@@ -422,7 +448,28 @@ public final class Generators {
             end = tmp;
         }
         long days = ChronoUnit.DAYS.between(start, end);
-        return start.plusDays(days <= 0 ? 0 : r.nextInt((int) Math.min(days + 1, Integer.MAX_VALUE))).format(DateTimeFormatter.ISO_LOCAL_DATE);
+        return start.plusDays(days <= 0 ? 0 : days < Integer.MAX_VALUE
+                ? r.nextInt((int) (days + 1)) : r.nextLong(days + 1)).format(DateTimeFormatter.ISO_LOCAL_DATE);
+    }
+
+    private static BiFunction<Long, Random, String> ibanGenerator(String countrySpec, String formatSpec) {
+        String country = countrySpec == null || countrySpec.isBlank() ? "DE" : countrySpec.trim().toUpperCase(Locale.ROOT);
+        boolean spaced = "SPACED".equalsIgnoreCase(formatSpec == null ? "" : formatSpec.trim());
+        return (row, random) -> {
+            String bban = switch (country) {
+                case "DE" -> digits(random, 18);
+                case "GB" -> randomChars(random, "ABCDEFGHIJKLMNOPQRSTUVWXYZ", 4) + digits(random, 14);
+                case "NL" -> randomChars(random, "ABCDEFGHIJKLMNOPQRSTUVWXYZ", 4) + digits(random, 10);
+                default -> throw new IllegalArgumentException("Unsupported IBAN country: " + country);
+            };
+            int remainder = 0;
+            for (char ch : (bban + country + "00").toCharArray()) {
+                String numeric = ch >= 'A' && ch <= 'Z' ? String.valueOf(ch - 'A' + 10) : String.valueOf(ch);
+                for (char digit : numeric.toCharArray()) remainder = (remainder * 10 + digit - '0') % 97;
+            }
+            String value = country + String.format(Locale.ROOT, "%02d", 98 - remainder) + bban;
+            return spaced ? value.replaceAll("(.{4})(?!$)", "$1 ") : value;
+        };
     }
 
     private static LocalDate dateOr(String s, LocalDate d) {

@@ -441,11 +441,13 @@ export function VirtualizationPage() {
                             <Badge variant="light" color={vdbStatusColor(vdb.status)}>
                               {vdb.status}
                             </Badge>
+                            {vdb.status === 'RECOVERY_REQUIRED' ? <Text size="xs" c="red" mt={4}>Do not use until recovery is verified.</Text> : null}
                           </Table.Td>
                           <Table.Td>
                             <Text size="xs" c="dimmed" className="virt-mono">
-                              {vdb.jdbcUrl}
+                              {vdb.dataSourceId ? sourceName(vdb.dataSourceId) : 'Connection unavailable'}
                             </Text>
+                            <Text size="xs" c="dimmed">Connection details are protected.</Text>
                           </Table.Td>
                           <Table.Td>
                             <Text size="sm">{snapshotName(vdb.currentSnapshotId || vdb.sourceSnapshotId)}</Text>

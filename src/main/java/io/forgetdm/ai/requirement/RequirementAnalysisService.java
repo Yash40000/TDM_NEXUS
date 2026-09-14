@@ -2,6 +2,7 @@ package io.forgetdm.ai.requirement;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.forgetdm.ai.AiAssistantService;
 import io.forgetdm.audit.AuditService;
 import io.forgetdm.common.ApiException;
 import io.forgetdm.security.AccessPrincipal;
@@ -156,23 +157,62 @@ public class RequirementAnalysisService {
 
     public List<RequirementContracts.Summary> list(int limit) {
         AccessPrincipal principal = principal();
-        return repository.listVisible(scope(principal), limit).stream().map(this::summary).toList();
+        return repository.listReadable(scope(principal), principal.hasPermission("provision.approve"), limit)
+                .stream().map(this::summary).toList();
     }
 
     public RequirementContracts.Detail get(long id) {
         AccessPrincipal principal = principal();
-        RequirementAnalysisRepository.StoredRequest request = visible(id, principal, false);
+        RequirementAnalysisRepository.StoredRequest request = repository.getReadable(
+                id, scope(principal), principal.hasPermission("provision.approve"));
+        assertOwnedOrReviewable(request, principal);
         return detail(request, principal);
+    }
+
+    public AiAssistantService.RequirementAiCatalog aiOptions() {
+        AccessPrincipal principal = principal();
+        AiAssistantService.RequirementAiCatalog catalog = engine.aiOptions();
+        if (canUseHostedAi(principal)) return catalog;
+        List<AiAssistantService.RequirementAiOption> options = catalog.options().stream().map(option ->
+                !"HOSTED".equals(option.mode()) ? option : new AiAssistantService.RequirementAiOption(
+                        option.id(), option.label(), option.mode(), option.model(), false,
+                        option.consentRequired(), option.sendsRequirementContentOffPlatform(),
+                        "Hosted Requirement AI is restricted to administrators during testing"))
+                .toList();
+        return new AiAssistantService.RequirementAiCatalog(catalog.hostedEgressEnabled(), options);
     }
 
     /** Synchronous analysis; persistence is CAS-protected after the private-model work finishes. */
     public RequirementContracts.Detail analyze(long id, String requestedProvider, String requestedModel) {
+        return analyze(id, requestedProvider, requestedModel, false);
+    }
+
+    public RequirementContracts.Detail analyze(long id, String requestedProvider, String requestedModel,
+                                               boolean hostedEgressApproved) {
+        return analyze(id, requestedProvider, requestedModel, hostedEgressApproved, null, null);
+    }
+
+    public RequirementContracts.Detail analyze(long id, String requestedProvider, String requestedModel,
+                                               boolean hostedEgressApproved, Integer expectedRevisionNo,
+                                               String expectedSourceContentHash) {
         AccessPrincipal principal = principal();
         RequirementAnalysisRepository.StoredRequest snapshot = visible(id, principal, false);
+        requireHostedAiPermission(id, principal, requestedProvider);
         requireMutable(snapshot.status(), "analyze");
         RequirementAnalysisRepository.StoredRevision source = repository.revision(id, snapshot.activeRevisionNo());
-        RequirementAnalysisEngine.Result result = engine.analyze(snapshot.title(), source.content(),
-                requestedProvider, requestedModel, sourceUnverified(snapshot));
+        validateHostedConsentSnapshot(requestedProvider, snapshot, source, expectedRevisionNo,
+                expectedSourceContentHash);
+        RequirementAnalysisEngine.Result result;
+        try {
+            authorizeHostedBeforeEgress(id, snapshot, source, principal, snapshot.title(), source.content(),
+                    source.sourceHash(), requestedProvider, requestedModel, hostedEgressApproved, "ANALYZE");
+            result = engine.analyze(snapshot.title(), source.content(), requestedProvider, requestedModel,
+                    sourceUnverified(snapshot), hostedEgressApproved, snapshot.sourceType());
+        } catch (ApiException exception) {
+            auditHostedPolicyRejection(id, requestedProvider, requestedModel, hostedEgressApproved,
+                    "ANALYZE_POLICY_REJECTED");
+            throw exception;
+        }
         String nextStatus = engine.readyForReview(result.analysis())
                 ? RequestStatus.READY_FOR_REVIEW.name() : RequestStatus.NEEDS_INPUT.name();
         String nextFingerprint = fingerprint(source.sourceHash(), result.analysis());
@@ -184,8 +224,9 @@ public class RequirementAnalysisService {
             repository.insertRevision(id, nextRevision, nextStatus, source.sourceRevision(), source.sourceHash(),
                     source.content(), json.valueToTree(result.analysis()), nextFingerprint,
                     "Analyzed immutable snapshot revision " + source.revisionNo(), result.providerId(),
-                    result.modelName(), result.modelAssisted(), principal.username(), requiredUserId(principal),
-                    "LOCAL_ONLY", "INTERNAL",
+                    result.modelName(), result.modelAssisted(), result.aiMode(), result.hostedEgressApproved(),
+                    principal.username(), requiredUserId(principal), redactionStatus(result),
+                    contentClassification(result),
                     source.retentionUntil());
             if (!repository.activateRevision(id, locked.activeRevisionNo(), nextRevision, nextStatus))
                 stale(locked.activeRevisionNo());
@@ -194,11 +235,20 @@ public class RequirementAnalysisService {
                     "Compiled a review-only requirement contract",
                     detail("storyCount", result.analysis().stories().size(), "testCaseCount",
                             result.analysis().testCases().size(), "blockerCount",
-                            blockerCount(result.analysis()), "modelAssisted", result.modelAssisted()));
+                            blockerCount(result.analysis()), "modelAssisted", result.modelAssisted(),
+                            "aiMode", result.aiMode(), "providerId", result.providerId(),
+                            "modelName", result.modelName(), "hostedEgressApproved",
+                            result.hostedEgressApproved()));
+            insertHostedAiEvidence(id, nextRevision, locked.activeRevisionNo(), nextFingerprint,
+                    principal, source.sourceHash(), result);
         });
+        Map<String, Object> aiEvidence = aiEvidence(result);
+        aiEvidence.put("expectedRevisionNo", snapshot.activeRevisionNo());
+        aiEvidence.put("fingerprint", nextFingerprint);
+        aiEvidence.put("status", nextStatus);
+        if (result.hostedEgressApproved()) aiEvidence.put("sourceContentHash", source.sourceHash());
         audit(id, "REQUIREMENT_ANALYZED", "Analyzed requirement without execution side effects",
-                Map.of("expectedRevisionNo", snapshot.activeRevisionNo(), "fingerprint", nextFingerprint,
-                        "status", nextStatus, "modelAssisted", result.modelAssisted()));
+                aiEvidence);
         return get(id);
     }
 
@@ -208,6 +258,7 @@ public class RequirementAnalysisService {
             throw ApiException.bad("expectedRevisionNo is required");
         }
         RequirementAnalysisRepository.StoredRequest snapshot = visible(id, principal, false);
+        requireHostedAiPermission(id, principal, raw.aiProvider());
         if (snapshot.activeRevisionNo() != raw.expectedRevisionNo()) stale(raw.expectedRevisionNo());
         requireMutable(snapshot.status(), "clarify");
         RequirementAnalysisRepository.StoredRevision previous = repository.revision(id, snapshot.activeRevisionNo());
@@ -220,8 +271,19 @@ public class RequirementAnalysisService {
         }
 
         boolean humanAmendsVerifiedSource = "API_VERIFIED".equals(snapshot.sourceVerificationStatus());
-        RequirementAnalysisEngine.Result result = engine.analyze(snapshot.title(), revisedContent,
-                raw.aiProvider(), raw.aiModel(), sourceUnverified(snapshot) || humanAmendsVerifiedSource);
+        RequirementAnalysisEngine.Result result;
+        try {
+            authorizeHostedBeforeEgress(id, snapshot, previous, principal, snapshot.title(), revisedContent,
+                    sourceHash, raw.aiProvider(), raw.aiModel(),
+                    Boolean.TRUE.equals(raw.hostedEgressApproved()), "CLARIFY");
+            result = engine.analyze(snapshot.title(), revisedContent, raw.aiProvider(), raw.aiModel(),
+                    sourceUnverified(snapshot) || humanAmendsVerifiedSource,
+                    Boolean.TRUE.equals(raw.hostedEgressApproved()), snapshot.sourceType());
+        } catch (ApiException exception) {
+            auditHostedPolicyRejection(id, raw.aiProvider(), raw.aiModel(),
+                    Boolean.TRUE.equals(raw.hostedEgressApproved()), "CLARIFY_POLICY_REJECTED");
+            throw exception;
+        }
         String nextStatus = engine.readyForReview(result.analysis())
                 ? RequestStatus.READY_FOR_REVIEW.name() : RequestStatus.NEEDS_INPUT.name();
         String nextFingerprint = fingerprint(sourceHash, result.analysis());
@@ -236,8 +298,9 @@ public class RequirementAnalysisService {
             repository.insertRevision(id, nextRevision, nextStatus, finalSourceRevision, sourceHash,
                     revisedContent, json.valueToTree(result.analysis()), nextFingerprint,
                     "Material human clarification of revision " + previous.revisionNo(), result.providerId(),
-                    result.modelName(), result.modelAssisted(), principal.username(), requiredUserId(principal),
-                    "LOCAL_ONLY", "INTERNAL",
+                    result.modelName(), result.modelAssisted(), result.aiMode(), result.hostedEgressApproved(),
+                    principal.username(), requiredUserId(principal), redactionStatus(result),
+                    contentClassification(result),
                     previous.retentionUntil());
             if (!repository.activateRevision(id, locked.activeRevisionNo(), nextRevision, nextStatus))
                 stale(locked.activeRevisionNo());
@@ -245,11 +308,20 @@ public class RequirementAnalysisService {
                     "CLARIFIED", principal.username(), requiredUserId(principal),
                     "Created and analyzed an immutable clarification revision",
                     detail("answerCount", safeAnswers(raw.answers()).size(), "sourceChanged",
-                            !sourceHash.equals(previous.sourceHash()), "blockerCount", blockerCount(result.analysis())));
+                            !sourceHash.equals(previous.sourceHash()), "blockerCount", blockerCount(result.analysis()),
+                            "aiMode", result.aiMode(), "providerId", result.providerId(),
+                            "modelName", result.modelName(), "hostedEgressApproved",
+                            result.hostedEgressApproved()));
+            insertHostedAiEvidence(id, nextRevision, raw.expectedRevisionNo(), nextFingerprint,
+                    principal, sourceHash, result);
         });
+        Map<String, Object> clarificationEvidence = aiEvidence(result);
+        clarificationEvidence.put("expectedRevisionNo", raw.expectedRevisionNo());
+        clarificationEvidence.put("sourceHash", sourceHash);
+        clarificationEvidence.put("fingerprint", nextFingerprint);
+        if (result.hostedEgressApproved()) clarificationEvidence.put("sourceContentHash", sourceHash);
         audit(id, "REQUIREMENT_CLARIFIED", "Created immutable material clarification",
-                Map.of("expectedRevisionNo", raw.expectedRevisionNo(), "sourceHash", sourceHash,
-                        "fingerprint", nextFingerprint));
+                clarificationEvidence);
         return get(id);
     }
 
@@ -273,7 +345,8 @@ public class RequirementAnalysisService {
 
         transactions.executeWithoutResult(status -> {
             RequirementAnalysisRepository.StoredRequest request = repository.lockVisible(id, scope(principal));
-            ownership.assertCanSee("requirement request", id, request.ownerUserId(), request.ownerGroupId(), request.visibility());
+            ownership.assertCanSee("requirement request", id, request.ownerUserId(),
+                    request.ownerGroupId(), request.visibility());
             RequirementAnalysisRepository.StoredRevision revision = repository.revision(id, request.activeRevisionNo());
             repository.insertFeedback(id, revision.revisionNo(), raw.rating(), comment,
                     json.valueToTree(labels), principal.username(), requiredUserId(principal));
@@ -393,8 +466,9 @@ public class RequirementAnalysisService {
             throw ApiException.bad("A rejection reason of at least 8 characters is required");
 
         transactions.executeWithoutResult(status -> {
-            RequirementAnalysisRepository.StoredRequest request = repository.lockVisible(id, scope(principal));
-            ownership.assertCanSee("requirement request", id, request.ownerUserId(), request.ownerGroupId(), request.visibility());
+            RequirementAnalysisRepository.StoredRequest request = repository.lockReadable(
+                    id, scope(principal), true);
+            assertOwnedOrReviewable(request, principal);
             if (request.activeRevisionNo() != raw.expectedRevisionNo()) stale(raw.expectedRevisionNo());
             if (!RequestStatus.READY_FOR_REVIEW.name().equals(request.status()))
                 throw ApiException.conflict("Only a READY_FOR_REVIEW requirement can be decided");
@@ -416,9 +490,10 @@ public class RequirementAnalysisService {
             String decisionStatus = approve ? RequestStatus.APPROVED.name() : RequestStatus.REJECTED.name();
             long decisionRevisionId = repository.insertRevision(id, decisionRevisionNo, decisionStatus,
                     reviewed.sourceRevision(), reviewed.sourceHash(), reviewed.content(), reviewed.analysis(),
-                    reviewed.fingerprint(), (approve ? "Approved" : "Rejected") + " reviewed revision " + reviewed.revisionNo(),
-                    reviewed.providerId(), reviewed.modelName(), reviewed.modelAssisted(), principal.username(),
-                    requiredUserId(principal), reviewed.redactionStatus(), reviewed.classification(), reviewed.retentionUntil());
+                     reviewed.fingerprint(), (approve ? "Approved" : "Rejected") + " reviewed revision " + reviewed.revisionNo(),
+                     reviewed.providerId(), reviewed.modelName(), reviewed.modelAssisted(), reviewed.aiMode(),
+                     reviewed.hostedEgressApproved(), principal.username(),
+                     requiredUserId(principal), reviewed.redactionStatus(), reviewed.classification(), reviewed.retentionUntil());
             boolean activated = repository.activateDecisionRevision(id, reviewed.revisionNo(), decisionRevisionNo,
                     RequestStatus.READY_FOR_REVIEW.name(), reviewed.fingerprint(), decisionStatus,
                     principal.username(), requiredUserId(principal), reason);
@@ -459,6 +534,7 @@ public class RequirementAnalysisService {
                 .map(event -> new RequirementContracts.Event(event.id(), event.revisionNo(), event.type(),
                         event.actor(), event.message(), event.detail(), event.createdAt())).toList();
         boolean terminal = Set.of("APPROVED", "REJECTED").contains(request.status());
+        boolean authorAccess = hasOwnedAccess(request, principal);
         boolean reviewer = principal.hasPermission("provision.approve")
                 && !Objects.equals(principal.userId(), request.ownerUserId())
                 && !Objects.equals(principal.userId(), active.createdByUserId());
@@ -466,9 +542,35 @@ public class RequirementAnalysisService {
                 active.content(), request.activeRevisionNo(), request.createdBy(), request.approvedBy(),
                 request.approvedAt(), request.rejectedBy(), request.rejectedAt(), request.rejectionReason(),
                 request.createdAt(), request.updatedAt(), revision, history, events,
-                !terminal && !"ANALYZING".equals(request.status()), true,
+                authorAccess && !terminal && !"ANALYZING".equals(request.status()), authorAccess,
                 reviewer && "READY_FOR_REVIEW".equals(request.status()),
                 reviewer && "READY_FOR_REVIEW".equals(request.status()));
+    }
+
+    private void assertOwnedOrReviewable(RequirementAnalysisRepository.StoredRequest request,
+                                         AccessPrincipal principal) {
+        if (hasOwnedAccess(request, principal) || hasApprovalReadAccess(request, principal)) return;
+        ownership.assertCanSee("requirement request", request.id(), request.ownerUserId(),
+                request.ownerGroupId(), request.visibility());
+    }
+
+    private boolean hasOwnedAccess(RequirementAnalysisRepository.StoredRequest request,
+                                   AccessPrincipal principal) {
+        if (principal.isAdmin() || Objects.equals(principal.userId(), request.ownerUserId())) return true;
+        return OwnershipGuard.GROUP.equals(request.visibility()) && request.ownerGroupId() != null
+                && principal.groupIds().contains(request.ownerGroupId());
+    }
+
+    private boolean hasApprovalReadAccess(RequirementAnalysisRepository.StoredRequest request,
+                                          AccessPrincipal principal) {
+        if (!principal.hasPermission("provision.approve")
+                || Objects.equals(principal.userId(), request.ownerUserId())) return false;
+        if (Objects.equals(principal.userId(), request.approvedByUserId())
+                || Objects.equals(principal.userId(), request.rejectedByUserId())) return true;
+        if (!RequestStatus.READY_FOR_REVIEW.name().equals(request.status())) return false;
+        RequirementAnalysisRepository.StoredRevision active = repository.revision(
+                request.id(), request.activeRevisionNo());
+        return !Objects.equals(principal.userId(), active.createdByUserId());
     }
 
     private RequirementContracts.Summary summary(RequirementAnalysisRepository.StoredRequest request) {
@@ -484,7 +586,8 @@ public class RequirementAnalysisService {
         RequirementContracts.Analysis analysis = analysis(row);
         return new RequirementContracts.RevisionDetail(row.id(), row.revisionNo(), row.status(), row.content(),
                 row.sourceRevision(), row.sourceHash(), row.fingerprint(), row.materialReason(), row.providerId(),
-                row.modelName(), row.modelAssisted(), row.createdBy(), row.createdAt(), analysis.stories(),
+                row.modelName(), row.modelAssisted(), row.aiMode(), row.hostedEgressApproved(),
+                row.redactionStatus(), row.classification(), row.createdBy(), row.createdAt(), analysis.stories(),
                 analysis.testCases(), analysis.dataRequirements(), analysis.entityMatches(), analysis.questions(),
                 analysis.findings(), analysis.manifest(), analysis.agentTrace(), analysis.schemaVersion(),
                 analysis.compilerVersion(), analysis.analyzedAt());
@@ -679,6 +782,136 @@ public class RequirementAnalysisService {
             audit.record(actor, action, "AI", "requirement-request", String.valueOf(id),
                     "Requirement request " + id, "SUCCESS", message, json.writeValueAsString(metadata));
         } catch (Exception exception) { throw new IllegalStateException("Could not write requirement audit metadata", exception); }
+    }
+
+    private static String redactionStatus(RequirementAnalysisEngine.Result result) {
+        return result.hostedEgressApproved() ? "HOSTED_EGRESS_APPROVED" : "LOCAL_ONLY";
+    }
+
+    private static String contentClassification(RequirementAnalysisEngine.Result result) {
+        return result.hostedEgressApproved() ? "CONFIDENTIAL" : "INTERNAL";
+    }
+
+    private static Map<String, Object> aiEvidence(RequirementAnalysisEngine.Result result) {
+        Map<String, Object> evidence = new LinkedHashMap<>();
+        evidence.put("aiMode", result.aiMode());
+        evidence.put("providerId", result.providerId());
+        evidence.put("modelName", result.modelName());
+        evidence.put("modelAssisted", result.modelAssisted());
+        evidence.put("hostedEgressApproved", result.hostedEgressApproved());
+        evidence.put("modelOutcome", modelOutcome(result));
+        List<Map<String, Object>> stageDiagnostics = stageDiagnostics(result);
+        if (!stageDiagnostics.isEmpty()) evidence.put("stageDiagnostics", stageDiagnostics);
+        return evidence;
+    }
+
+    private void insertHostedAiEvidence(long id, int revisionNo, int expectedRevisionNo,
+                                        String fingerprint, AccessPrincipal principal, String sourceContentHash,
+                                        RequirementAnalysisEngine.Result result) {
+        if (!result.hostedEgressApproved()) return;
+        repository.insertEvent(id, revisionNo, expectedRevisionNo, fingerprint,
+                "HOSTED_AI_" + modelOutcome(result), principal.username(), requiredUserId(principal),
+                "Recorded hosted Requirement AI attempt without content, endpoint, response body, or credentials",
+                detail("aiMode", result.aiMode(), "providerId", result.providerId(),
+                        "modelName", result.modelName(), "hostedEgressApproved", true,
+                        "sourceContentHash", sourceContentHash, "modelOutcome", modelOutcome(result),
+                        "stageDiagnostics", stageDiagnostics(result)));
+    }
+
+    private static List<Map<String, Object>> stageDiagnostics(RequirementAnalysisEngine.Result result) {
+        if (result == null || result.analysis() == null || result.analysis().agentTrace() == null) return List.of();
+        return result.analysis().agentTrace().stream()
+                .filter(trace -> trace != null && trace.modelDiagnostic() != null)
+                .map(trace -> {
+                    RequirementContracts.ModelDiagnostic diagnostic = trace.modelDiagnostic();
+                    Map<String, Object> retained = new LinkedHashMap<>();
+                    retained.put("stage", trace.stage());
+                    retained.put("category", diagnostic.category());
+                    if (diagnostic.httpStatus() != null) retained.put("httpStatus", diagnostic.httpStatus());
+                    if (diagnostic.providerCode() != null) retained.put("providerCode", diagnostic.providerCode());
+                    if (diagnostic.finishReason() != null) retained.put("finishReason", diagnostic.finishReason());
+                    if (diagnostic.requestId() != null) retained.put("requestId", diagnostic.requestId());
+                    if (diagnostic.usage() != null) retained.put("usage", diagnostic.usage());
+                    return Map.copyOf(retained);
+                }).toList();
+    }
+
+    private void authorizeHostedBeforeEgress(
+            long id, RequirementAnalysisRepository.StoredRequest snapshot,
+            RequirementAnalysisRepository.StoredRevision sourceRevision, AccessPrincipal principal,
+            String title, String content, String sourceContentHash, String providerId, String modelName,
+            boolean hostedEgressApproved, String operation) {
+        if (!engine.isHostedProvider(providerId)) return;
+        AiAssistantService.RequirementModelSelection selection = engine.authorizeModelSelection(
+                title, content, providerId, modelName, hostedEgressApproved, snapshot.sourceType())
+                .filter(value -> "HOSTED".equals(value.mode()) && value.hostedEgressApproved())
+                .orElseThrow(() -> ApiException.bad("Hosted Requirement AI authorization was not admitted"));
+        JsonNode evidence = detail("operation", operation, "aiMode", selection.mode(),
+                "providerId", selection.providerId(), "modelName", selection.modelName(),
+                "hostedEgressApproved", true, "sourceContentHash", sourceContentHash);
+        repository.insertEvent(id, sourceRevision.revisionNo(), snapshot.activeRevisionNo(),
+                sourceRevision.fingerprint(), "HOSTED_AI_AUTHORIZED", principal.username(),
+                requiredUserId(principal),
+                "Persisted exact hosted AI authorization before provider invocation", evidence);
+        audit(id, "REQUIREMENT_HOSTED_AI_AUTHORIZED",
+                "Persisted hosted AI authorization before provider invocation",
+                Map.of("operation", operation, "aiMode", selection.mode(),
+                        "providerId", selection.providerId(), "modelName", selection.modelName(),
+                        "hostedEgressApproved", true, "sourceContentHash", sourceContentHash,
+                        "authorizedRevisionNo", sourceRevision.revisionNo()));
+    }
+
+    private void validateHostedConsentSnapshot(
+            String providerId, RequirementAnalysisRepository.StoredRequest snapshot,
+            RequirementAnalysisRepository.StoredRevision source, Integer expectedRevisionNo,
+            String expectedSourceContentHash) {
+        if (!engine.isHostedProvider(providerId)) return;
+        if (expectedRevisionNo == null)
+            throw ApiException.bad("expectedRevisionNo is required for hosted Requirement AI consent");
+        if (expectedSourceContentHash == null || expectedSourceContentHash.isBlank())
+            throw ApiException.bad("expectedSourceContentHash is required for hosted Requirement AI consent");
+        String expectedHash = lowerHex(expectedSourceContentHash, "expectedSourceContentHash");
+        if (snapshot.activeRevisionNo() != expectedRevisionNo)
+            throw ApiException.conflict("Hosted AI consent was given for requirement revision " +
+                    expectedRevisionNo + "; reload the current revision before analysis");
+        if (!constantTimeEquals(source.sourceHash(), expectedHash))
+            throw ApiException.conflict("Hosted AI consent source hash no longer matches the active requirement snapshot");
+    }
+
+    private static String modelOutcome(RequirementAnalysisEngine.Result result) {
+        if (!result.hostedEgressApproved()) return result.modelAssisted() ? "USED" : "NOT_USED";
+        long modelStages = result.analysis().agentTrace().stream()
+                .filter(trace -> Set.of("TEST_DESIGN", "DATA_PLANNING").contains(trace.stage())).count();
+        long completed = result.analysis().agentTrace().stream()
+                .filter(trace -> Set.of("TEST_DESIGN", "DATA_PLANNING").contains(trace.stage()))
+                .filter(trace -> trace.modelAssisted() && "COMPLETED".equals(trace.status())).count();
+        if (completed == 0) return "FALLBACK";
+        return completed == modelStages ? "USED" : "PARTIAL_FALLBACK";
+    }
+
+    private void requireHostedAiPermission(long id, AccessPrincipal principal, String providerId) {
+        if (engine.isHostedProvider(providerId) && !canUseHostedAi(principal)) {
+            auditHostedPolicyRejection(id, providerId, null, false, "PERMISSION_REJECTED");
+            throw ApiException.forbidden("Hosted Requirement AI is restricted to administrators during testing");
+        }
+    }
+
+    private void auditHostedPolicyRejection(long id, String providerId, String modelName,
+                                            boolean consentRequested, String reason) {
+        if (!engine.isHostedProvider(providerId)) return;
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("aiMode", "HOSTED");
+        metadata.put("providerId", providerId);
+        if (modelName != null && !modelName.isBlank())
+            metadata.put("requestedModelHash", RequirementAnalysisEngine.sha256(modelName));
+        metadata.put("hostedEgressApproved", consentRequested);
+        metadata.put("outcome", reason);
+        audit(id, "REQUIREMENT_HOSTED_AI_REJECTED",
+                "Hosted Requirement AI request was rejected; this event does not assert provider invocation", metadata);
+    }
+
+    private static boolean canUseHostedAi(AccessPrincipal principal) {
+        return principal.isAdmin();
     }
 
     private static int blockerCount(RequirementContracts.Analysis analysis) {

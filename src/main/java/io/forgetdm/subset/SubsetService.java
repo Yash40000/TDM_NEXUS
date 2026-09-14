@@ -260,7 +260,7 @@ public class SubsetService {
                     }
                     Set<String> parentValues = parent.pkValues();
                     if (!e.parentColumn().equalsIgnoreCase(parent.pkColumn())) {
-                        parentValues = selectColumnIn(c, schema, e.parentTable(), e.parentColumn(), e.parentColumn(), parent.pkValues());
+                        parentValues = selectColumnIn(c, schema, e.parentTable(), e.parentColumn(), parent.pkColumn(), parent.pkValues());
                     }
                     LinkedHashSet<String> childKeys = selectKeysIn(c, schema, e.childTable(), childPk.get(), e.childColumn(), parentValues);
                     changed |= merge(plan, e.childTable(), childPk.get(), childKeys);

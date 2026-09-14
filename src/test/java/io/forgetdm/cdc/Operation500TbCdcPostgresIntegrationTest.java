@@ -61,11 +61,14 @@ class Operation500TbCdcPostgresIntegrationTest {
             int polls = 0;
             int largestPoll = 0;
             for (; polls < 30 && changes.size() < 1125; polls++) {
-                CdcProvider.PollResult result = provider.poll(ds, capture, 200, 4_000);
-                largestPoll = Math.max(largestPoll, result.changes().size());
-                changes.addAll(result.changes().stream().filter(c -> table.equals(c.table)).toList());
-                capture.setConfirmedLsn(result.confirmedLsn());
-                if (result.reachedEnd() && changes.size() >= 1125) break;
+                try (CdcProvider.PollResult result = provider.poll(ds, capture, 200, 4_000)) {
+                    largestPoll = Math.max(largestPoll, result.changes().size());
+                    changes.addAll(result.changes().stream().filter(c -> table.equals(c.table)).toList());
+                    capture.setConfirmedLsn(result.confirmedLsn());
+                    // Decoder-only fixture has no durable application store: deliberately do not
+                    // acknowledge. Production acknowledgement is tested through CdcService.
+                    if (result.reachedEnd() && changes.size() >= 1125) break;
+                }
             }
             Map<String, Long> counts = changes.stream().collect(java.util.stream.Collectors.groupingBy(c -> c.op, LinkedHashMap::new, java.util.stream.Collectors.counting()));
             assertEquals(1000L, counts.getOrDefault("I", 0L));

@@ -76,6 +76,7 @@ export function EngineHealth({
   const logical = Number(pool?.logicalBytes || 0);
   const dedup = pool?.dedupRatio ? Number(pool.dedupRatio).toFixed(1) : '1.0';
   const savedPct = logical > 0 ? Math.min(100, Math.round((1 - stored / logical) * 100)) : 0;
+  const scopedStorage = pool?.physicalMetricsScope === 'ADMIN_ONLY';
 
   return (
     <Stack gap="sm">
@@ -86,21 +87,21 @@ export function EngineHealth({
               Storage pool
             </Text>
             <Group gap={6}>
-              <Badge variant="light" color={pool?.encryptedAtRest ? 'green' : 'yellow'}>
+              {scopedStorage ? <Badge variant="light" color="gray">Visible inventory</Badge> : <><Badge variant="light" color={pool?.encryptedAtRest ? 'green' : 'yellow'}>
                 {pool?.encryptedAtRest ? 'AES-256-GCM' : 'unencrypted'}
               </Badge>
               <Badge variant="light" color="blue">
                 {dedup}× dedup
-              </Badge>
+              </Badge></>}
             </Group>
           </Group>
           <Text size="xl" fw={850}>
-            {formatBytes(stored)}
+            {formatBytes(scopedStorage ? logical : stored)}
           </Text>
           <Text size="xs" c="dimmed">
-            stored for {formatBytes(logical)} logical · {savedPct}% saved
+            {scopedStorage ? 'Visible logical data. Physical storage metrics are restricted to administrators.' : <>stored for {formatBytes(logical)} logical · {savedPct}% saved</>}
           </Text>
-          <Progress value={savedPct} size="sm" color="green" mt={8} />
+          {!scopedStorage ? <Progress value={savedPct} size="sm" color="green" mt={8} /> : null}
         </Paper>
 
         <Paper className="forge-card virt-metric" p="md">

@@ -5,6 +5,7 @@ import { Badge, Button, Checkbox, Group, Select, Stack, Text, TextInput, Textare
 import { NameInput } from '@/components/name-input';
 import { notifications } from '@mantine/notifications';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import Link from 'next/link';
 
 import { useConfirm } from '@/components/confirm';
 import { apiFetch, apiPost } from '@/lib/api';
@@ -302,6 +303,11 @@ export function FlowStudio({
   return (
     <Stack gap="md">
       {confirmElement}
+
+      <Group justify="space-between" gap="sm">
+        <Text size="sm" c="dimmed">For saved REST request sequences, linked API data, and approved execution, open API Flow Studio.</Text>
+        <Button component={Link} href="/flow-studio" size="sm" variant="light">Open API Flow Studio</Button>
+      </Group>
 
       <Group gap="xs" align="flex-end" wrap="wrap">
         {flows.length ? (

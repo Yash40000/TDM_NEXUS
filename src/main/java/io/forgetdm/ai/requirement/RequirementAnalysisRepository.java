@@ -43,9 +43,10 @@ public class RequirementAnalysisRepository {
                                  String sourceRevision, String sourceHash, String content,
                                  boolean sourceContentRedacted, String redactionStatus,
                                  String classification, Instant retentionUntil, JsonNode analysis,
-                                 String fingerprint, String materialReason, String providerId,
-                                 String modelName, boolean modelAssisted, String createdBy,
-                                 Long createdByUserId, Instant createdAt) {}
+                                  String fingerprint, String materialReason, String providerId,
+                                  String modelName, boolean modelAssisted, String aiMode,
+                                  boolean hostedEgressApproved, String createdBy,
+                                  Long createdByUserId, Instant createdAt) {}
 
     public record StoredEvent(long id, long requestId, Integer revisionNo,
                               Integer expectedRevisionNo, String fingerprint, String type,
@@ -118,6 +119,19 @@ public class RequirementAnalysisRepository {
                                String providerId, String modelName, boolean modelAssisted,
                                String actor, long actorUserId, String redactionStatus, String classification,
                                Instant retentionUntil) {
+        return insertRevision(requestId, revisionNo, status, sourceRevision, sourceHash, content,
+                analysis, fingerprint, materialReason, providerId, modelName, modelAssisted,
+                modelAssisted ? "LOCAL" : "DETERMINISTIC", false, actor, actorUserId,
+                redactionStatus, classification, retentionUntil);
+    }
+
+    public long insertRevision(long requestId, int revisionNo, String status,
+                               String sourceRevision, String sourceHash, String content,
+                               JsonNode analysis, String fingerprint, String materialReason,
+                               String providerId, String modelName, boolean modelAssisted,
+                               String aiMode, boolean hostedEgressApproved,
+                               String actor, long actorUserId, String redactionStatus, String classification,
+                               Instant retentionUntil) {
         KeyHolder keys = new GeneratedKeyHolder();
         jdbc.update(connection -> {
             PreparedStatement statement = connection.prepareStatement(
@@ -125,7 +139,8 @@ public class RequirementAnalysisRepository {
                             "request_id,revision_no,revision_status,source_revision,source_hash,source_content," +
                             "source_content_redacted,redaction_status,content_classification,retention_until," +
                             "analysis_json,plan_fingerprint,material_reason,provider_id,model_name,model_assisted," +
-                            "created_by,created_by_user_id,created_at) VALUES(?,?,?,?,?,?,FALSE,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            "ai_mode,hosted_egress_approved,created_by,created_by_user_id,created_at) " +
+                            "VALUES(?,?,?,?,?,?,FALSE,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     new String[]{"id"});
             int index = 0;
             statement.setLong(++index, requestId);
@@ -143,6 +158,8 @@ public class RequirementAnalysisRepository {
             statement.setString(++index, providerId);
             statement.setString(++index, modelName);
             statement.setBoolean(++index, modelAssisted);
+            statement.setString(++index, aiMode);
+            statement.setBoolean(++index, hostedEgressApproved);
             statement.setString(++index, actor);
             statement.setLong(++index, actorUserId);
             statement.setTimestamp(++index, timestamp(Instant.now()));
@@ -161,10 +178,33 @@ public class RequirementAnalysisRepository {
         return rows.get(0);
     }
 
+    /**
+     * Approval-only access deliberately crosses private/group ownership for an independent
+     * provision approver, but only while the request awaits review or when that same user is the
+     * recorded terminal reviewer. All authoring paths continue to use lockVisible/getVisible.
+     */
+    public StoredRequest lockReadable(long id, VisibilityScope scope, boolean approvalReviewer) {
+        ScopedPredicate readable = requestReadAccess(scope, approvalReviewer, "");
+        List<Object> arguments = new ArrayList<>(); arguments.add(id); arguments.addAll(readable.arguments());
+        List<StoredRequest> rows = jdbc.query(requestSql() + " WHERE id=?" + readable.sql() + " FOR UPDATE",
+                requestMapper(), arguments.toArray());
+        if (rows.isEmpty()) throw ApiException.notFound("Requirement request " + id + " not found");
+        return rows.get(0);
+    }
+
     public StoredRequest getVisible(long id, VisibilityScope scope) {
         ScopedPredicate visible = visibility(scope, "");
         List<Object> arguments = new ArrayList<>(); arguments.add(id); arguments.addAll(visible.arguments());
         List<StoredRequest> rows = jdbc.query(requestSql() + " WHERE id=?" + visible.sql(),
+                requestMapper(), arguments.toArray());
+        if (rows.isEmpty()) throw ApiException.notFound("Requirement request " + id + " not found");
+        return rows.get(0);
+    }
+
+    public StoredRequest getReadable(long id, VisibilityScope scope, boolean approvalReviewer) {
+        ScopedPredicate readable = requestReadAccess(scope, approvalReviewer, "");
+        List<Object> arguments = new ArrayList<>(); arguments.add(id); arguments.addAll(readable.arguments());
+        List<StoredRequest> rows = jdbc.query(requestSql() + " WHERE id=?" + readable.sql(),
                 requestMapper(), arguments.toArray());
         if (rows.isEmpty()) throw ApiException.notFound("Requirement request " + id + " not found");
         return rows.get(0);
@@ -179,6 +219,18 @@ public class RequirementAnalysisRepository {
         return jdbc.query(requestSql() + " WHERE 1=1" + visible.sql()
                         + " ORDER BY updated_at DESC,id DESC LIMIT " + limit,
                 requestMapper(), visible.arguments().toArray());
+    }
+
+    public List<StoredRequest> listReadable(VisibilityScope scope, boolean approvalReviewer,
+                                            int requestedLimit) {
+        int limit = Math.max(1, Math.min(200, requestedLimit));
+        if (scope.administrator()) {
+            return jdbc.query(requestSql() + " ORDER BY updated_at DESC,id DESC LIMIT " + limit, requestMapper());
+        }
+        ScopedPredicate readable = requestReadAccess(scope, approvalReviewer, "");
+        return jdbc.query(requestSql() + " WHERE 1=1" + readable.sql()
+                        + " ORDER BY updated_at DESC,id DESC LIMIT " + limit,
+                requestMapper(), readable.arguments().toArray());
     }
 
     public StoredRevision revision(long requestId, int revisionNo) {
@@ -365,6 +417,34 @@ public class RequirementAnalysisRepository {
         return new ScopedPredicate(sql + ")", List.copyOf(arguments));
     }
 
+    private static ScopedPredicate requestReadAccess(VisibilityScope scope, boolean approvalReviewer,
+                                                     String prefix) {
+        if (scope.administrator()) return new ScopedPredicate("", List.of());
+        String outerRequestPrefix = prefix == null || prefix.isBlank()
+                ? "forge_ai_requirement_requests." : prefix;
+        List<Object> arguments = new ArrayList<>();
+        arguments.add(scope.ownerUserId());
+        String predicate = "((" + prefix + "visibility='PRIVATE' AND " + prefix + "owner_user_id=?)";
+        if (!scope.ownerGroupIds().isEmpty()) {
+            predicate += " OR (" + prefix + "visibility='GROUP' AND " + prefix + "owner_group_id IN (" +
+                    String.join(",", Collections.nCopies(scope.ownerGroupIds().size(), "?")) + "))";
+            arguments.addAll(scope.ownerGroupIds());
+        }
+        if (approvalReviewer) {
+            predicate += " OR (" + prefix + "status='READY_FOR_REVIEW' AND " + prefix + "owner_user_id<>? " +
+                    "AND EXISTS(SELECT 1 FROM forge_ai_requirement_revisions review_revision WHERE " +
+                    "review_revision.request_id=" + outerRequestPrefix + "id AND " +
+                    "review_revision.revision_no=" + outerRequestPrefix + "active_revision_no AND " +
+                    "review_revision.created_by_user_id<>?))" +
+                    " OR (" + prefix + "approved_by_user_id=? OR " + prefix + "rejected_by_user_id=?)";
+            arguments.add(scope.ownerUserId());
+            arguments.add(scope.ownerUserId());
+            arguments.add(scope.ownerUserId());
+            arguments.add(scope.ownerUserId());
+        }
+        return new ScopedPredicate(" AND " + predicate + ")", List.copyOf(arguments));
+    }
+
     private String requestSql() {
         return "SELECT id,title,source_type,source_provider,source_project,source_external_id," +
                 "source_external_url,source_query,source_verification_status,content_classification,retention_until," +
@@ -392,7 +472,8 @@ public class RequirementAnalysisRepository {
         return "SELECT id,request_id,revision_no,revision_status,source_revision,source_hash," +
                 "source_content,source_content_redacted,redaction_status,content_classification," +
                 "retention_until,analysis_json,plan_fingerprint,material_reason,provider_id,model_name," +
-                "model_assisted,created_by,created_by_user_id,created_at FROM forge_ai_requirement_revisions";
+                "model_assisted,ai_mode,hosted_egress_approved,created_by,created_by_user_id,created_at " +
+                "FROM forge_ai_requirement_revisions";
     }
 
     private RowMapper<StoredRevision> revisionMapper() {
@@ -404,7 +485,8 @@ public class RequirementAnalysisRepository {
                 instant(rs.getTimestamp("retention_until")), read(rs.getString("analysis_json")),
                 rs.getString("plan_fingerprint"), rs.getString("material_reason"),
                 rs.getString("provider_id"), rs.getString("model_name"),
-                rs.getBoolean("model_assisted"), rs.getString("created_by"),
+                rs.getBoolean("model_assisted"), rs.getString("ai_mode"),
+                rs.getBoolean("hosted_egress_approved"), rs.getString("created_by"),
                 rs.getLong("created_by_user_id"),
                 instant(rs.getTimestamp("created_at")));
     }

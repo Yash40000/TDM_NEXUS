@@ -1,5 +1,6 @@
 package io.forgetdm.virtualization;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import jakarta.persistence.*;
 
 import java.time.Instant;
@@ -38,12 +39,14 @@ public class VirtualDatabaseEntity {
     public void setCurrentSnapshotId(Long currentSnapshotId) { this.currentSnapshotId = currentSnapshotId; }
     public Long getDataSourceId() { return dataSourceId; }
     public void setDataSourceId(Long dataSourceId) { this.dataSourceId = dataSourceId; }
+    @JsonIgnore
     public String getJdbcUrl() { return jdbcUrl; }
     public void setJdbcUrl(String jdbcUrl) { this.jdbcUrl = jdbcUrl; }
     public String getSchemaName() { return schemaName; }
     public void setSchemaName(String schemaName) { this.schemaName = schemaName; }
     public String getUsername() { return username; }
     public void setUsername(String username) { this.username = username; }
+    @JsonIgnore
     public String getPassword() { return password; }
     public void setPassword(String password) { this.password = password; }
     public String getStoragePath() { return storagePath; }

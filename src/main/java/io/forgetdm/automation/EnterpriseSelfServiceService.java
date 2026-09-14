@@ -28,6 +28,9 @@ import java.util.*;
 
 @Service
 public class EnterpriseSelfServiceService {
+    private static final String LEGACY_REQUESTER_DISABLED =
+            "Direct catalog requests are retired. Start from a requirement to extract existing data " +
+            "through an approved Entity Architecture and download the governed output.";
     private static final Set<String> PRODUCT_TYPES = Set.of(
             "DATASCOPE", "SYNTHETIC", "MAPPING", "RESERVATION",
             "VDB_PROVISION", "VDB_REFRESH", "VDB_ROLLBACK");
@@ -64,36 +67,17 @@ public class EnterpriseSelfServiceService {
     public record Comment(String message) {}
 
     public List<Map<String, Object>> catalog(String query, String category, String type) {
-        syncLegacyDataScopeProducts();
-        StringBuilder sql = new StringBuilder("SELECT * FROM self_service_products WHERE enabled=TRUE");
-        List<Object> args = new ArrayList<>();
-        if (clean(type) != null) { sql.append(" AND product_type=?"); args.add(type.trim().toUpperCase(Locale.ROOT)); }
-        if (clean(category) != null) { sql.append(" AND LOWER(category)=LOWER(?)"); args.add(category.trim()); }
-        if (clean(query) != null) {
-            sql.append(" AND (LOWER(label) LIKE ? OR LOWER(COALESCE(description,'')) LIKE ? OR LOWER(COALESCE(tags,'')) LIKE ?)");
-            String like = "%" + query.trim().toLowerCase(Locale.ROOT) + "%"; args.add(like); args.add(like); args.add(like);
-        }
-        sql.append(" ORDER BY category,label");
-        return jdbc.query(sql.toString(), (rs, rowNum) -> {
-            Map<String, Object> out = new LinkedHashMap<>();
-            out.put("id", rs.getString("id")); out.put("productType", rs.getString("product_type"));
-            out.put("artifactId", rs.getString("artifact_id")); out.put("artifactVersion", rs.getObject("artifact_version"));
-            out.put("label", rs.getString("label")); out.put("description", rs.getString("description"));
-            out.put("category", rs.getString("category")); out.put("tags", csv(rs.getString("tags")));
-            out.put("ownerUsername", rs.getString("owner_username")); out.put("approvalMode", rs.getString("approval_mode"));
-            out.put("questionnaire", parseMap(rs.getString("questionnaire_json")));
-            Map<String, Object> guardrails = parseMap(rs.getString("guardrails_json"));
-            out.put("guardrails", guardrails);
-            out.put("capabilities", capabilityContract(rs.getString("product_type"), guardrails));
-            out.put("allowedEnvironments", csv(rs.getString("allowed_environments")));
-            out.put("deliveryInstructions", rs.getString("delivery_instructions"));
-            out.put("updatedAt", instant(rs.getTimestamp("updated_at")));
-            return out;
-        }, args.toArray());
+        // The v2 catalog can launch database provisioning, synthetic generation, mappings,
+        // reservations, and VDB operations. None is proof of the new requester contract:
+        // existing-data extraction through a pinned Entity Architecture into a governed file.
+        // Keep legacy definitions available to managers via /products and /candidates, but never
+        // expose them as requester-selectable products.
+        return List.of();
     }
 
     public List<Map<String, Object>> products() {
         requireManager();
+        syncLegacyDataScopeProducts();
         return jdbc.queryForList("SELECT id AS \"id\",product_type AS \"productType\",artifact_id AS \"artifactId\",label AS \"label\",category AS \"category\",enabled AS \"enabled\",approval_mode AS \"approvalMode\",owner_username AS \"ownerUsername\",updated_at AS \"updatedAt\" FROM self_service_products ORDER BY updated_at DESC");
     }
 
@@ -157,43 +141,8 @@ public class EnterpriseSelfServiceService {
 
     @Transactional
     public Map<String, Object> request(OrderRequest request) {
-        AccessPrincipal actor = current();
-        Map<String, Object> product = product(required(request == null ? null : request.productId(), "Product"));
-        if (!Boolean.TRUE.equals(product.get("enabled"))) throw ApiException.bad("This catalog product is not currently available");
-        String purpose = required(request.purpose(), "Test objective / business purpose");
-        if (purpose.length() > 1000) throw ApiException.bad("Purpose must be 1000 characters or fewer");
-        validateOrder(request, product);
-        String approvalMode = String.valueOf(product.get("approvalMode"));
-        boolean adminBypass = actor.hasPermission("admin.all");
-        boolean preApproved = adminBypass || "NONE".equals(approvalMode);
-        String status = preApproved ? "APPROVED" : "PENDING_APPROVAL";
-        Long decisionById = adminBypass ? actor.userId() : null;
-        String decisionBy = adminBypass ? actor.username() : preApproved ? "PRODUCT_POLICY" : null;
-        String decisionNote = adminBypass ? "Administrator bypass policy" : preApproved ? "Pre-approved catalog product policy" : null;
-        String id = UUID.randomUUID().toString(); Instant now = Instant.now();
-        jdbc.update("INSERT INTO self_service_orders(id,product_id,product_type,artifact_id,product_label,requested_by_id,requested_by,purpose,test_type,environment,parameters_json,requested_volume,requested_variety,delivery_mode,reservation_requested,reservation_hours,schedule_at,status,decision_by_id,decision_by,decision_note,decided_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                id, product.get("id"), product.get("productType"), product.get("artifactId"), product.get("label"),
-                actor.userId(), actor.username(), purpose, clean(request.testType()), clean(request.environment()),
-                toJson(request.parameters() == null ? Map.of() : request.parameters()), request.requestedVolume(), clean(request.requestedVariety()),
-                clean(request.deliveryMode()), Boolean.TRUE.equals(request.reservationRequested()), request.reservationHours(),
-                request.scheduleAt() == null ? null : ts(request.scheduleAt()), status,
-                decisionById, decisionBy, decisionNote, preApproved ? ts(now) : null, ts(now), ts(now));
-        event(id, "REQUESTED", actor.username(), purpose, Map.of(
-                "status", status,
-                "approvalMode", adminBypass ? "ADMIN_BYPASS" : approvalMode));
-        if (preApproved) {
-            event(id, "APPROVED", decisionBy, decisionNote,
-                    Map.of("approvalMode", adminBypass ? "ADMIN_BYPASS" : "PRODUCT_POLICY"));
-        }
-        audit.record(actor.username(), "SELF_SERVICE_ORDER_REQUESTED", "SELF_SERVICE",
-                "self-service-order", id, String.valueOf(product.get("label")), "SUCCESS",
-                "Requested self-service product",
-                toJson(Map.of("productId", String.valueOf(product.get("id")),
-                        "productType", String.valueOf(product.get("productType")),
-                        "status", status, "approvalMode", adminBypass ? "ADMIN_BYPASS" : approvalMode,
-                        "purposeLength", purpose.length())));
-        integrations.emit("SELF_SERVICE_REQUESTED", Map.of("requestId", id, "productId", product.get("id"), "requestedBy", actor.username(), "purpose", purpose));
-        return get(id);
+        current();
+        throw legacyRequesterDisabled();
     }
 
     public List<Map<String, Object>> orders() {
@@ -240,28 +189,11 @@ public class EnterpriseSelfServiceService {
         AccessPrincipal actor = current(); Map<String, Object> order = rawOrder(id);
         long requester = ((Number) order.get("requested_by_id")).longValue();
         if (actor.userId() != requester && !actor.hasPermission("admin.all")) throw ApiException.forbidden("Only the requester or an administrator can launch this request");
-        if (!"APPROVED".equals(order.get("status"))) throw ApiException.bad("Request must be approved before launch");
-        Timestamp scheduled = (Timestamp) order.get("schedule_at");
-        if (scheduled != null && scheduled.toInstant().isAfter(Instant.now())) throw ApiException.bad("This request is scheduled for " + scheduled.toInstant());
-        Map<String, Object> product = product(String.valueOf(order.get("product_id")));
-        if (!Boolean.TRUE.equals(product.get("enabled"))) throw ApiException.bad("This catalog product has been disabled");
-        Map<String, Object> parameters = parseMap((String) order.get("parameters_json"));
-        if (order.get("requested_volume") != null) parameters.put("_requestedVolume", order.get("requested_volume"));
-        ProvisioningService.ApprovalEvidence approvalEvidence = new ProvisioningService.ApprovalEvidence(
-                "SELF_SERVICE_ORDER", id,
-                firstText(str(order.get("decision_by")), str(order.get("requested_by")), "PRODUCT_POLICY"),
-                firstText(str(order.get("decision_note")), "Approved self-service request"));
-        Execution execution = execute(String.valueOf(order.get("product_type")), String.valueOf(order.get("artifact_id")), parameters, order, approvalEvidence);
-        Instant now = Instant.now();
-        jdbc.update("UPDATE self_service_orders SET status='SUBMITTED',run_type=?,run_ref=?,result_json=?,fulfilled_at=?,updated_at=? WHERE id=? AND status='APPROVED'",
-                execution.type(), execution.reference(), toJson(execution.result()), ts(now), ts(now), id);
-        event(id, "SUBMITTED", actor.username(), "Execution submitted", execution.result());
-        audit.record(actor.username(), "SELF_SERVICE_ORDER_FULFILLED", "SELF_SERVICE",
-                "self-service-order", id, String.valueOf(order.get("product_label")), "SUCCESS",
-                "Fulfilled self-service order",
-                toJson(Map.of("runType", execution.type(), "runRef", execution.reference())));
-        integrations.emit("SELF_SERVICE_FULFILLED", Map.of("requestId", id, "runId", execution.reference(), "runType", execution.type()));
-        return get(id);
+        throw legacyRequesterDisabled();
+    }
+
+    private static ApiException legacyRequesterDisabled() {
+        return ApiException.conflict(LEGACY_REQUESTER_DISABLED);
     }
 
     public Map<String, Object> executionStatus(String id) {

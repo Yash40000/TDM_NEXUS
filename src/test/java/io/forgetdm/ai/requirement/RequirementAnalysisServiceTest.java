@@ -17,6 +17,7 @@ import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -48,7 +49,8 @@ class RequirementAnalysisServiceTest {
                 () -> context.service().get(requestId)));
         assertThrows(ApiException.class, () -> AccessContext.callAs(outsider(), null,
                 () -> context.service().analyze(requestId, null, null)));
-        verify(context.engine(), never()).analyze(anyString(), anyString(), any(), any(), anyBoolean());
+        verify(context.engine(), never()).analyze(anyString(), anyString(), any(), any(), anyBoolean(),
+                anyBoolean(), anyString());
 
         assertEquals(requestId, AccessContext.callAs(groupReviewer(), null,
                 () -> context.service().get(requestId).id()));
@@ -58,7 +60,8 @@ class RequirementAnalysisServiceTest {
     void makerCheckerUsesExpectedRevisionAndRejectsTamperedAnalysisFingerprint() {
         Context context = context();
         RequirementContracts.Analysis ready = readyAnalysis();
-        when(context.engine().analyze(anyString(), anyString(), any(), any(), anyBoolean()))
+        when(context.engine().analyze(anyString(), anyString(), any(), any(), anyBoolean(),
+                anyBoolean(), anyString()))
                 .thenReturn(new RequirementAnalysisEngine.Result(ready, null, null, false));
         when(context.engine().readyForReview(any())).thenReturn(true);
         long requestId = AccessContext.callAs(owner(), null,
@@ -86,10 +89,55 @@ class RequirementAnalysisServiceTest {
     }
 
     @Test
+    void independentApproverCanReviewPrivateRequestWithoutReceivingAuthoringAccess() {
+        Context context = context();
+        RequirementContracts.Analysis ready = readyAnalysis();
+        when(context.engine().analyze(anyString(), anyString(), any(), any(), anyBoolean(),
+                anyBoolean(), anyString()))
+                .thenReturn(new RequirementAnalysisEngine.Result(ready, null, null, false));
+        when(context.engine().readyForReview(any())).thenReturn(true);
+
+        RequirementContracts.Detail created = AccessContext.callAs(privateOwner(), null,
+                () -> context.service().create(create()));
+        assertEquals("PRIVATE", context.jdbc().queryForObject(
+                "select visibility from forge_ai_requirement_requests where id=?",
+                String.class, created.id()));
+        RequirementContracts.Detail analyzed = AccessContext.callAs(privateOwner(), null,
+                () -> context.service().analyze(created.id(), null, null));
+        assertEquals("READY_FOR_REVIEW", analyzed.status());
+
+        List<RequirementContracts.Summary> reviewQueue = AccessContext.callAs(privateReviewer(), null,
+                () -> context.service().list(100));
+        assertEquals(List.of(created.id()), reviewQueue.stream().map(RequirementContracts.Summary::id).toList());
+        RequirementContracts.Detail review = AccessContext.callAs(privateReviewer(), null,
+                () -> context.service().get(created.id()));
+        assertTrue(review.canApprove());
+        assertTrue(review.canReject());
+        assertFalse(review.canAnalyze());
+        assertFalse(review.canClarify());
+
+        RequirementContracts.Detail approved = AccessContext.callAs(privateReviewer(), null,
+                () -> context.service().approve(created.id(),
+                        new RequirementContracts.DecisionRequest(2, "Independent private review")));
+        assertEquals("APPROVED", approved.status());
+        assertEquals("private-checker", approved.approvedBy());
+        assertFalse(approved.canApprove());
+        assertFalse(approved.canReject());
+        assertEquals(created.id(), AccessContext.callAs(privateReviewer(), null,
+                () -> context.service().get(created.id()).id()));
+        assertTrue(AccessContext.callAs(privateReviewer(), null,
+                () -> context.service().list(100)).stream().anyMatch(row -> row.id() == created.id()));
+
+        assertThrows(ApiException.class, () -> AccessContext.callAs(outsider(), null,
+                () -> context.service().get(created.id())));
+    }
+
+    @Test
     void feedbackCandidateNeedsIndependentStewardAndNeverActivatesRetrieval() {
         Context context = context();
         RequirementContracts.Analysis ready = readyAnalysis();
-        when(context.engine().analyze(anyString(), anyString(), any(), any(), anyBoolean()))
+        when(context.engine().analyze(anyString(), anyString(), any(), any(), anyBoolean(),
+                anyBoolean(), anyString()))
                 .thenReturn(new RequirementAnalysisEngine.Result(ready, null, null, false));
         when(context.engine().readyForReview(any())).thenReturn(true);
         long requestId = AccessContext.callAs(owner(), null,
@@ -120,6 +168,121 @@ class RequirementAnalysisServiceTest {
                 "select count(*) from forge_ai_documents", Integer.class));
     }
 
+    @Test
+    void hostedAuthorizationEvidenceIsCommittedBeforeModelAnalysisBegins() {
+        Context context = context();
+        RequirementContracts.Analysis ready = readyAnalysis();
+        var selection = new io.forgetdm.ai.AiAssistantService.RequirementModelSelection(
+                "groq", "openai/gpt-oss-20b", "HOSTED", true);
+        when(context.engine().isHostedProvider("groq")).thenReturn(true);
+        when(context.engine().authorizeModelSelection(anyString(), anyString(),
+                org.mockito.ArgumentMatchers.eq("groq"),
+                org.mockito.ArgumentMatchers.eq("openai/gpt-oss-20b"),
+                org.mockito.ArgumentMatchers.eq(true), org.mockito.ArgumentMatchers.eq("MANUAL")))
+                .thenReturn(Optional.of(selection));
+        when(context.engine().readyForReview(any())).thenReturn(true);
+        RequirementContracts.Detail created = AccessContext.callAs(hostedAdmin(), null,
+                () -> context.service().create(create()));
+        long requestId = created.id();
+        when(context.engine().analyze(anyString(), anyString(),
+                org.mockito.ArgumentMatchers.eq("groq"),
+                org.mockito.ArgumentMatchers.eq("openai/gpt-oss-20b"), anyBoolean(),
+                org.mockito.ArgumentMatchers.eq(true), org.mockito.ArgumentMatchers.eq("MANUAL")))
+                .thenAnswer(invocation -> {
+                    assertEquals(1, context.jdbc().queryForObject(
+                            "select count(*) from forge_ai_requirement_events " +
+                                    "where request_id=? and event_type='HOSTED_AI_AUTHORIZED'",
+                            Integer.class, requestId));
+                    String evidence = context.jdbc().queryForObject(
+                            "select detail_json from forge_ai_requirement_events " +
+                                    "where request_id=? and event_type='HOSTED_AI_AUTHORIZED'",
+                            String.class, requestId);
+                    assertTrue(evidence.contains("sourceContentHash"));
+                    assertFalse(evidence.contains(create().content()));
+                    return new RequirementAnalysisEngine.Result(ready, "groq",
+                            "openai/gpt-oss-20b", false, "HOSTED", true);
+                });
+
+        RequirementContracts.Detail analyzed = AccessContext.callAs(hostedAdmin(), null,
+                () -> context.service().analyze(requestId, "groq", "openai/gpt-oss-20b", true,
+                        created.activeRevisionNo(), created.activeRevision().sourceHash()));
+
+        assertEquals("HOSTED", analyzed.activeRevision().aiMode());
+        assertTrue(analyzed.activeRevision().hostedEgressApproved());
+        assertEquals("HOSTED_EGRESS_APPROVED", analyzed.activeRevision().redactionStatus());
+    }
+
+    @Test
+    void hostedConsentSnapshotMismatchStopsBeforeAuthorizationAndModelPath() {
+        Context context = context();
+        when(context.engine().isHostedProvider("groq")).thenReturn(true);
+        RequirementContracts.Detail created = AccessContext.callAs(hostedAdmin(), null,
+                () -> context.service().create(create()));
+
+        ApiException mismatch = assertThrows(ApiException.class, () ->
+                AccessContext.callAs(hostedAdmin(), null, () -> context.service().analyze(created.id(),
+                        "groq", "openai/gpt-oss-20b", true, created.activeRevisionNo(), "0".repeat(64))));
+
+        assertTrue(mismatch.getMessage().contains("source hash"));
+        verify(context.engine(), never()).authorizeModelSelection(anyString(), anyString(), anyString(),
+                anyString(), anyBoolean(), anyString());
+        verify(context.engine(), never()).analyze(anyString(), anyString(), any(), any(), anyBoolean(),
+                anyBoolean(), anyString());
+        assertEquals(0, context.jdbc().queryForObject(
+                "select count(*) from forge_ai_requirement_events " +
+                        "where request_id=? and event_type='HOSTED_AI_AUTHORIZED'",
+                Integer.class, created.id()));
+    }
+
+    @Test
+    void hostedFallbackPersistsSanitizedStageDiagnosticsWithoutProviderContent() {
+        Context context = context();
+        var selection = new io.forgetdm.ai.AiAssistantService.RequirementModelSelection(
+                "groq", "openai/gpt-oss-20b", "HOSTED", true);
+        when(context.engine().isHostedProvider("groq")).thenReturn(true);
+        when(context.engine().authorizeModelSelection(anyString(), anyString(),
+                org.mockito.ArgumentMatchers.eq("groq"),
+                org.mockito.ArgumentMatchers.eq("openai/gpt-oss-20b"),
+                org.mockito.ArgumentMatchers.eq(true), org.mockito.ArgumentMatchers.eq("MANUAL")))
+                .thenReturn(Optional.of(selection));
+        when(context.engine().readyForReview(any())).thenReturn(true);
+        RequirementContracts.Detail created = AccessContext.callAs(hostedAdmin(), null,
+                () -> context.service().create(create()));
+        var diagnostic = new RequirementContracts.ModelDiagnostic("PROVIDER_RATE_LIMITED", 429,
+                "rate_limit_exceeded", null, "req-safe-429",
+                new RequirementContracts.ModelUsage(120L, 0L, 0L, 120L));
+        RequirementContracts.Analysis fallback = withTrace(readyAnalysis(), List.of(
+                new RequirementContracts.AgentTrace("TEST_DESIGN", "REQUIREMENT_AND_TEST_DESIGNER",
+                        "FALLBACK", false, "groq", "openai/gpt-oss-20b", Instant.now(), Instant.now(),
+                        "Deterministic fallback", List.of("MODEL_TEST_DESIGN_FALLBACK"), diagnostic)));
+        when(context.engine().analyze(anyString(), anyString(),
+                org.mockito.ArgumentMatchers.eq("groq"),
+                org.mockito.ArgumentMatchers.eq("openai/gpt-oss-20b"), anyBoolean(),
+                org.mockito.ArgumentMatchers.eq(true), org.mockito.ArgumentMatchers.eq("MANUAL")))
+                .thenReturn(new RequirementAnalysisEngine.Result(fallback, "groq",
+                        "openai/gpt-oss-20b", false, "HOSTED", true));
+
+        AccessContext.callAs(hostedAdmin(), null, () -> context.service().analyze(created.id(),
+                "groq", "openai/gpt-oss-20b", true,
+                created.activeRevisionNo(), created.activeRevision().sourceHash()));
+
+        String event = context.jdbc().queryForObject(
+                "select detail_json from forge_ai_requirement_events " +
+                        "where request_id=? and event_type='HOSTED_AI_FALLBACK'",
+                String.class, created.id());
+        String analysis = context.jdbc().queryForObject(
+                "select analysis_json from forge_ai_requirement_revisions " +
+                        "where request_id=? and revision_no=2", String.class, created.id());
+        for (String retained : List.of(event, analysis)) {
+            assertTrue(retained.contains("PROVIDER_RATE_LIMITED"));
+            assertTrue(retained.contains("req-safe-429"));
+            assertTrue(retained.contains("rate_limit_exceeded"));
+            assertFalse(retained.contains(create().content()));
+            assertFalse(retained.contains("provider-response-secret"));
+            assertFalse(retained.contains("api.groq.com"));
+        }
+    }
+
     private static Context context() {
         DriverManagerDataSource source = new DriverManagerDataSource(
                 "jdbc:h2:mem:requirement_service_" + System.nanoTime()
@@ -130,8 +293,9 @@ class RequirementAnalysisServiceTest {
         jdbc.execute("create table forge_ai_documents(id bigint primary key)");
         jdbc.update("insert into forge_users(id) values (1),(2),(3),(4)");
         jdbc.update("insert into forge_groups(id) values (10),(20)");
-        new ResourceDatabasePopulator(new ClassPathResource(
-                "db/migration/V99__agent_requirement_studio.sql")).execute(source);
+        new ResourceDatabasePopulator(
+                new ClassPathResource("db/migration/V99__agent_requirement_studio.sql"),
+                new ClassPathResource("db/migration/V101__requirement_hosted_ai_evidence.sql")).execute(source);
         ObjectMapper json = new ObjectMapper().findAndRegisterModules();
         AuditService audit = mock(AuditService.class);
         RequirementAnalysisEngine engine = mock(RequirementAnalysisEngine.class);
@@ -180,8 +344,28 @@ class RequirementAnalysisServiceTest {
                 RequirementContracts.COMPILER_VERSION, Instant.parse("2026-08-23T00:00:00Z"));
     }
 
+    private static RequirementContracts.Analysis withTrace(
+            RequirementContracts.Analysis analysis, List<RequirementContracts.AgentTrace> trace) {
+        return new RequirementContracts.Analysis(analysis.stories(), analysis.testCases(),
+                analysis.dataRequirements(), analysis.entityMatches(), analysis.questions(), analysis.findings(),
+                analysis.manifest(), trace, analysis.schemaVersion(), analysis.compilerVersion(), analysis.analyzedAt());
+    }
+
     private static AccessPrincipal owner() {
         return principal(1L, "owner", Set.of("assistant.use"), 10L);
+    }
+    private static AccessPrincipal privateOwner() {
+        return new AccessPrincipal(1L, "private-owner", "private-owner", Set.of("TDM_ARCHITECT"),
+                Set.of("assistant.use"), List.of());
+    }
+    private static AccessPrincipal privateReviewer() {
+        return new AccessPrincipal(2L, "private-checker", "private-checker", Set.of("TDM_ARCHITECT"),
+                Set.of("assistant.use", "provision.approve"), List.of());
+    }
+    private static AccessPrincipal hostedAdmin() {
+        return new AccessPrincipal(1L, "owner", "owner", Set.of("ADMIN"),
+                Set.of("admin.all", "assistant.use"),
+                List.of(new AccessControlService.GroupLite(10L, "group-10")));
     }
     private static AccessPrincipal groupReviewer() {
         return principal(2L, "checker", Set.of("assistant.use", "provision.approve", "assistant.manage"), 10L);

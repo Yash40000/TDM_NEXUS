@@ -5,249 +5,178 @@ import io.forgetdm.audit.AuditService;
 import io.forgetdm.common.ApiException;
 import io.forgetdm.mapping.MappingExecutionService;
 import io.forgetdm.provision.DataScopeJobService;
-import io.forgetdm.provision.ProvisioningService;
 import io.forgetdm.provision.SyntheticGenService;
 import io.forgetdm.reservation.ReservationService;
 import io.forgetdm.security.AccessContext;
 import io.forgetdm.security.AccessPrincipal;
 import io.forgetdm.virtualization.VirtualizationService;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
-import static org.mockito.ArgumentMatchers.argThat;
-import static org.mockito.ArgumentMatchers.anyMap;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.verifyNoInteractions;
 
 class EnterpriseSelfServiceServiceTest {
+    private static final String RETIRED_MESSAGE =
+            "Direct catalog requests are retired. Start from a requirement to extract existing data " +
+            "through an approved Entity Architecture and download the governed output.";
+
     @Test
-    void productQuestionnaireMakerCheckerAndExecutionStayGoverned() {
-        JdbcTemplate jdbc = new JdbcTemplate(new DriverManagerDataSource("jdbc:h2:mem:self_service_v2_" + System.nanoTime() + ";MODE=PostgreSQL;DB_CLOSE_DELAY=-1", "sa", ""));
-        schema(jdbc);
-        jdbc.update("INSERT INTO forge_users(id,username) VALUES (10,'tester'),(20,'approver'),(30,'architect')");
-        jdbc.update("INSERT INTO datascope_saved_jobs(id,name,description,owner_user_id,owner_username,self_service_enabled,self_service_label,updated_at) VALUES ('template-1','Customer QA','Masked customer slice',30,'architect',FALSE,NULL,CURRENT_TIMESTAMP)");
-        DataScopeJobService jobs = mock(DataScopeJobService.class);
-        when(jobs.runSelfService(eq("template-1"), anyMap(), any(ProvisioningService.ApprovalEvidence.class)))
-                .thenReturn(Map.of("runId", 91L, "status", "QUEUED"));
-        AuditService audit = mock(AuditService.class);
-        EnterpriseSelfServiceService service = new EnterpriseSelfServiceService(jdbc, new ObjectMapper(), jobs,
-                mock(SyntheticGenService.class), mock(MappingExecutionService.class), mock(ReservationService.class),
-                mock(VirtualizationService.class), mock(IntegrationWebhookService.class), audit);
-        AccessPrincipal architect = new AccessPrincipal(30L, "architect", "Architect", Set.of("TDM_ARCHITECT"), Set.of("datascope.manage", "provision.read", "provision.run"));
-        AccessPrincipal tester = new AccessPrincipal(10L, "tester", "Tester", Set.of("TESTER"), Set.of("provision.read", "provision.run"));
-        AccessPrincipal approver = new AccessPrincipal(20L, "approver", "Approver", Set.of("ADMIN"), Set.of("admin.all", "provision.approve", "provision.read", "provision.run"));
+    void managersRetainLegacyDefinitionsButRequesterCatalogExposesNone() {
+        Fixture fixture = fixture("manager_catalog");
+        fixture.jdbc().update("INSERT INTO forge_users(id,username) VALUES (30,'architect')");
+        fixture.jdbc().update("INSERT INTO datascope_saved_jobs(id,name,description,owner_user_id,owner_username,self_service_enabled,self_service_label,updated_at) VALUES ('template-1','Customer QA','Masked customer slice',30,'architect',FALSE,NULL,CURRENT_TIMESTAMP)");
+        fixture.jdbc().update("INSERT INTO synthetic_saved_jobs(id,name,description,approval_status,updated_at) VALUES ('synthetic-1','Payments regression','Approved receiver plan','APPROVED',CURRENT_TIMESTAMP)");
+        AccessPrincipal architect = principal(30L, "architect", Set.of("datascope.manage", "provision.read", "provision.run"));
 
-        Map<String, Object> product = AccessContext.callAs(architect, null, () -> service.publish(
-                new EnterpriseSelfServiceService.ProductRequest("DATASCOPE", "template-1", 1, "Customer 360 QA",
-                        "Approved masked customer data", "Customer", "regression,masked", true, "REQUIRED",
-                        new ObjectMapper().createObjectNode(), new ObjectMapper().createObjectNode().put("maxVolume", 1000),
-                        List.of("QA", "UAT"), "Use in the assigned QA environment.")));
-        String productId = String.valueOf(product.get("id"));
-        Map<String, Object> order = AccessContext.callAs(tester, null, () -> service.request(
-                new EnterpriseSelfServiceService.OrderRequest(productId, "Sprint regression", "REGRESSION", "QA",
-                        Map.of("selectionNote", "Active retail customer"), 500L, null, "DATABASE", false, null, null)));
-        String orderId = String.valueOf(order.get("id"));
-        AccessContext.callAs(approver, null, () -> service.decide(orderId, true, new EnterpriseSelfServiceService.Decision("Approved for sprint 52")));
-        Map<String, Object> fulfilled = AccessContext.callAs(tester, null, () -> service.fulfill(orderId));
+        AccessContext.callAs(architect, null, () -> fixture.service().publish(productRequest(
+                "DATASCOPE", "template-1", "Customer 360 QA")));
+        AccessContext.callAs(architect, null, () -> fixture.service().publish(productRequest(
+                "SYNTHETIC", "synthetic-1", "Payments regression")));
 
-        assertEquals("SUBMITTED", fulfilled.get("status"));
-        assertEquals("91", String.valueOf(fulfilled.get("runRef")));
-        assertEquals(3, ((List<?>) fulfilled.get("events")).size());
-        verify(jobs).runSelfService(eq("template-1"), argThat(parameters ->
-                        "Active retail customer".equals(parameters.get("selectionNote"))
-                                && "500".equals(String.valueOf(parameters.get("_requestedVolume")))),
-                argThat(evidence -> "SELF_SERVICE_ORDER".equals(evidence.source())
-                        && orderId.equals(evidence.reference())
-                        && "approver".equals(evidence.approvedBy())));
-        verify(audit).record(eq("architect"), eq("SELF_SERVICE_PRODUCT_PUBLISHED"), eq("SELF_SERVICE"),
-                eq("self-service-product"), eq(productId), eq("Customer 360 QA"), eq("SUCCESS"),
-                eq("Published self-service product"), argThat(metadata ->
-                        metadata.contains("\"productType\":\"DATASCOPE\"")
-                                && metadata.contains("\"approvalMode\":\"REQUIRED\"")));
-        verify(audit).record(eq("tester"), eq("SELF_SERVICE_ORDER_REQUESTED"), eq("SELF_SERVICE"),
-                eq("self-service-order"), eq(orderId), eq("Customer 360 QA"), eq("SUCCESS"),
-                eq("Requested self-service product"), argThat(metadata ->
-                        metadata.contains("\"productId\":\"" + productId + "\"")
-                                && !metadata.contains("Sprint regression")));
-        verify(audit).record(eq("approver"), eq("SELF_SERVICE_ORDER_APPROVED"), eq("SELF_SERVICE"),
-                eq("self-service-order"), eq(orderId), eq("Customer 360 QA"), eq("SUCCESS"),
-                eq("Approved self-service order"), argThat(metadata ->
-                        metadata.contains("\"decision\":\"APPROVED\"")
-                                && metadata.contains("\"requester\":\"tester\"")
-                                && !metadata.contains("Approved for sprint 52")));
-        verify(audit).record(eq("tester"), eq("SELF_SERVICE_ORDER_FULFILLED"), eq("SELF_SERVICE"),
-                eq("self-service-order"), eq(orderId), eq("Customer 360 QA"), eq("SUCCESS"),
-                eq("Fulfilled self-service order"), argThat(metadata ->
-                        metadata.contains("\"runType\":\"DATASCOPE\"")
-                                && metadata.contains("\"runRef\":\"91\"")));
+        List<Map<String, Object>> managed = AccessContext.callAs(architect, null, fixture.service()::products);
+        List<Map<String, Object>> candidates = AccessContext.callAs(architect, null, fixture.service()::candidates);
+
+        assertEquals(2, managed.size(), "existing manager-owned catalog definitions remain available");
+        assertTrue(candidates.stream().anyMatch(row -> "DATASCOPE".equals(row.get("productType"))));
+        assertTrue(candidates.stream().anyMatch(row -> "SYNTHETIC".equals(row.get("productType"))));
+        assertTrue(fixture.service().catalog(null, null, null).isEmpty());
+        assertTrue(fixture.service().catalog("customer", "Customer", "DATASCOPE").isEmpty());
+        assertTrue(fixture.service().catalog(null, null, "SYNTHETIC").isEmpty());
     }
 
     @Test
-    void administratorRequestBypassesApprovalWithoutSelfApproval() {
-        JdbcTemplate jdbc = new JdbcTemplate(new DriverManagerDataSource("jdbc:h2:mem:self_service_admin_" + System.nanoTime() + ";MODE=PostgreSQL;DB_CLOSE_DELAY=-1", "sa", ""));
-        schema(jdbc);
-        jdbc.update("INSERT INTO forge_users(id,username) VALUES (20,'admin'),(30,'architect')");
-        jdbc.update("INSERT INTO datascope_saved_jobs(id,name,description,owner_user_id,owner_username,self_service_enabled,self_service_label,updated_at) VALUES ('template-1','Customer QA','Masked customer slice',30,'architect',FALSE,NULL,CURRENT_TIMESTAMP)");
-        DataScopeJobService jobs = mock(DataScopeJobService.class);
-        when(jobs.runSelfService(eq("template-1"), anyMap(), any(ProvisioningService.ApprovalEvidence.class)))
-                .thenReturn(Map.of("runId", 92L, "status", "QUEUED"));
-        EnterpriseSelfServiceService service = new EnterpriseSelfServiceService(jdbc, new ObjectMapper(),
-                jobs, mock(SyntheticGenService.class), mock(MappingExecutionService.class),
-                mock(ReservationService.class), mock(VirtualizationService.class),
-                mock(IntegrationWebhookService.class), mock(AuditService.class));
-        AccessPrincipal architect = new AccessPrincipal(30L, "architect", "Architect", Set.of("TDM_ARCHITECT"),
-                Set.of("datascope.manage", "provision.read", "provision.run"));
-        AccessPrincipal admin = new AccessPrincipal(20L, "admin", "Administrator", Set.of("ADMIN"),
-                Set.of("admin.all", "provision.approve", "provision.read", "provision.run"));
+    void craftedProductIdsCannotCreateLegacyOrdersForAnyProductType() {
+        Fixture fixture = fixture("request_policy");
+        fixture.jdbc().update("INSERT INTO forge_users(id,username) VALUES (10,'tester'),(20,'admin')");
+        AccessPrincipal tester = principal(10L, "tester", Set.of("provision.read", "provision.run"));
+        AccessPrincipal admin = principal(20L, "admin", Set.of("admin.all", "provision.read", "provision.run"));
 
-        Map<String, Object> product = AccessContext.callAs(architect, null, () -> service.publish(
-                new EnterpriseSelfServiceService.ProductRequest("DATASCOPE", "template-1", 1, "Customer 360 QA",
-                        "Approved masked customer data", "Customer", "regression,masked", true, "REQUIRED",
-                        new ObjectMapper().createObjectNode(), new ObjectMapper().createObjectNode(),
-                        List.of("QA"), "Use in QA.")));
-        Map<String, Object> order = AccessContext.callAs(admin, null, () -> service.request(
-                new EnterpriseSelfServiceService.OrderRequest(String.valueOf(product.get("id")),
-                        "Administrator regression request", "REGRESSION", "QA", Map.of(), 100L,
-                        null, "DATABASE", false, null, null)));
+        for (String type : List.of("DATASCOPE", "SYNTHETIC", "MAPPING", "RESERVATION",
+                "VDB_PROVISION", "VDB_REFRESH", "VDB_ROLLBACK")) {
+            String productId = insertProduct(fixture.jdbc(), type);
+            EnterpriseSelfServiceService.OrderRequest request = new EnterpriseSelfServiceService.OrderRequest(
+                    productId, "Attempt legacy direct execution", "REGRESSION", "QA", Map.of(),
+                    10L, null, "DATABASE", false, null, null);
 
-        assertEquals("APPROVED", order.get("status"));
-        List<?> events = (List<?>) order.get("events");
-        assertEquals(2, events.size());
-        assertEquals("REQUESTED", ((Map<?, ?>) events.get(0)).get("eventType"));
-        assertEquals("APPROVED", ((Map<?, ?>) events.get(1)).get("eventType"));
-        assertEquals("admin", order.get("decisionBy"));
+            assertRetired(assertThrows(ApiException.class,
+                    () -> AccessContext.callAs(tester, null, () -> fixture.service().request(request))));
+            assertRetired(assertThrows(ApiException.class,
+                    () -> AccessContext.callAs(admin, null, () -> fixture.service().request(request))));
+        }
 
-        String orderId = String.valueOf(order.get("id"));
-        Map<String, Object> fulfilled = AccessContext.callAs(admin, null, () -> service.fulfill(orderId));
-        assertEquals("SUBMITTED", fulfilled.get("status"));
-        verify(jobs).runSelfService(eq("template-1"), anyMap(), argThat(evidence ->
-                "SELF_SERVICE_ORDER".equals(evidence.source())
-                        && orderId.equals(evidence.reference())
-                        && "admin".equals(evidence.approvedBy())));
+        EnterpriseSelfServiceService.OrderRequest missingProduct = new EnterpriseSelfServiceService.OrderRequest(
+                UUID.randomUUID().toString(), "Crafted unknown product", "REGRESSION", "QA", Map.of(),
+                null, null, null, false, null, null);
+        assertRetired(assertThrows(ApiException.class,
+                () -> AccessContext.callAs(tester, null, () -> fixture.service().request(missingProduct))));
+        assertEquals(0, fixture.jdbc().queryForObject("SELECT COUNT(*) FROM self_service_orders", Integer.class));
     }
 
     @Test
-    void preApprovedCatalogPolicyCarriesItsDecisionIntoProvisioning() {
-        JdbcTemplate jdbc = new JdbcTemplate(new DriverManagerDataSource("jdbc:h2:mem:self_service_policy_" + System.nanoTime() + ";MODE=PostgreSQL;DB_CLOSE_DELAY=-1", "sa", ""));
-        schema(jdbc);
-        jdbc.update("INSERT INTO forge_users(id,username) VALUES (10,'tester'),(30,'architect')");
-        jdbc.update("INSERT INTO datascope_saved_jobs(id,name,description,owner_user_id,owner_username,self_service_enabled,self_service_label,updated_at) VALUES ('template-1','Customer QA','Masked customer slice',30,'architect',FALSE,NULL,CURRENT_TIMESTAMP)");
-        DataScopeJobService jobs = mock(DataScopeJobService.class);
-        when(jobs.runSelfService(eq("template-1"), anyMap(), any(ProvisioningService.ApprovalEvidence.class)))
-                .thenReturn(Map.of("runId", 93L, "status", "QUEUED"));
-        EnterpriseSelfServiceService service = new EnterpriseSelfServiceService(jdbc, new ObjectMapper(), jobs,
-                mock(SyntheticGenService.class), mock(MappingExecutionService.class), mock(ReservationService.class),
-                mock(VirtualizationService.class), mock(IntegrationWebhookService.class), mock(AuditService.class));
-        AccessPrincipal architect = new AccessPrincipal(30L, "architect", "Architect", Set.of("TDM_ARCHITECT"),
-                Set.of("datascope.manage", "provision.read", "provision.run"));
-        AccessPrincipal tester = new AccessPrincipal(10L, "tester", "Tester", Set.of("TESTER"),
-                Set.of("provision.read", "provision.run"));
+    void preExistingApprovedOrdersCannotLaunchAnyLegacyExecutionEngine() {
+        Fixture fixture = fixture("fulfillment_policy");
+        fixture.jdbc().update("INSERT INTO forge_users(id,username) VALUES (10,'tester'),(20,'admin')");
+        AccessPrincipal tester = principal(10L, "tester", Set.of("provision.read", "provision.run"));
+        AccessPrincipal admin = principal(20L, "admin", Set.of("admin.all", "provision.read", "provision.run"));
 
-        Map<String, Object> product = AccessContext.callAs(architect, null, () -> service.publish(
-                new EnterpriseSelfServiceService.ProductRequest("DATASCOPE", "template-1", 1, "Instant Customer QA",
-                        "Pre-approved customer regression data", "Customer", "instant,masked", true, "NONE",
-                        new ObjectMapper().createObjectNode(), new ObjectMapper().createObjectNode(),
-                        List.of("QA"), "Use in QA.")));
-        Map<String, Object> order = AccessContext.callAs(tester, null, () -> service.request(
-                new EnterpriseSelfServiceService.OrderRequest(String.valueOf(product.get("id")),
-                        "Customer regression coverage", "REGRESSION", "QA", Map.of(), 25L,
-                        null, "DATABASE", false, null, null)));
+        for (String type : List.of("DATASCOPE", "SYNTHETIC", "MAPPING", "RESERVATION",
+                "VDB_PROVISION", "VDB_REFRESH", "VDB_ROLLBACK")) {
+            String productId = insertProduct(fixture.jdbc(), type);
+            String orderId = insertApprovedOrder(fixture.jdbc(), productId, type, 10L, "tester");
 
-        assertEquals("APPROVED", order.get("status"));
-        assertEquals("PRODUCT_POLICY", order.get("decisionBy"));
-        String orderId = String.valueOf(order.get("id"));
-        AccessContext.callAs(tester, null, () -> service.fulfill(orderId));
-        verify(jobs).runSelfService(eq("template-1"), anyMap(), argThat(evidence ->
-                orderId.equals(evidence.reference())
-                        && "PRODUCT_POLICY".equals(evidence.approvedBy())
-                        && evidence.basis().contains("catalog product")));
+            assertRetired(assertThrows(ApiException.class,
+                    () -> AccessContext.callAs(tester, null, () -> fixture.service().fulfill(orderId))));
+            assertRetired(assertThrows(ApiException.class,
+                    () -> AccessContext.callAs(admin, null, () -> fixture.service().fulfill(orderId))));
+            assertEquals("APPROVED", fixture.jdbc().queryForObject(
+                    "SELECT status FROM self_service_orders WHERE id=?", String.class, orderId));
+        }
+
+        verifyNoInteractions(fixture.dataScope(), fixture.synthetic(), fixture.mappings(),
+                fixture.reservations(), fixture.virtualization());
+        assertEquals(0, fixture.jdbc().queryForObject("SELECT COUNT(*) FROM self_service_order_events", Integer.class));
     }
 
     @Test
-    void fixedSyntheticProductRejectsUnsupportedVolumeOverride() {
-        JdbcTemplate jdbc = new JdbcTemplate(new DriverManagerDataSource("jdbc:h2:mem:self_service_contract_" + System.nanoTime() + ";MODE=PostgreSQL;DB_CLOSE_DELAY=-1", "sa", ""));
-        schema(jdbc);
-        jdbc.update("INSERT INTO forge_users(id,username) VALUES (10,'tester'),(30,'architect')");
-        jdbc.update("INSERT INTO synthetic_saved_jobs(id,name,description,approval_status,updated_at) VALUES ('synthetic-1','Payments regression','Approved receiver plan','APPROVED',CURRENT_TIMESTAMP)");
-        EnterpriseSelfServiceService service = new EnterpriseSelfServiceService(jdbc, new ObjectMapper(),
-                mock(DataScopeJobService.class), mock(SyntheticGenService.class), mock(MappingExecutionService.class),
-                mock(ReservationService.class), mock(VirtualizationService.class),
-                mock(IntegrationWebhookService.class), mock(AuditService.class));
-        AccessPrincipal architect = new AccessPrincipal(30L, "architect", "Architect", Set.of("TDM_ARCHITECT"),
-                Set.of("datascope.manage", "provision.read", "provision.run"));
-        AccessPrincipal tester = new AccessPrincipal(10L, "tester", "Tester", Set.of("TESTER"),
-                Set.of("provision.read", "provision.run"));
-        Map<String, Object> product = AccessContext.callAs(architect, null, () -> service.publish(
-                new EnterpriseSelfServiceService.ProductRequest("SYNTHETIC", "synthetic-1", 1, "Payments regression",
-                        "Fixed approved synthetic receiver plan", "Payments", "synthetic", true, "NONE",
-                        new ObjectMapper().createObjectNode(), new ObjectMapper().createObjectNode(),
-                        List.of("QA"), "Use the approved design.")));
+    void retirementGuardDoesNotRevealAnotherUsersHistoricalOrder() {
+        Fixture fixture = fixture("fulfillment_acl");
+        fixture.jdbc().update("INSERT INTO forge_users(id,username) VALUES (10,'owner'),(11,'other')");
+        String productId = insertProduct(fixture.jdbc(), "SYNTHETIC");
+        String orderId = insertApprovedOrder(fixture.jdbc(), productId, "SYNTHETIC", 10L, "owner");
+        AccessPrincipal other = principal(11L, "other", Set.of("provision.read", "provision.run"));
 
-        ApiException error = assertThrows(ApiException.class, () -> AccessContext.callAs(tester, null, () -> service.request(
-                new EnterpriseSelfServiceService.OrderRequest(String.valueOf(product.get("id")),
-                        "Payments regression coverage", "REGRESSION", "QA", Map.of(), 100L,
-                        null, "DATABASE", false, null, null))));
-        assertEquals("Requested volume is fixed by this product and cannot be changed", error.getMessage());
+        ApiException error = assertThrows(ApiException.class,
+                () -> AccessContext.callAs(other, null, () -> fixture.service().fulfill(orderId)));
+
+        assertEquals(HttpStatus.FORBIDDEN, error.getStatus());
+        assertEquals("Only the requester or an administrator can launch this request", error.getMessage());
+        verifyNoInteractions(fixture.synthetic());
     }
 
-    @Test
-    void cancelCommentAndRunnerExportUseStructuredAuditWithoutLeakingFreeText() {
-        JdbcTemplate jdbc = new JdbcTemplate(new DriverManagerDataSource("jdbc:h2:mem:self_service_ops_" + System.nanoTime() + ";MODE=PostgreSQL;DB_CLOSE_DELAY=-1", "sa", ""));
-        schema(jdbc);
-        jdbc.update("INSERT INTO forge_users(id,username) VALUES (10,'tester'),(30,'architect')");
-        jdbc.update("INSERT INTO datascope_saved_jobs(id,name,description,owner_user_id,owner_username,self_service_enabled,self_service_label,updated_at) VALUES ('template-1','Customer QA','Masked customer slice',30,'architect',FALSE,NULL,CURRENT_TIMESTAMP)");
-        AuditService audit = mock(AuditService.class);
-        EnterpriseSelfServiceService service = new EnterpriseSelfServiceService(jdbc, new ObjectMapper(),
-                mock(DataScopeJobService.class), mock(SyntheticGenService.class), mock(MappingExecutionService.class),
-                mock(ReservationService.class), mock(VirtualizationService.class),
-                mock(IntegrationWebhookService.class), audit);
-        AccessPrincipal architect = new AccessPrincipal(30L, "architect", "Architect", Set.of("TDM_ARCHITECT"),
-                Set.of("datascope.manage", "provision.read", "provision.run"));
-        AccessPrincipal tester = new AccessPrincipal(10L, "tester", "Tester", Set.of("TESTER"),
-                Set.of("provision.read", "provision.run"));
-
-        Map<String, Object> product = AccessContext.callAs(architect, null, () -> service.publish(
-                new EnterpriseSelfServiceService.ProductRequest("DATASCOPE", "template-1", 1, "Customer 360 QA",
-                        "Approved masked customer data", "Customer", "regression,masked", true, "REQUIRED",
-                        new ObjectMapper().createObjectNode(), new ObjectMapper().createObjectNode(),
-                        List.of("QA"), "Use in QA.")));
-        Map<String, Object> order = AccessContext.callAs(tester, null, () -> service.request(
-                new EnterpriseSelfServiceService.OrderRequest(String.valueOf(product.get("id")),
-                        "Need masked regression customers", "REGRESSION", "QA", Map.of(), 100L,
-                        null, "DATABASE", false, null, null)));
-        String orderId = String.valueOf(order.get("id"));
-        AccessContext.callAs(tester, null, () -> service.comment(orderId, new EnterpriseSelfServiceService.Comment("Please prioritize this request")));
-        AccessContext.callAs(tester, null, () -> service.runner(orderId));
-        AccessContext.callAs(tester, null, () -> service.cancel(orderId, new EnterpriseSelfServiceService.Comment("No longer needed for the release")));
-
-        verify(audit).record(eq("tester"), eq("SELF_SERVICE_ORDER_COMMENTED"), eq("SELF_SERVICE"),
-                eq("self-service-order"), eq(orderId), eq("Customer 360 QA"), eq("SUCCESS"),
-                eq("Commented on self-service order"), argThat(metadata ->
-                        metadata.contains("\"messageLength\":30")
-                                && !metadata.contains("Please prioritize this request")));
-        verify(audit).record(eq("tester"), eq("SELF_SERVICE_ORDER_RUNNER_EXPORTED"), eq("SELF_SERVICE"),
-                eq("self-service-order"), eq(orderId), eq("Customer 360 QA"), eq("SUCCESS"),
-                eq("Exported self-service runner commands"), argThat(metadata ->
-                        metadata.contains("\"productType\":\"DATASCOPE\"")
-                                && !metadata.contains("FORGETDM_TOKEN")
-                                && !metadata.contains("curl")));
-        verify(audit).record(eq("tester"), eq("SELF_SERVICE_ORDER_CANCELED"), eq("SELF_SERVICE"),
-                eq("self-service-order"), eq(orderId), eq("Customer 360 QA"), eq("SUCCESS"),
-                eq("Canceled self-service order"), argThat(metadata ->
-                        metadata.contains("\"previousStatus\":\"PENDING_APPROVAL\"")
-                                && metadata.contains("\"reasonLength\":32")
-                                && !metadata.contains("No longer needed for the release")));
+    private static void assertRetired(ApiException error) {
+        assertEquals(HttpStatus.CONFLICT, error.getStatus());
+        assertEquals(RETIRED_MESSAGE, error.getMessage());
     }
+
+    private static EnterpriseSelfServiceService.ProductRequest productRequest(String type, String artifactId,
+                                                                                String label) {
+        ObjectMapper json = new ObjectMapper();
+        return new EnterpriseSelfServiceService.ProductRequest(type, artifactId, 1, label,
+                "Legacy managed artifact", "Customer", "legacy", true, "REQUIRED",
+                json.createObjectNode(), json.createObjectNode(), List.of("QA"), "Managed for migration only.");
+    }
+
+    private static String insertProduct(JdbcTemplate jdbc, String type) {
+        String id = UUID.randomUUID().toString();
+        jdbc.update("INSERT INTO self_service_products(id,product_type,artifact_id,label,category,owner_user_id,owner_username,enabled,approval_mode,questionnaire_json,guardrails_json,created_at,updated_at) VALUES (?,?,?,?,?,30,'architect',TRUE,'NONE','{}','{}',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+                id, type, "artifact-" + id, type + " product", "Legacy");
+        return id;
+    }
+
+    private static String insertApprovedOrder(JdbcTemplate jdbc, String productId, String type,
+                                               long requesterId, String requester) {
+        String id = UUID.randomUUID().toString();
+        jdbc.update("INSERT INTO self_service_orders(id,product_id,product_type,artifact_id,product_label,requested_by_id,requested_by,purpose,parameters_json,status,decision_by,decision_note,decided_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'APPROVED','PRODUCT_POLICY','Historical approval',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+                id, productId, type, "legacy-artifact", type + " product", requesterId, requester,
+                "Historical approved request", "{}");
+        return id;
+    }
+
+    private static AccessPrincipal principal(long id, String username, Set<String> permissions) {
+        return new AccessPrincipal(id, username, username, Set.of("TESTER"), permissions);
+    }
+
+    private static Fixture fixture(String name) {
+        JdbcTemplate jdbc = new JdbcTemplate(new DriverManagerDataSource(
+                "jdbc:h2:mem:self_service_v2_" + name + "_" + System.nanoTime() +
+                        ";MODE=PostgreSQL;DB_CLOSE_DELAY=-1", "sa", ""));
+        schema(jdbc);
+        DataScopeJobService dataScope = mock(DataScopeJobService.class);
+        SyntheticGenService synthetic = mock(SyntheticGenService.class);
+        MappingExecutionService mappings = mock(MappingExecutionService.class);
+        ReservationService reservations = mock(ReservationService.class);
+        VirtualizationService virtualization = mock(VirtualizationService.class);
+        EnterpriseSelfServiceService service = new EnterpriseSelfServiceService(jdbc, new ObjectMapper(), dataScope,
+                synthetic, mappings, reservations, virtualization, mock(IntegrationWebhookService.class),
+                mock(AuditService.class));
+        return new Fixture(jdbc, service, dataScope, synthetic, mappings, reservations, virtualization);
+    }
+
+    private record Fixture(JdbcTemplate jdbc, EnterpriseSelfServiceService service,
+                           DataScopeJobService dataScope, SyntheticGenService synthetic,
+                           MappingExecutionService mappings, ReservationService reservations,
+                           VirtualizationService virtualization) {}
 
     private static void schema(JdbcTemplate jdbc) {
         jdbc.execute("CREATE TABLE forge_users(id BIGINT PRIMARY KEY,username VARCHAR(120))");

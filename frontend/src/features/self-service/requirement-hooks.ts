@@ -5,6 +5,9 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch, apiPost, apiPut } from '@/lib/api';
 import { keys } from '@/lib/keys';
 import type {
+  RequirementAiMode,
+  RequirementAiOption,
+  RequirementAnalysisRequest,
   RequirementClarificationRequest,
   RequirementConnectorCapability,
   RequirementConnectorCatalog,
@@ -18,12 +21,24 @@ import type {
   RequirementCreateRequest,
   RequirementDetail,
   RequirementFeedbackRequest,
+  RequirementFulfillment,
+  RequirementFulfillmentArtifact,
+  RequirementFulfillmentCreateRequest,
   RequirementNormalizedImportItem,
   RequirementSummary
 } from './requirement-types';
+import { DETERMINISTIC_REQUIREMENT_AI_OPTION } from './requirement-types';
 
 const BASE = '/api/agent/requirements';
 const CONNECTOR_BASE = `${BASE}/connectors`;
+
+const fulfillmentKeys = {
+  list: (requirementId: number | null) => ['agent', 'requirements', requirementId, 'fulfillments'] as const,
+  detail: (requirementId: number | null, fulfillmentId: string | number | null) =>
+    ['agent', 'requirements', requirementId, 'fulfillments', fulfillmentId] as const,
+  artifacts: (requirementId: number | null, fulfillmentId: string | number | null) =>
+    ['agent', 'requirements', requirementId, 'fulfillments', fulfillmentId, 'artifacts'] as const
+};
 
 export function useRequirementList(enabled: boolean) {
   return useQuery({
@@ -40,6 +55,94 @@ export function useRequirementDetail(id: number | null, enabled: boolean) {
     queryFn: () => apiFetch<RequirementDetail>(`${BASE}/${id}`),
     enabled: enabled && Boolean(id),
     refetchInterval: (query) => String((query.state.data as RequirementDetail | undefined)?.status || '').toUpperCase() === 'ANALYZING' ? 2_000 : false
+  });
+}
+
+export function useRequirementFulfillments(requirementId: number | null, enabled: boolean) {
+  return useQuery({
+    queryKey: fulfillmentKeys.list(requirementId),
+    queryFn: () => apiFetch<RequirementFulfillment[]>(`${BASE}/${requirementId}/fulfillments`),
+    enabled: enabled && Boolean(requirementId)
+  });
+}
+
+export function useRequirementFulfillment(
+  requirementId: number | null,
+  fulfillmentId: string | number | null,
+  enabled: boolean
+) {
+  return useQuery({
+    queryKey: fulfillmentKeys.detail(requirementId, fulfillmentId),
+    queryFn: () => apiFetch<RequirementFulfillment>(`${BASE}/${requirementId}/fulfillments/${encodeURIComponent(String(fulfillmentId))}`),
+    enabled: enabled && Boolean(requirementId) && fulfillmentId != null,
+    refetchInterval: (query) => fulfillmentIsLive((query.state.data as RequirementFulfillment | undefined)?.status) ? 2_000 : false
+  });
+}
+
+export function useRequirementFulfillmentArtifacts(
+  requirementId: number | null,
+  fulfillmentId: string | number | null,
+  enabled: boolean,
+  fulfillmentStatus?: string | null
+) {
+  return useQuery({
+    queryKey: fulfillmentKeys.artifacts(requirementId, fulfillmentId),
+    queryFn: async () => normalizeFulfillmentArtifacts(await apiFetch<unknown>(
+      `${BASE}/${requirementId}/fulfillments/${encodeURIComponent(String(fulfillmentId))}/artifacts`
+    )),
+    enabled: enabled && Boolean(requirementId) && fulfillmentId != null,
+    refetchInterval: (query) => query.state.data?.length || fulfillmentIsTerminal(fulfillmentStatus) ? false : 2_000,
+    retry: false
+  });
+}
+
+export function useRequirementFulfillmentActions() {
+  const client = useQueryClient();
+  const refresh = async (requirementId: number, fulfillment?: RequirementFulfillment) => {
+    await client.invalidateQueries({ queryKey: fulfillmentKeys.list(requirementId) });
+    if (fulfillment?.id != null) {
+      client.setQueryData(fulfillmentKeys.detail(requirementId, fulfillment.id), fulfillment);
+      await client.invalidateQueries({ queryKey: fulfillmentKeys.artifacts(requirementId, fulfillment.id) });
+    }
+    await client.invalidateQueries({ queryKey: keys.ai.requirement(requirementId) });
+  };
+  const create = useMutation({
+    mutationFn: ({ requirementId, body }: { requirementId: number; body: RequirementFulfillmentCreateRequest }) =>
+      apiPost<RequirementFulfillment>(`${BASE}/${requirementId}/fulfillments`, body),
+    onSuccess: (fulfillment, variables) => refresh(variables.requirementId, fulfillment)
+  });
+  const launch = useMutation({
+    mutationFn: ({ requirementId, fulfillmentId }: { requirementId: number; fulfillmentId: string | number }) =>
+      apiPost<RequirementFulfillment>(
+        `${BASE}/${requirementId}/fulfillments/${encodeURIComponent(String(fulfillmentId))}/launch`,
+        {}
+      ),
+    onSuccess: (fulfillment, variables) => refresh(variables.requirementId, fulfillment)
+  });
+  return { create, launch };
+}
+
+function fulfillmentIsLive(status?: string | null) {
+  return ['SUBMITTED', 'RUNNING'].includes(String(status || '').toUpperCase());
+}
+
+function fulfillmentIsTerminal(status?: string | null) {
+  return ['COMPLETED', 'FAILED'].includes(String(status || '').toUpperCase());
+}
+
+function normalizeFulfillmentArtifacts(value: unknown): RequirementFulfillmentArtifact[] {
+  if (Array.isArray(value)) return value.filter(isObject) as RequirementFulfillmentArtifact[];
+  const root = objectValue(value);
+  return arrayValue(root.items || root.artifacts).filter(isObject) as RequirementFulfillmentArtifact[];
+}
+
+export function useRequirementAiOptions(enabled: boolean) {
+  return useQuery({
+    queryKey: keys.ai.requirementAiOptions,
+    queryFn: async () => normalizeAiOptions(await apiFetch<unknown>(`${BASE}/ai-options`)),
+    enabled,
+    staleTime: 60_000,
+    placeholderData: [DETERMINISTIC_REQUIREMENT_AI_OPTION]
   });
 }
 
@@ -73,7 +176,8 @@ export function useRequirementActions() {
     onSuccess: refresh
   });
   const analyze = useMutation({
-    mutationFn: (id: number) => apiPost<RequirementDetail>(`${BASE}/${id}/analyze`, {}),
+    mutationFn: ({ id, body }: { id: number; body: RequirementAnalysisRequest }) =>
+      apiPost<RequirementDetail>(`${BASE}/${id}/analyze`, body),
     onSuccess: refresh
   });
   const clarify = useMutation({
@@ -101,6 +205,40 @@ export function useRequirementActions() {
   });
 
   return { create, analyze, clarify, approve, reject, feedback };
+}
+
+function normalizeAiOptions(value: unknown): RequirementAiOption[] {
+  const root = objectValue(value);
+  const values = Array.isArray(value) ? value : arrayValue(root.options || root.providers || root.items);
+  const normalized = values.map(normalizeAiOption).filter((item): item is RequirementAiOption => Boolean(item));
+  const deduplicated = normalized.filter((item, index) => normalized.findIndex((candidate) => candidate.id === item.id) === index);
+  const hasDeterministic = deduplicated.some((item) => item.mode === 'DETERMINISTIC');
+  return hasDeterministic ? deduplicated : [DETERMINISTIC_REQUIREMENT_AI_OPTION, ...deduplicated];
+}
+
+function normalizeAiOption(value: unknown): RequirementAiOption | null {
+  const item = objectValue(value);
+  const id = textValue(item.id || item.providerId || item.provider);
+  const mode = aiMode(item.mode || item.type);
+  if (!id || !mode) return null;
+  const model = optionalText(item.model || item.modelName);
+  return {
+    id,
+    label: textValue(item.label || item.name) || id,
+    model,
+    mode,
+    available: item.available !== false && item.selectable !== false && item.enabled !== false && item.reachable !== false,
+    requiresEgressConsent: mode === 'HOSTED_TEST' || item.requiresEgressConsent === true || item.consentRequired === true,
+    description: optionalText(item.description || item.detail)
+  };
+}
+
+function aiMode(value: unknown): RequirementAiMode | null {
+  const mode = textValue(value).toUpperCase().replaceAll('-', '_').replaceAll(' ', '_');
+  if (mode === 'DETERMINISTIC' || mode === 'NONE') return 'DETERMINISTIC';
+  if (mode === 'LOCAL_PRIVATE' || mode === 'LOCAL') return 'LOCAL_PRIVATE';
+  if (mode === 'HOSTED_TEST' || mode === 'HOSTED' || mode === 'ONLINE') return 'HOSTED_TEST';
+  return null;
 }
 
 export function useRequirementConnectorActions() {
@@ -281,6 +419,7 @@ function providerLabel(provider: RequirementConnectorProvider) {
 function objectValue(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
+function isObject(value: unknown): value is Record<string, unknown> { return Boolean(value) && typeof value === 'object' && !Array.isArray(value); }
 function arrayValue(value: unknown): unknown[] { return Array.isArray(value) ? value : []; }
 function textValue(value: unknown): string { return typeof value === 'string' ? value.trim() : value == null ? '' : String(value); }
 function optionalText(value: unknown): string | null { return textValue(value) || null; }

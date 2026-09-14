@@ -1,0 +1,1 @@
+{"name":"forge-playwright-tests","version":"1.0.0","private":true,"scripts":{"test":"playwright test","report":"playwright show-report reports/html"},"devDependencies":{"@playwright/test":"1.61.1"}}

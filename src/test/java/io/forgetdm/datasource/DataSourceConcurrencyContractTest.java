@@ -81,6 +81,15 @@ class DataSourceConcurrencyContractTest {
         Fixture both = fixture("BOTH", 0L);
         assertSame(both.current, both.service.getSourceCapable(1L));
         assertSame(both.current, both.service.getTargetCapable(1L));
+        assertSame(both.current, both.service.getInPlaceCapable(1L, 1L));
+
+        ApiException sourceInPlace = assertThrows(ApiException.class,
+                () -> source.service.getInPlaceCapable(1L, 1L));
+        assertTrue(sourceInPlace.getMessage().contains("role must be BOTH"));
+
+        ApiException differentTarget = assertThrows(ApiException.class,
+                () -> both.service.getInPlaceCapable(1L, 2L));
+        assertTrue(differentTarget.getMessage().contains("same connection"));
     }
 
     @Test

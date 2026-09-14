@@ -180,8 +180,13 @@ public class BusinessEntityTargetColumnMappingService {
                             Collection<String> selectedSourceTables) {
         if (sourceDataSourceId == null) throw ApiException.bad("Source data source is required for column mapping.");
         if (targetDataSourceId == null) throw ApiException.bad("Target data source is required for column mapping.");
-        dataSources.getSourceCapable(sourceDataSourceId);
-        dataSources.getTargetCapable(targetDataSourceId);
+        if (Objects.equals(sourceDataSourceId, targetDataSourceId)
+                && sameIdentifier(sourceSchema, targetSchema)) {
+            dataSources.getInPlaceCapable(sourceDataSourceId, targetDataSourceId);
+        } else {
+            dataSources.getSourceCapable(sourceDataSourceId);
+            dataSources.getTargetCapable(targetDataSourceId);
+        }
 
         List<String> sourceTables = distinctRequiredTables(selectedSourceTables);
         if (sourceTables.isEmpty()) throw ApiException.bad("At least one source table is required for column mapping.");
@@ -205,6 +210,14 @@ public class BusinessEntityTargetColumnMappingService {
                     columnMetadata(targetMetadata)));
         }
         return new Context(List.copyOf(tables));
+    }
+
+    private static boolean sameIdentifier(String left, String right) {
+        String l = left == null ? null : left.trim();
+        String r = right == null ? null : right.trim();
+        return l == null || l.isEmpty()
+                ? r == null || r.isEmpty()
+                : r != null && l.equalsIgnoreCase(r);
     }
 
     private static String physicalTable(String sourceTable, Map<String, String> mappings) {

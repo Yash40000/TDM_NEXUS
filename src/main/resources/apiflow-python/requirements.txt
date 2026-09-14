@@ -1,0 +1,1 @@
+# Python 3.10 or newer. No pip dependencies: the runtime uses only the standard library.

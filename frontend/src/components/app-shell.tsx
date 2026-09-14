@@ -132,6 +132,9 @@ const navigationGroups: NavigationGroup[] = [
         permission: requireAll('policy.read', 'synthetic.read', 'datascope.read', 'provision.read')
       },
       { label: 'Mapping Designer', href: '/mapping-designer', icon: IconArrowsExchange, permission: requireAll('mapping.read') },
+      { label: 'API Flow Studio', href: '/flow-studio', icon: IconApi, permission: requireAll('datascope.read') },
+      { label: 'Agent Studio', href: '/agent-studio', icon: IconRobot, permission: requireAll('datascope.read') },
+      { label: 'Test project library', href: '/test-library', icon: IconApi, permission: requireAll('datascope.read') },
       { label: 'Synthetic Data', href: '/synthetic', icon: IconFlask, permission: requireAll('synthetic.read') }
     ]
   },
@@ -147,7 +150,7 @@ const navigationGroups: NavigationGroup[] = [
         permission: requireAny('assistant.use', 'mapping.read')
       },
       { label: 'Scenario Fabric', href: '/scenario-fabric', icon: IconSparkles, permission: requireAll('scenario.read') },
-      { label: 'Self-Service', href: '/self-service', icon: IconForms, permission: requireAll('provision.read') },
+      { label: 'Self-Service', href: '/self-service', icon: IconForms, permission: requireAny('provision.read', 'datascope.manage', 'assistant.use') },
       { label: 'Virtualization', href: '/virtualization', icon: IconDatabaseExport, permission: requireAll('virtualization.read') },
       { label: 'Change Data Capture', href: '/cdc', icon: IconDatabaseImport, permission: requireAll('virtualization.read') }
     ]
@@ -489,6 +492,9 @@ function sectionForPath(pathname: string) {
   if (pathname.startsWith('/data-explorer')) return 'datasources';
   if (pathname.startsWith('/topology')) return 'mapping';
   if (pathname.startsWith('/entity-architecture')) return 'business';
+  if (pathname.startsWith('/flow-studio')) return 'business';
+  if (pathname.startsWith('/agent-studio')) return 'business';
+  if (pathname.startsWith('/test-library')) return 'business';
   if (pathname.startsWith('/intelligence-store')) return 'mapping';
   if (pathname.startsWith('/pii-discovery')) return 'pii';
   if (pathname.startsWith('/masking')) return 'masking';

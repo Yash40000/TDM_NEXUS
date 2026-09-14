@@ -12,7 +12,10 @@ run-codex-*.err.log
 run-ai*.log
 run.log
 target/
+target-java21/
+target-java25/
 frontend/.next/
+frontend/.next-self-service-e2e/
 frontend/next-*-build/
 frontend/node_modules/
 frontend/out/
@@ -61,6 +64,10 @@ docs/enterprise/QIB*
 docs/enterprise/qib-*
 
 # Generated caches and local runtime output.
+/data/architecture-api-demo/
+/target-demo-evidence/
+/target-architecture-demo/
+/target-runtime/
 **/__pycache__/
 **/*.pyc
 *.log

@@ -26,7 +26,7 @@ export type VirtVdb = {
   sourceSnapshotId: number;
   currentSnapshotId?: number | null;
   dataSourceId?: number | null;
-  jdbcUrl: string;
+  jdbcUrl?: string | null; // Legacy payloads only; current inventory intentionally omits connection secrets.
   schemaName?: string | null;
   username?: string | null;
   storagePath: string;
@@ -84,6 +84,8 @@ export type VirtOperation = {
 };
 
 export type VirtPool = {
+  scope?: 'VISIBLE_OBJECTS' | string;
+  physicalMetricsScope?: 'ADMIN_ONLY' | string;
   poolPath?: string;
   encryptedAtRest?: boolean;
   chunkCount?: number;

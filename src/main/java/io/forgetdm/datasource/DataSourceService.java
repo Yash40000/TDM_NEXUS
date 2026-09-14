@@ -72,6 +72,25 @@ public class DataSourceService {
         return ds;
     }
 
+    /**
+     * Resolve the one physical connection used by a destructive in-place operation.
+     * In-place is both a read and a write, so the connection must remain explicitly
+     * registered as BOTH; a SOURCE connection is never silently promoted to a target.
+     */
+    public DataSourceEntity getInPlaceCapable(Long sourceId, Long targetId) {
+        if (sourceId == null || targetId == null || !sourceId.equals(targetId)) {
+            throw ApiException.bad("In-place masking requires the target data source to be the same "
+                    + "connection as the source data source.");
+        }
+        DataSourceEntity ds = get(sourceId);
+        String role = ds.getRole() == null ? "" : ds.getRole().trim().toUpperCase(Locale.ROOT);
+        if (!"BOTH".equals(role)) {
+            throw ApiException.bad("In-place masking reads and writes data source '" + ds.getName()
+                    + "', so its role must be BOTH (current role=" + role + ").");
+        }
+        return ds;
+    }
+
     private static void requireCapability(DataSourceEntity ds, String capability) {
         String role = ds.getRole() == null ? "" : ds.getRole().trim().toUpperCase(Locale.ROOT);
         if (!"BOTH".equals(role) && !capability.equals(role)) {

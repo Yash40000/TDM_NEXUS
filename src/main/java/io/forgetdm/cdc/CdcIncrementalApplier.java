@@ -16,6 +16,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
+import java.util.TreeMap;
 
 /**
  * Applies buffered CDC changes to a target as an incremental refresh — the concrete
@@ -79,16 +81,17 @@ public class CdcIncrementalApplier {
         long consumedThroughId = 0;
         int skippedNoPk = 0;
         for (CdcChangeEntity ch : orderedChanges) {
+            if (ch == null || ch.getOp() == null || !Set.of("I", "U", "D").contains(ch.getOp()))
+                throw ApiException.bad("CDC batch contains an unsupported operation; nothing was applied. Recreate the baseline for schema or truncate changes.");
             consumedThroughId = Math.max(consumedThroughId, ch.getId() == null ? 0 : ch.getId());
             Map<String, String> pk = readMap(ch.getPkJson());
             Map<String, String> values = readMap(ch.getChangeJson());
-            if (pk.isEmpty()) {
-                // No primary key on this change — cannot net or upsert safely; count and skip.
-                skippedNoPk++;
-                continue;
+            if (pk.isEmpty() || pk.values().stream().anyMatch(java.util.Objects::isNull)) {
+                throw ApiException.bad("CDC change " + ch.getId() + " has no complete primary key; nothing was applied. "
+                        + "Configure source key capture before retrying; the event must not be silently consumed.");
             }
             String tk = tableKey(ch.getSchemaName(), ch.getTableName());
-            String pkKey = writeJson(pk);
+            String pkKey = writeJson(new TreeMap<>(pk));
             Map<String, NetRow> tableRows = net.computeIfAbsent(tk, k -> new LinkedHashMap<>());
             NetRow prior = tableRows.get(pkKey);
             NetRow row = new NetRow();

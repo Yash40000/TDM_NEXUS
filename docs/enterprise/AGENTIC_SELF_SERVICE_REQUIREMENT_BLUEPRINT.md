@@ -1,9 +1,9 @@
 # Agentic Self-Service Requirement Blueprint
 
 Document owner: Product Engineering
-Status: Phase 1 foundation and Phase 2 governed provider-neutral intake implemented
+Status: Governed intake, analysis, approval, and single-application extraction fulfillment implemented
 Audience: Product, QA, TDM, Security, and Platform Engineering
-Last reviewed: 2026-08-23
+Last reviewed: 2026-08-25
 
 ## 1. Product promise
 
@@ -17,7 +17,7 @@ The product promise is not merely "an execution succeeded." Before approval the
 requester must be able to answer:
 
 - Which stories, acceptance criteria, and test cases will be covered?
-- Will data be generated, extracted, masked, passed through, or combined?
+- Which existing data will be extracted, and which publisher-owned field rules will mask, look up, suppress, or pass through each field?
 - How many root business objects are requested, and how many related rows are
   estimated?
 - Which published entity version and request-only criteria overlay will be used?
@@ -61,9 +61,11 @@ evidence, not five autonomous services and not five user-facing chat windows:
 2. **Requirement and test designer** decomposes epics into stories, acceptance
    criteria, and concise observable Given/When/Then cases, including positive,
    boundary, negative, state, and relevant combination coverage.
-3. **Data planning and delivery specialist** proposes generate/extract/hybrid
-   strategy, exact root counts, related-row estimates, typed criteria, entity
-   evidence, privacy treatment, destination, serialization, and packaging.
+3. **Data planning and delivery specialist** proposes extraction or generation
+   for each case, its count, typed criteria, entity evidence, a managed download
+   format, serialization, and packaging. Generation uses the published scalar
+   generator design and a per-table count. It cannot override publisher-owned
+   privacy treatment or claim uncompiled case constraints have been satisfied.
 4. **Independent policy reviewer** evaluates ambiguity, privacy, data egress,
    unsupported capabilities, approval separation, and plan consistency. It cannot
    approve its own proposal.
@@ -130,13 +132,13 @@ The user sees the decomposition rather than a hidden chain of thought:
 
 Each case has an explicit, editable contract:
 
-- strategy: `GENERATE`, `EXTRACT`, or `HYBRID`;
-- requested root count and estimated total related rows;
+- strategy: `EXTRACT` or `GENERATE`, independently for each case;
+- requested root count for extraction, or exact rows per included table for generation;
 - valid, invalid, boundary, distribution, uniqueness, temporal, and state needs;
 - published entity ID/version/fingerprint and match evidence;
 - base criteria plus a request-scoped typed overlay;
-- masking/generation/pass-through choice by governed field policy;
-- target environment and retention/reservation needs.
+- publisher-locked masking/lookup/suppress/pass-through behavior (never a requester choice);
+- managed artifact format and retention needs.
 
 The agent never edits a published architecture. The compiler uses:
 
@@ -151,19 +153,22 @@ are resolved against metadata, are parameterized, and are validated before revie
 
 This is a primary step, not a footer. It shows:
 
-- destination kind: database, downloadable artifact, or HTTPS API;
-- exact database/schema/table mapping, artifact name, or endpoint/method;
-- format and media type: database rows, CSV, XLSX, JSON, SQL script, and only
-  formats the current engine can really produce;
+- destination kind: the managed ForgeTDM artifact vault;
+- exact artifact name and requirement-scoped retrieval route;
+- format and media type: CSV, XLSX, JSON, or SQL script;
 - JSON Schema, OpenAPI operation, XSD, column order/types, encoding, delimiter,
   compression, batching, headers, and secret reference where relevant;
 - estimated counts, a redacted representative preview, expiry, checksum, and
   retrieval instructions;
 - verification and reconciliation evidence that will accompany the result.
 
-Current capability must be stated honestly: XML is not yet executable, and
-DataScope subset/mask/extract cannot currently deliver to file or HTTP receivers.
-Those combinations are blockers, never silently converted into another result.
+Current capability must be stated honestly: XML, arbitrary HTTP/file receivers,
+and database targets are not executable from requirement self-service. Managed
+CSV, XLSX, JSON, and SQL-script extraction is executable for one independently
+planned Entity Architecture application. Multi-application architectures remain
+blocked until a durable typed cross-application key manifest can guarantee that
+every source contributes the same business entities. Unsupported combinations
+are blockers, never silently converted into another result.
 
 ### 3.5 Review and approval
 
@@ -177,10 +182,13 @@ approve or promote their own object when separation is required. Approval and
 promotion transitions use an atomic expected-state/revision check so a concurrent
 edit cannot inherit a prior decision.
 
-The initial implementation stops at a governed, approved requirement contract; it
-does not launch provisioning. The execution bridge is enabled only after the
-criteria overlay is part of the frozen execution-plan fingerprint and launch can no
-longer supply a different filter.
+After approval, the requester explicitly compiles a fulfillment. ForgeTDM pins the
+approved revision, published Entity Architecture version and fingerprint, exact
+root count, additive typed criteria, publisher field policy, and output contract
+into one execution-plan fingerprint. Launch cannot substitute a different filter,
+count, privacy behavior, filename, or format. Failed attempts remain immutable and
+create linked retry attempts; a fresh source read after completion requires a new
+approved revision.
 
 ## 4. Human-in-the-loop boundaries
 
@@ -275,21 +283,24 @@ system of record:
 
 1. Durable manual/provider-neutral intake, immutable revisions, decomposition,
    data/output plan, blockers, questions, review, approval, audit, and curated
-   feedback. No execution side effects.
+   feedback. Implemented.
 2. Provider-neutral intake with Jira Cloud, Azure DevOps, ServiceNow, fixed
    normalized REST/import, and manual adapters using scoped credential references,
    immutable provider revisions, bounded fields, and mockable contract tests.
+   Implemented foundation.
 3. Freeze typed criteria overlays into the Business Entity execution-plan
-   fingerprint, then bridge approved revisions into Scenario Fabric and execution.
-4. Add XML/XSD serialization and DataScope file/API delivery with the same output
-   security and evidence controls as existing synthetic delivery.
+   fingerprint, then bridge approved revisions into governed execution and managed
+   CSV/XLSX/JSON/SQL downloads. Implemented for one application/DataScope.
+4. Add a durable encrypted typed key-manifest coordinator for cross-application
+   extraction, then XML/XSD and separately approved API delivery.
 5. Promote only certified examples through governed learning and continuous
    evaluation.
 
-Phase 1 has an explicit tool and route denylist for execution launch, Scenario
-Fabric mutation, Entity Architecture mutation, credential creation, and arbitrary
-network fetch. Automated tests must prove that requirement analysis and approval
-cannot call those services.
+Analysis and approval have no data-read side effect. Execution is a separate,
+permission-gated action available only to an approved immutable revision. Generic
+Business Entity plan, governance, package, status, log, and artifact routes reject
+requirement-attached plans; fulfillment-scoped routes recheck request visibility,
+contract fingerprints, run permissions, and download permissions.
 
 ## 9. Primary references
 

@@ -93,7 +93,7 @@ export type ArchitectureFieldRule = {
   generatorParam1?: string | null;
   generatorParam2?: string | null;
   confidence?: number | null;
-  recommendationSource?: 'DISCOVERY' | 'PROFILE' | 'RELATIONSHIP' | 'MANUAL' | null;
+  recommendationSource?: 'DISCOVERY' | 'PROFILE' | 'RELATIONSHIP' | 'MANUAL' | 'AI' | null;
   dependencyGroup?: string | null;
   dependencyRole?: 'PARENT' | 'CHILD' | 'PEER' | null;
   updatedAt?: string | null;
@@ -139,6 +139,8 @@ export type ArchitectureLayout = {
   groups: Record<string, ArchitecturePosition>;
 };
 
+export type EntityArchitectureVisibility = 'PRIVATE' | 'GROUP' | 'SHARED';
+
 export type EntityArchitectureWorkspace = {
   entityId?: number | null;
   name: string;
@@ -147,6 +149,7 @@ export type EntityArchitectureWorkspace = {
   status?: ArchitectureModelStatus | string | null;
   currentVersionNo?: number | null;
   publishedVersionNo?: number | null;
+  visibility?: EntityArchitectureVisibility | string | null;
   primaryDatasetId?: number | null;
   root: IdentityAnchor;
   applications: ApplicationSlice[];
@@ -168,6 +171,7 @@ export type EntityArchitectureSummary = {
   status?: ArchitectureModelStatus | string | null;
   currentVersionNo?: number | null;
   publishedVersionNo?: number | null;
+  visibility?: EntityArchitectureVisibility | string | null;
   applicationCount?: number | null;
   tableCount?: number | null;
   updatedAt?: string | null;

@@ -25,7 +25,7 @@ test('previews a Jira requirement and imports the selected revisions in one atom
 
   await page.getByRole('button', { name: /Jira Cloud/ }).click();
   await page.getByRole('button', { name: /Payments Jira/ }).click();
-  await expect(page.getByLabel('Project')).toHaveValue('PAY');
+  await expect(page.getByRole('textbox', { name: 'Project', exact: true })).toHaveValue('PAY');
   await expect(page.getByText(/project scope and response limit are forced server-side/i)).toBeVisible();
   await page.getByLabel('Issue key').fill('PAY-1842');
   await page.getByRole('button', { name: 'Preview requirements' }).click();
@@ -69,7 +69,7 @@ test('lets a connector manager validate and save only an allowlisted credential 
   await page.getByLabel('Connection name').fill('Requirements ServiceNow');
   await page.getByLabel('Allowlisted HTTPS base URL').fill('https://company.service-now.com');
   await page.getByLabel('Authentication username').fill('svc_requirements_reader');
-  await page.getByLabel('Credential alias').click();
+  await page.getByRole('textbox', { name: 'Credential alias', exact: true }).click();
   await page.getByRole('option', { name: 'SNOW_REQUIREMENTS_READ' }).click();
   await page.getByText('Advanced provider field mappings').click();
   await page.getByLabel('Project field').fill('u_product_scope');

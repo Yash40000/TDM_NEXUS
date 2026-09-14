@@ -30,16 +30,15 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Future;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.clearInvocations;
-import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -54,7 +53,6 @@ class ProvisioningTenancyTest {
     private ConnectionFactory connections;
     private AccessControlService access;
     private ExecutorService executor;
-    private Future<?> future;
     private DataSetService datasets;
     private GovernedReferenceGuard references;
     private ProvisioningService service;
@@ -65,8 +63,6 @@ class ProvisioningTenancyTest {
         audit = mock(AuditService.class);
         access = mock(AccessControlService.class);
         executor = mock(ExecutorService.class);
-        future = mock(Future.class);
-        doReturn(future).when(executor).submit(any(Runnable.class));
         datasets = mock(DataSetService.class);
         references = mock(GovernedReferenceGuard.class);
         dataSources = mock(DataSourceService.class);
@@ -116,7 +112,7 @@ class ProvisioningTenancyTest {
         assertEquals(10L, saved.getOwnerGroupId());
         assertEquals(OwnershipGuard.GROUP, saved.getVisibility());
         assertEquals("alpha", saved.getCreatedBy());
-        verify(executor).submit(any(Runnable.class));
+        verify(executor).execute(any(Runnable.class));
     }
 
     @Test
@@ -159,7 +155,7 @@ class ProvisioningTenancyTest {
 
         alpha.setStatus("FAILED");
         assertForbidden(() -> as(betaUser(), () -> service.retry(31L)));
-        verify(executor, never()).submit(any(Runnable.class));
+        verify(executor, never()).execute(any(Runnable.class));
 
         alpha.setStatus("AWAITING_APPROVAL");
         assertForbidden(() -> as(betaUser(), () -> service.reject(31L, "not approved")));
@@ -180,14 +176,14 @@ class ProvisioningTenancyTest {
         assertEquals("APPROVED", approved.getApprovalStatus());
         assertEquals("PENDING", approved.getStatus());
         assertEquals("alpha-checker", approved.getApprovedBy());
-        verify(executor).submit(any(Runnable.class));
+        verify(executor).execute(any(Runnable.class));
 
         clearInvocations(jobs, executor);
         alpha.setStatus("AWAITING_APPROVAL");
         alpha.setApprovalStatus("PENDING_APPROVAL");
         assertEquals("PENDING", as(admin(), () -> service.approve(41L, "admin approval")).getStatus());
         verify(jobs).save(alpha);
-        verify(executor).submit(any(Runnable.class));
+        verify(executor).execute(any(Runnable.class));
     }
 
     @Test
@@ -204,7 +200,49 @@ class ProvisioningTenancyTest {
 
         assertEquals(HttpStatus.FORBIDDEN, denial.getStatus());
         verify(jobs, never()).save(any());
-        verify(executor, never()).submit(any(Runnable.class));
+        verify(executor, never()).execute(any(Runnable.class));
+    }
+
+    @Test
+    void inPlaceSubmissionUsesTheExplicitSameConnectionBothCapability() {
+        ProvisionJobEntity request = new ProvisionJobEntity();
+        request.setName("mask core in place");
+        request.setJobType("SUBSET_MASK");
+        request.setSourceId(71L);
+        request.setTargetId(71L);
+        request.setSpecJson("{\"loadAction\":\"IN_PLACE\",\"sourceSchema\":\"core\","
+                + "\"targetSchema\":\"CORE\",\"confirmInPlaceSubsetDelete\":true}");
+        when(dataSources.getInPlaceCapable(71L, 71L)).thenReturn(new DataSourceEntity());
+        when(jobs.save(any(ProvisionJobEntity.class))).thenAnswer(invocation -> {
+            ProvisionJobEntity saved = invocation.getArgument(0);
+            setId(saved, 171L);
+            return saved;
+        });
+
+        ProvisionJobEntity saved = as(alphaOwner(), () -> service.submit(request));
+
+        assertEquals("PENDING", saved.getStatus());
+        verify(dataSources).getInPlaceCapable(71L, 71L);
+        verify(dataSources, never()).getTargetCapable(any());
+        verify(executor).execute(any(Runnable.class));
+    }
+
+    @Test
+    void inPlaceSubmissionRejectsDifferentSchemasBeforePersistence() {
+        ProvisionJobEntity request = new ProvisionJobEntity();
+        request.setName("unsafe in place");
+        request.setJobType("SUBSET_MASK");
+        request.setSourceId(71L);
+        request.setTargetId(71L);
+        request.setSpecJson("{\"loadAction\":\"IN_PLACE\",\"sourceSchema\":\"core\","
+                + "\"targetSchema\":\"archive\",\"confirmInPlaceSubsetDelete\":true}");
+
+        ApiException failure = assertThrows(ApiException.class,
+                () -> as(alphaOwner(), () -> service.submit(request)));
+
+        assertTrue(failure.getMessage().contains("same explicit source and target schema"));
+        verify(jobs, never()).save(any());
+        verify(executor, never()).execute(any(Runnable.class));
     }
 
     @Test

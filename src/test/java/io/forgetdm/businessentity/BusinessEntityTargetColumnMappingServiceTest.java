@@ -14,6 +14,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 class BusinessEntityTargetColumnMappingServiceTest {
@@ -152,6 +153,18 @@ class BusinessEntityTargetColumnMappingServiceTest {
         assertEquals(List.of(), service.suggestSameNameMappings(
                 11L, "core", 22L, "sit", Map.of("customers", "CUSTOMER_COPY"), List.of("customers")),
                 "auto-match must not guess when folded names are ambiguous");
+    }
+
+    @Test
+    void sameConnectionAndSchemaUsesExplicitInPlaceCapability() {
+        when(dataSources.columns(11L, "core", "customers")).thenReturn(List.of(
+                column("customer_id"), column("full_name")));
+
+        List<PhysicalColumnMapping> result = service.suggestSameNameMappings(
+                11L, "core", 11L, "core", Map.of(), List.of("customers"));
+
+        assertEquals(2, result.size());
+        verify(dataSources).getInPlaceCapable(11L, 11L);
     }
 
     private static Map<String, Object> column(String name) {

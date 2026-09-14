@@ -1,10 +1,9 @@
 package io.forgetdm.core.mask;
 
 /**
- * ForgeTDM masking function catalog — synthesis of format-preserving masking, referential-order load,
- * convenience routines, and entity-consistent masking substitution. All functions are deterministic
- * by default (same input + same project secret => same output) which guarantees referential integrity
- * across tables, databases, and runs WITHOUT any shared cross-reference state.
+ * ForgeTDM masking and generalization function catalog. Behavior depends on the selected function,
+ * its parameters, logical key domain, source context, and any governed lookup/script dependencies.
+ * Determinism does not imply uniqueness, irreversibility, or a measured privacy guarantee.
  */
 public enum MaskFunction {
     FIRST_NAME,        // seedlist substitution (locale pack)
@@ -30,6 +29,10 @@ public enum MaskFunction {
     REDACT_KEEP_LAST4, // ****1234
     NUMERIC_NOISE,     // deterministic perturbation; param1 = PERCENT:10 or ABS:5, param2 = min:max clamp
     MIN_MAX,           // deterministic value within param1=min and param2=max, preserving decimal scale
+    NUMERIC_BUCKET,    // floor to bucket lower bound; param1 positive width, param2 origin (default 0).
+                       // Lossy generalization, not unique masking or a k-anonymity guarantee.
+    DATE_GENERALIZE,   // first date of YEAR/MONTH/DAY; param2 Java full-date format (default yyyy-MM-dd).
+                       // Strict input parsing; preserves null/empty values, not exact dates within a period.
     BANK_ACCOUNT,      // digit-safe account masker; param1 = KEEP_LAST4/FORMAT_PRESERVE/REDACT
     IBAN,              // country/length-preserving, mod-97-valid IBAN
     SWIFT_BIC,         // valid 8/11-character BIC with optional country preservation

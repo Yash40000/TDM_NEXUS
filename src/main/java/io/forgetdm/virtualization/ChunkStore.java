@@ -196,7 +196,7 @@ public class ChunkStore {
                 cipher.init(Cipher.DECRYPT_MODE, encryption.key(), new GCMParameterSpec(GCM_TAG_BITS, nonce));
                 cipher.updateAAD(hash.getBytes(StandardCharsets.US_ASCII));
                 compressed = cipher.doFinal(ciphertext);
-                return gunzip(compressed);
+                return verifyContentHash(gunzip(compressed), hash);
             } catch (Exception e) {
                 throw ApiException.bad("Encrypted chunk " + hash
                         + " failed authentication; it may be corrupted or use the wrong key");
@@ -208,7 +208,13 @@ public class ChunkStore {
         if (!startsWith(stored, GZIP_MAGIC)) {
             throw ApiException.bad("Chunk " + hash + " has an unsupported storage format");
         }
-        return gunzip(stored);
+        return verifyContentHash(gunzip(stored), hash);
+    }
+
+    private static byte[] verifyContentHash(byte[] content, String expectedHash) {
+        if (!sha256(content).equals(expectedHash))
+            throw ApiException.bad("Snapshot chunk content hash mismatch: " + expectedHash);
+        return content;
     }
 
     private void upgradeLegacyChunk(Path file, String hash) throws IOException {

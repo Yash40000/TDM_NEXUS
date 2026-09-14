@@ -190,6 +190,38 @@ class Rbac001RoutePermissionMatrixTest {
     }
 
     @Test
+    void requirementFulfillmentMutationsRequireAssistantAndProvisionPermissions() throws Exception {
+        for (String path : List.of(
+                "/api/agent/requirements/42/fulfillments",
+                "/api/agent/requirements/42/fulfillments/7/launch")) {
+            Result allowed = execute("POST", path, Set.of("assistant.use", "provision.run"));
+            assertEquals(1, allowed.chainCalls());
+
+            Result missingProvision = execute("POST", path, Set.of("assistant.use"));
+            assertEquals(0, missingProvision.chainCalls());
+            assertTrue(missingProvision.response().getContentAsString().contains("provision.run"));
+
+            Result missingAssistant = execute("POST", path, Set.of("provision.run"));
+            assertEquals(0, missingAssistant.chainCalls());
+            assertTrue(missingAssistant.response().getContentAsString().contains("assistant.use"));
+        }
+    }
+
+    @Test
+    void requirementFulfillmentArtifactMetadataRequiresQueryPermission() throws Exception {
+        for (String path : List.of(
+                "/api/agent/requirements/42/fulfillments/7/artifacts",
+                "/api/agent/requirements/42/fulfillments/7/artifacts/9/download")) {
+            Result allowed = execute("GET", path, Set.of("assistant.use", "query.run"));
+            assertEquals(1, allowed.chainCalls());
+
+            Result missingQuery = execute("GET", path, Set.of("assistant.use"));
+            assertEquals(0, missingQuery.chainCalls());
+            assertTrue(missingQuery.response().getContentAsString().contains("query.run"));
+        }
+    }
+
+    @Test
     void executionLogsRequireProvisionReadWithoutQueryRun() throws Exception {
         for (String path : List.of(
                 "/api/business-entities/execution-plans/42/logs",

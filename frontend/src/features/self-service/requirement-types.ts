@@ -2,6 +2,36 @@ export type JsonMap = Record<string, unknown>;
 
 export type RequirementSourceType = 'MANUAL' | 'API';
 
+export type RequirementAiMode = 'DETERMINISTIC' | 'LOCAL_PRIVATE' | 'HOSTED_TEST';
+
+export type RequirementAiOption = {
+  id: string;
+  label: string;
+  model?: string | null;
+  mode: RequirementAiMode;
+  available: boolean;
+  requiresEgressConsent: boolean;
+  description?: string | null;
+};
+
+export const DETERMINISTIC_REQUIREMENT_AI_OPTION: RequirementAiOption = {
+  id: 'DETERMINISTIC',
+  label: 'Deterministic compiler',
+  model: null,
+  mode: 'DETERMINISTIC',
+  available: true,
+  requiresEgressConsent: false,
+  description: 'Default governed analysis. Requirement text stays inside ForgeTDM and no model is called.'
+};
+
+export type RequirementAnalysisRequest = {
+  aiProvider: string;
+  aiModel?: string;
+  hostedEgressApproved: boolean;
+  expectedRevisionNo?: number;
+  expectedSourceContentHash?: string;
+};
+
 export type RequirementSource = {
   type: RequirementSourceType;
   provider?: string | null;
@@ -338,6 +368,10 @@ export type RequirementRevision = {
   providerId?: string | null;
   modelName?: string | null;
   modelAssisted?: boolean;
+  aiMode?: RequirementAiMode | string | null;
+  hostedEgressApproved?: boolean | null;
+  redactionStatus?: string | null;
+  contentClassification?: string | null;
   fingerprint: string;
   content?: string | null;
   stories: RequirementStory[];
@@ -416,10 +450,66 @@ export type RequirementClarificationRequest = {
   answers: Array<{ questionId: string; answer: string }>;
   content?: string;
   sourceRevision?: string;
+  aiProvider?: string;
+  aiModel?: string;
+  hostedEgressApproved?: boolean;
 };
 
 export type RequirementFeedbackRequest = {
   rating?: number;
   comment: string;
   labels?: string[];
+};
+
+export type RequirementFulfillmentOutputFormat = 'XLSX' | 'CSV' | 'JSON' | 'SQL_SCRIPT';
+
+export type RequirementFulfillmentArtifact = {
+  artifactId?: string | number | null;
+  id?: string | number | null;
+  targetType?: string | null;
+  fileName?: string | null;
+  contentType?: string | null;
+  rowCount?: number | null;
+  sizeBytes?: number | null;
+  sha256?: string | null;
+  status?: string | null;
+  deliveryStatus?: string | null;
+  createdAt?: string | null;
+  expiresAt?: string | null;
+  downloadUrl?: string | null;
+};
+
+export type RequirementFulfillment = {
+  id: string | number;
+  requirementId: number;
+  status: string;
+  planId?: number | null;
+  entityId?: number | null;
+  entityName?: string | null;
+  architectureVersion?: string | number | null;
+  architectureFingerprint?: string | null;
+  revisionNo: number;
+  revisionFingerprint: string;
+  dataRequirementId: string;
+  operationType: 'SUBSET_MASK' | string;
+  rootRecordCount?: number | null;
+  criteriaOverlay?: RequirementCriteriaOverlay | JsonMap | null;
+  compiledFilter?: string | null;
+  outputFormat: RequirementFulfillmentOutputFormat | string;
+  outputContract?: JsonMap | null;
+  contractFingerprint?: string | null;
+  execution?: JsonMap | null;
+  artifacts?: RequirementFulfillmentArtifact[];
+  attemptNo: number;
+  parentFulfillmentId: number | null;
+  createdBy?: string | null;
+  createdAt?: string | null;
+  launchedAt?: string | null;
+  completedAt?: string | null;
+  error?: string | null;
+};
+
+export type RequirementFulfillmentCreateRequest = {
+  expectedRevisionNo: number;
+  dataRequirementId: string;
 };

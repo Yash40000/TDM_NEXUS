@@ -6,6 +6,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.util.List;
+import java.util.Collection;
 
 public interface CdcChangeRepository extends JpaRepository<CdcChangeEntity, Long> {
 
@@ -14,6 +15,9 @@ public interface CdcChangeRepository extends JpaRepository<CdcChangeEntity, Long
     List<CdcChangeEntity> findByCaptureIdAndIdGreaterThanOrderByIdAsc(Long captureId, Long afterId, Pageable page);
 
     long countByDataSourceId(Long dataSourceId);
+
+    @Query("select c from CdcChangeEntity c where c.captureId = :captureId and c.sourceEventKey in :keys")
+    List<CdcChangeEntity> findExistingEvents(@Param("captureId") Long captureId, @Param("keys") Collection<String> keys);
 
     @Query("select coalesce(max(c.id),0) from CdcChangeEntity c where c.captureId = :captureId")
     long maxIdForCapture(@Param("captureId") Long captureId);

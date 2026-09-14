@@ -112,25 +112,35 @@ test('auto-maps target columns and freezes manual overrides into the execution p
   await expect(mapper.getByText('1/3 mapped')).toBeVisible();
   await expect(mapper.getByText('2 source columns need a choice')).toBeVisible();
   await expect(mapper.getByRole('button', { name: 'Save column mappings' })).toBeDisabled();
-  const customerIdTarget = mapper.getByRole('textbox', { name: 'Target column for Customer_Id' });
-  await expect(customerIdTarget).toHaveValue('');
+  const customerIdTarget = mapper.getByRole('button', { name: /Target column for Customer_Id:/ });
+  await expect(customerIdTarget.locator('.architecture-search-choice-value')).toHaveText('Incomplete — search target columns');
   await customerIdTarget.click();
-  await expect(page.getByRole('option', { name: /^CUSTOMER_ID/ })).toBeVisible();
-  await expect(page.getByRole('option', { name: /^customer_id/ })).toBeVisible();
-  await page.getByRole('option', { name: /^CUSTOMER_ID/ }).click();
-  await mapper.getByRole('textbox', { name: 'Target column for loyalty_code' }).click();
-  await expect(page.getByRole('option', { name: /CUSTOMER_ID/ })).toHaveCount(0);
-  await expect(page.getByRole('option', { name: /^customer_id/ })).toBeVisible();
-  await expect(page.getByRole('option', { name: /STATUS_CODE.*default.*STANDARD/ })).toBeVisible();
-  await page.keyboard.press('Escape');
+  const customerIdPicker = page.getByRole('dialog', { name: 'Choose target column for Customer_Id' });
+  await expect(customerIdPicker.getByRole('option', { name: 'Choose CUSTOMER_ID', exact: true })).toBeVisible();
+  await expect(customerIdPicker.getByRole('option', { name: 'Choose customer_id', exact: true })).toBeVisible();
+  await customerIdPicker.getByRole('option', { name: 'Choose CUSTOMER_ID', exact: true }).click();
+  await mapper.getByRole('button', { name: /Target column for loyalty_code:/ }).click();
+  const loyaltyPicker = page.getByRole('dialog', { name: 'Choose target column for loyalty_code' });
+  await loyaltyPicker.getByRole('textbox', { name: 'Search target columns' }).fill('customer');
+  await expect(loyaltyPicker.getByRole('option', { name: 'Choose CUSTOMER_ID', exact: true })).toHaveCount(0);
+  await expect(loyaltyPicker.getByRole('option', { name: 'Choose customer_id', exact: true })).toBeVisible();
+  await loyaltyPicker.getByRole('textbox', { name: 'Search target columns' }).fill('standard');
+  await expect(loyaltyPicker.getByText(/STATUS_CODE.*default.*STANDARD/)).toBeVisible();
+  await loyaltyPicker.getByRole('button', { name: 'Close Choose target column for loyalty_code' }).click();
   await mapper.getByRole('button', { name: 'Omit loyalty_code and use target default' }).click();
   await expect(mapper.getByText('1 target default')).toBeVisible();
   await mapper.getByRole('button', { name: 'Save column mappings' }).click();
 
   await expect(mappingStatus).toContainText('2/3 mapped');
   await expect(mappingStatus).toContainText('1 target default');
+  await expect(page.getByText('All application routes are ready for review.')).toBeVisible();
+  await page.screenshot({ path: test.info().outputPath('delivery-targets.png'), fullPage: true });
   await page.getByRole('button', { name: 'Build execution plan' }).click();
   await expect(page.getByText('Review frozen execution plan')).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'Run name', exact: true })).toHaveAttribute('readonly', '');
+  await expect(page.getByRole('button', { name: /^Operation:/ })).toBeDisabled();
+  await expect(page.getByRole('button', { name: /^Target environment:/ })).toBeDisabled();
+  await expect(page.locator('.entity-operation-context-facts')).toContainText('APPROVED');
   expect(executionPlanRequest).not.toBeNull();
   expect(executionPlanRequest).toMatchObject({
     applicationTargets: [{

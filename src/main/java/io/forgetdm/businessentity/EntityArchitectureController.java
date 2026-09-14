@@ -39,7 +39,14 @@ public class EntityArchitectureController {
     }
 
     @PostMapping("/{entityId}/publish")
-    public EntityArchitectureService.WorkspaceResponse publish(@PathVariable Long entityId) {
+    public EntityArchitectureService.WorkspaceResponse publish(
+            @PathVariable Long entityId,
+            @RequestBody(required = false) EntityArchitectureService.PublishRequest request) {
+        return service.publish(entityId, request);
+    }
+
+    /** Backward-compatible direct-call overload; HTTP clients may simply omit the request body. */
+    public EntityArchitectureService.WorkspaceResponse publish(Long entityId) {
         return service.publish(entityId);
     }
 

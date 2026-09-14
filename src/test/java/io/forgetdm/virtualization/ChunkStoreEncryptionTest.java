@@ -81,4 +81,25 @@ class ChunkStoreEncryptionTest {
     private Path chunkPath(String hash) {
         return temp.resolve("chunks").resolve(hash.substring(0, 2)).resolve(hash + ".gz");
     }
+
+    @Test
+    void validGzipWithDifferentContentCannotMasqueradeAsOriginalChunk() throws Exception {
+        ChunkStore store = new ChunkStore(temp);
+        String original = store.put("original record".getBytes(StandardCharsets.UTF_8)).hash();
+        String substituted = store.put("different record".getBytes(StandardCharsets.UTF_8)).hash();
+        Files.write(chunkPath(original), Files.readAllBytes(chunkPath(substituted)));
+        ApiException error = assertThrows(ApiException.class, () -> store.get(original));
+        assertTrue(error.getMessage().contains("content hash mismatch"));
+    }
+
+    @Test
+    void encryptionUpgradeCannotAuthenticateAnAlreadyCorruptedLegacyChunk() throws Exception {
+        byte[] content = "original record".getBytes(StandardCharsets.UTF_8);
+        ChunkStore legacy = new ChunkStore(temp);
+        String original = legacy.put(content).hash();
+        String substituted = legacy.put("different record".getBytes(StandardCharsets.UTF_8)).hash();
+        Files.write(chunkPath(original), Files.readAllBytes(chunkPath(substituted)));
+        ChunkStore encrypted = new ChunkStore(temp, true, KEY);
+        assertThrows(ApiException.class, () -> encrypted.put(content));
+    }
 }

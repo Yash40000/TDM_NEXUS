@@ -19,6 +19,8 @@ import { apiFetch, apiPost } from '@/lib/api';
 import { keys } from '@/lib/keys';
 import { usePermissions } from '@/lib/use-permissions';
 import { RequirementStudio } from './requirement-studio';
+import { RequirementLibrary } from './requirement-library';
+import { useRequirementList } from './requirement-hooks';
 
 type Product = {
   id: string; productType: string; artifactId: string; artifactVersion?: number | null; label: string;
@@ -56,6 +58,7 @@ type ExecutionView = {
 
 const TEST_TYPES = ['UNIT', 'FUNCTIONAL', 'INTEGRATION', 'API', 'REGRESSION', 'PERFORMANCE', 'NEGATIVE', 'TRAINING'];
 const DEFAULT_ENVIRONMENTS = ['DEV', 'QA', 'UAT', 'PERFORMANCE', 'TRAINING'];
+const LEGACY_PRODUCT_REQUESTS_ENABLED = false;
 
 export function SelfServicePage() {
   const queryClient = useQueryClient();
@@ -64,7 +67,10 @@ export function SelfServicePage() {
   const canRequest = can('provision.run');
   const canApprove = can('provision.approve');
   const canManage = can('datascope.manage');
-  const canUseRequirementStudio = canRead && can('assistant.use');
+  const canUseRequirementStudio = can('assistant.use');
+  const requirementListQuery = useRequirementList(ready && canUseRequirementStudio);
+  const [activeTab, setActiveTab] = useState<string | null>(null);
+  const [requirementNavigation, setRequirementNavigation] = useState<{ id: number; stage: number; key: number } | null>(null);
   const meQuery = useQuery({ queryKey: keys.auth.me, queryFn: () => apiFetch<AuthMe>('/api/auth/me') });
   const catalogQuery = useQuery({ queryKey: keys.selfService.enterpriseCatalog, queryFn: () => apiFetch<Product[]>('/api/self-service/v2/catalog'), enabled: canRead });
   const ordersQuery = useQuery({ queryKey: keys.selfService.enterpriseOrders, queryFn: () => apiFetch<Order[]>('/api/self-service/v2/orders'), enabled: canRead, refetchInterval: 8000 });
@@ -97,6 +103,13 @@ export function SelfServicePage() {
   const orders = canRead ? ordersQuery.data || [] : [];
   const pending = orders.filter((order) => order.status === 'PENDING_APPROVAL');
   const myUsername = meQuery.data?.user?.username || '';
+  const requirementRequests = requirementListQuery.data || [];
+  const myRequirements = requirementRequests.filter((item) => item.createdBy === myUsername);
+  const reviewRequirements = requirementRequests.filter((item) => item.status === 'READY_FOR_REVIEW' && item.createdBy !== myUsername);
+  const openRequirement = (id: number, stage: number) => {
+    setRequirementNavigation((current) => ({ id, stage, key: (current?.key || 0) + 1 }));
+    setActiveTab('requirements');
+  };
   const productTypes = [...new Set((catalogQuery.data || []).map((product) => product.productType))];
 
   const refresh = async () => {
@@ -109,7 +122,7 @@ export function SelfServicePage() {
   };
 
   const openRequest = (product: Product) => {
-    if (!canRequest) return;
+    if (!LEGACY_PRODUCT_REQUESTS_ENABLED || !canRequest) return;
     const parameters = Object.fromEntries(fieldsFor(product).map((field) => [field.key, field.type === 'BOOLEAN' ? false : '']));
     const capabilities = capabilitiesFor(product);
     setRequestDraft({
@@ -122,7 +135,7 @@ export function SelfServicePage() {
   };
 
   const submitRequest = async () => {
-    if (!canRequest || !requestProduct || !requestDraft.purpose.trim()) return;
+    if (!LEGACY_PRODUCT_REQUESTS_ENABLED || !canRequest || !requestProduct || !requestDraft.purpose.trim()) return;
     setBusy('request');
     try {
       const created = await apiPost<Order>('/api/self-service/v2/orders', {
@@ -219,36 +232,43 @@ export function SelfServicePage() {
   };
 
   if (!ready) return <main className="forge-page selfx-page"><Paper p="lg"><Text c="dimmed">Checking Self-Service access...</Text></Paper></main>;
-  if (!canRead && !canManage) return <main className="forge-page selfx-page"><Alert color="yellow" title="Self-Service is not available">Your role does not include access to governed data products.</Alert></main>;
+  if (!canRead && !canManage && !canUseRequirementStudio) return <main className="forge-page selfx-page"><Alert color="yellow" title="Self-Service is not available">Your role does not include access to governed data products.</Alert></main>;
 
   return (
     <main className="forge-page selfx-page">
       <Stack gap="lg">
         <Group justify="space-between" align="flex-start">
-          <div><Text className="forge-eyebrow">Requirement to governed outcome</Text><Title order={1}>Self-Service</Title><Text c="dimmed" maw={860}>Start from an epic or story, review the exact data and delivery contract, or request an approved reusable product—without exposing source schemas, policies, or credentials.</Text></div>
+          <div><Text className="forge-eyebrow">Requirement to governed outcome</Text><Title order={1}>Self-Service</Title><Text c="dimmed" maw={860}>Turn requirements into test cases, review each case's data plan, then run and download the approved result.</Text></div>
           {canManage ? <Button leftSection={<IconAdjustments size={16} />} onClick={() => setPublishOpened(true)}>Publish product</Button> : null}
         </Group>
 
-        {canRead ? <MetricsStrip metrics={metricsQuery.data} /> : null}
+        {canRead && !canUseRequirementStudio ? <MetricsStrip metrics={metricsQuery.data} /> : null}
         {canRead ? <QueryErrorBanner errors={[catalogQuery.error, ordersQuery.error, metricsQuery.error]} onRetry={() => Promise.all([catalogQuery.refetch(), ordersQuery.refetch(), metricsQuery.refetch()])} title="Self-service workspace could not be loaded" /> : null}
 
-        <Tabs defaultValue={canUseRequirementStudio ? 'requirements' : canRead ? 'catalog' : 'manage'} className="selfx-tabs">
+        <Tabs value={activeTab || (canUseRequirementStudio ? 'requirements' : canRead ? 'catalog' : 'manage')} onChange={setActiveTab} className="selfx-tabs">
           <Tabs.List>
             {canUseRequirementStudio ? <Tabs.Tab value="requirements" leftSection={<IconSparkles size={15} />}>Start from requirement</Tabs.Tab> : null}
             {canRead ? <Tabs.Tab value="catalog" leftSection={<IconSearch size={15} />}>Product catalog ({catalogQuery.data?.length || 0})</Tabs.Tab> : null}
-            {canRead ? <Tabs.Tab value="requests" leftSection={<IconActivity size={15} />}>My requests ({orders.filter((order) => order.requestedBy === myUsername).length})</Tabs.Tab> : null}
-            {canRead && canApprove ? <Tabs.Tab value="approvals" leftSection={<IconShieldCheck size={15} />}>Approvals ({pending.length})</Tabs.Tab> : null}
+            {canRead || canUseRequirementStudio ? <Tabs.Tab value="requests" leftSection={<IconActivity size={15} />}>My requests ({canUseRequirementStudio ? myRequirements.length : orders.filter((order) => order.requestedBy === myUsername).length})</Tabs.Tab> : null}
+            {(canRead || canUseRequirementStudio) && canApprove ? <Tabs.Tab value="approvals" leftSection={<IconShieldCheck size={15} />}>Approvals ({(canUseRequirementStudio ? reviewRequirements.length : 0) + pending.length})</Tabs.Tab> : null}
             {canManage ? <Tabs.Tab value="manage" leftSection={<IconAdjustments size={15} />}>Catalog management</Tabs.Tab> : null}
           </Tabs.List>
 
-          {canUseRequirementStudio ? <Tabs.Panel value="requirements" pt="md"><RequirementStudio /></Tabs.Panel> : null}
+          {canUseRequirementStudio ? <Tabs.Panel value="requirements" pt="md"><RequirementStudio key={requirementNavigation?.key || 0} initialRequirementId={requirementNavigation?.id} initialStage={requirementNavigation?.stage} /></Tabs.Panel> : null}
           {canRead ? <Tabs.Panel value="catalog" pt="md">
+            <Alert color="blue" title="Start from a requirement" mb="md">Direct legacy product requests are retired. Existing catalog definitions remain available for audit. Use the requirement workflow to review and run each test case against a published Entity Architecture.</Alert>
             <Group mb="md" align="flex-end"><TextInput label="Search products" placeholder="Customer, cards, regression, reservation..." leftSection={<IconSearch size={15} />} value={search} onChange={(event) => setSearch(event.currentTarget.value)} style={{ flex: 1 }} /><Select label="Product type" clearable value={typeFilter} onChange={setTypeFilter} data={productTypes} w={220} /></Group>
-            {catalogQuery.isLoading ? <Loader size="sm" /> : catalog.length ? <SimpleGrid cols={{ base: 1, md: 2, xl: 3 }}>{catalog.map((product) => <ProductCard key={product.id} product={product} canRequest={canRequest} isAdmin={isAdmin} onRequest={() => openRequest(product)} />)}</SimpleGrid> : <Alert color="blue">No products match this search. Catalog managers can publish approved DataScope, synthetic, mapping, reservation, or virtual-data products.</Alert>}
+            {catalogQuery.isLoading ? <Loader size="sm" /> : catalog.length ? <SimpleGrid cols={{ base: 1, md: 2, xl: 3 }}>{catalog.map((product) => <ProductCard key={product.id} product={product} canRequest={LEGACY_PRODUCT_REQUESTS_ENABLED && canRequest} isAdmin={isAdmin} onRequest={() => openRequest(product)} />)}</SimpleGrid> : <Alert color="gray">No requester-selectable legacy products are exposed.</Alert>}
           </Tabs.Panel> : null}
 
-          {canRead ? <Tabs.Panel value="requests" pt="md"><OrderList orders={orders.filter((order) => order.requestedBy === myUsername)} username={myUsername} canApprove={false} canRun={canRequest} busy={busy} onAction={setAction} onFulfill={fulfill} onDetail={openDetail} onRunner={openRunner} onLive={setLiveOrder} /></Tabs.Panel> : null}
-          {canRead && canApprove ? <Tabs.Panel value="approvals" pt="md">{pending.length ? <OrderList orders={pending} username={myUsername} canApprove canRun={canRequest} busy={busy} onAction={setAction} onFulfill={fulfill} onDetail={openDetail} onRunner={openRunner} onLive={setLiveOrder} /> : <Alert color="blue" title="No requests need your approval">Requests created by an administrator are approved automatically and appear under My requests, ready to launch. This queue only contains requests submitted by other users.</Alert>}</Tabs.Panel> : null}
+          {canRead || canUseRequirementStudio ? <Tabs.Panel value="requests" pt="md"><Stack>
+            {canUseRequirementStudio ? <><QueryErrorBanner errors={[requirementListQuery.error]} onRetry={() => requirementListQuery.refetch()} title="Requirements could not be loaded" /><RequirementLibrary title="My data requests" items={myRequirements} loading={requirementListQuery.isLoading} onOpen={openRequirement} /></> : null}
+            {canRead && (!canUseRequirementStudio || orders.some((order) => order.requestedBy === myUsername)) ? <><Text fw={750}>Previous product requests</Text><OrderList orders={orders.filter((order) => order.requestedBy === myUsername)} username={myUsername} canApprove={false} canRun={canRequest} busy={busy} onAction={setAction} onFulfill={fulfill} onDetail={openDetail} onRunner={openRunner} onLive={setLiveOrder} /></> : null}
+          </Stack></Tabs.Panel> : null}
+          {(canRead || canUseRequirementStudio) && canApprove ? <Tabs.Panel value="approvals" pt="md"><Stack>
+            {canUseRequirementStudio ? <><QueryErrorBanner errors={[requirementListQuery.error]} onRetry={() => requirementListQuery.refetch()} title="Approval requests could not be loaded" /><RequirementLibrary title="Requirements awaiting review" items={reviewRequirements} loading={requirementListQuery.isLoading} onOpen={openRequirement} /><Text size="sm" c="dimmed">Open a request to review its entity, record count, criteria and output. Approval eligibility is checked for the active revision; you cannot approve your own request.</Text></> : null}
+            {pending.length ? <><Text fw={750}>Previous product approvals</Text><OrderList orders={pending} username={myUsername} canApprove canRun={canRequest} busy={busy} onAction={setAction} onFulfill={fulfill} onDetail={openDetail} onRunner={openRunner} onLive={setLiveOrder} /></> : !canUseRequirementStudio ? <Alert color="blue" title="No requests need your approval">No visible product requests are awaiting a decision.</Alert> : null}
+          </Stack></Tabs.Panel> : null}
           {canManage ? <Tabs.Panel value="manage" pt="md"><CatalogManagement products={productsQuery.data || []} onToggle={toggleProduct} onPublish={() => setPublishOpened(true)} /></Tabs.Panel> : null}
         </Tabs>
       </Stack>
@@ -282,7 +302,7 @@ function ProductCard({ product, canRequest, isAdmin, onRequest }: { product: Pro
 
 function OrderList({ orders, username, canApprove, canRun, busy, onAction, onFulfill, onDetail, onRunner, onLive }: { orders: Order[]; username: string; canApprove: boolean; canRun: boolean; busy: string | null; onAction: (value: { order: Order; kind: 'approve' | 'reject' | 'cancel'; note: string }) => void; onFulfill: (order: Order) => void; onDetail: (order: Order) => void; onRunner: (order: Order) => void; onLive: (order: Order) => void }) {
   if (!orders.length) return <Alert color="blue">No requests in this view.</Alert>;
-  return <Stack gap="sm">{orders.map((order) => <Paper key={order.id} className="forge-card selfx-order" p="md"><Group justify="space-between" align="flex-start" wrap="nowrap"><div className="selfx-order-main"><Group gap="xs"><Text fw={850}>{order.productLabel}</Text><Badge color={statusColor(order.status)} variant="light">{order.status.replaceAll('_', ' ')}</Badge><Badge variant="outline" color="gray">{typeLabel(order.productType)}</Badge></Group><Text size="sm" mt={5}>{order.purpose}</Text><Text size="xs" c="dimmed" mt={5}>{order.requestedBy} · {order.environment || 'Default environment'} · {formatWhen(order.createdAt)}{order.scheduleAt ? ` · scheduled ${formatWhen(order.scheduleAt)}` : ''}</Text>{order.decisionNote ? <Text size="xs" c="dimmed" mt={3}>Decision by {order.decisionBy}: {order.decisionNote}</Text> : null}{order.runRef ? <Text size="xs" fw={750} mt={3}>{order.runType} execution {order.runRef}</Text> : null}</div><Group gap="xs" justify="flex-end">{canApprove && order.status === 'PENDING_APPROVAL' && order.requestedBy !== username ? <><Button size="xs" color="green" leftSection={<IconCheck size={13} />} onClick={() => onAction({ order, kind: 'approve', note: '' })}>Approve</Button><Button size="xs" color="red" variant="light" leftSection={<IconX size={13} />} onClick={() => onAction({ order, kind: 'reject', note: '' })}>Reject</Button></> : null}{canRun && order.status === 'APPROVED' && order.requestedBy === username ? <Button size="xs" leftSection={<IconPlayerPlay size={13} />} loading={busy === `fulfill:${order.id}`} onClick={() => void onFulfill(order)}>Launch</Button> : null}{canRun && ['PENDING_APPROVAL', 'APPROVED'].includes(order.status) && order.requestedBy === username ? <Button size="xs" variant="subtle" color="red" onClick={() => onAction({ order, kind: 'cancel', note: '' })}>Cancel</Button> : null}{order.runRef ? <Button size="xs" variant="light" leftSection={<IconActivity size={13} />} onClick={() => onLive(order)}>View live run</Button> : null}<Button size="xs" variant="default" onClick={() => void onDetail(order)}>Activity</Button><Button size="xs" variant="subtle" leftSection={<IconCode size={13} />} onClick={() => void onRunner(order)}>API</Button></Group></Group></Paper>)}</Stack>;
+  return <Stack gap="sm">{orders.map((order) => <Paper key={order.id} className="forge-card selfx-order" p="md"><Group justify="space-between" align="flex-start" wrap="nowrap"><div className="selfx-order-main"><Group gap="xs"><Text fw={850}>{order.productLabel}</Text><Badge color={statusColor(order.status)} variant="light">{order.status.replaceAll('_', ' ')}</Badge><Badge variant="outline" color="gray">{typeLabel(order.productType)}</Badge></Group><Text size="sm" mt={5}>{order.purpose}</Text><Text size="xs" c="dimmed" mt={5}>{order.requestedBy} · {order.environment || 'Default environment'} · {formatWhen(order.createdAt)}{order.scheduleAt ? ` · scheduled ${formatWhen(order.scheduleAt)}` : ''}</Text>{order.decisionNote ? <Text size="xs" c="dimmed" mt={3}>Decision by {order.decisionBy}: {order.decisionNote}</Text> : null}{order.runRef ? <Text size="xs" fw={750} mt={3}>{order.runType} execution {order.runRef}</Text> : null}{!LEGACY_PRODUCT_REQUESTS_ENABLED && order.status === 'APPROVED' && !order.runRef ? <Text size="xs" c="orange" fw={700} mt={4}>Legacy launch retired; create a new requirement for governed extraction.</Text> : null}</div><Group gap="xs" justify="flex-end">{canApprove && order.status === 'PENDING_APPROVAL' && order.requestedBy !== username ? <><Button size="xs" color="green" leftSection={<IconCheck size={13} />} onClick={() => onAction({ order, kind: 'approve', note: '' })}>Approve</Button><Button size="xs" color="red" variant="light" leftSection={<IconX size={13} />} onClick={() => onAction({ order, kind: 'reject', note: '' })}>Reject</Button></> : null}{LEGACY_PRODUCT_REQUESTS_ENABLED && canRun && order.status === 'APPROVED' && order.requestedBy === username ? <Button size="xs" leftSection={<IconPlayerPlay size={13} />} loading={busy === `fulfill:${order.id}`} onClick={() => void onFulfill(order)}>Launch</Button> : null}{canRun && ['PENDING_APPROVAL', 'APPROVED'].includes(order.status) && order.requestedBy === username ? <Button size="xs" variant="subtle" color="red" onClick={() => onAction({ order, kind: 'cancel', note: '' })}>Cancel</Button> : null}{order.runRef ? <Button size="xs" variant="light" leftSection={<IconActivity size={13} />} onClick={() => onLive(order)}>View live run</Button> : null}<Button size="xs" variant="default" onClick={() => void onDetail(order)}>Activity</Button>{LEGACY_PRODUCT_REQUESTS_ENABLED ? <Button size="xs" variant="subtle" leftSection={<IconCode size={13} />} onClick={() => void onRunner(order)}>API</Button> : null}</Group></Group></Paper>)}</Stack>;
 }
 
 type RequestDraft = ReturnType<typeof emptyRequest>;
@@ -461,10 +481,126 @@ function Command({ label, value }: { label: string; value: string }) { return <d
 
 type PublishDraft = ReturnType<typeof emptyPublish>;
 function PublishModal({ opened, onClose, candidates, draft, setDraft, busy, onSubmit }: { opened: boolean; onClose: () => void; candidates: Candidate[]; draft: PublishDraft; setDraft: (value: PublishDraft) => void; busy: boolean; onSubmit: () => void }) {
+  const [pickerOpened, setPickerOpened] = useState(false);
+  const [pickerSearch, setPickerSearch] = useState('');
   const candidate = candidates.find((item) => candidateKey(item) === draft.candidateKey);
-  // Existing compact modal markup includes a human-readable apostrophe in JSX text.
-  // eslint-disable-next-line react/no-unescaped-entities
-  return <Modal opened={opened} onClose={onClose} title="Publish governed data product" size="xl"><Stack><Alert color="blue">Publication exposes a safe questionnaire, not the underlying credentials, masking policy, generator design, or mapping internals.</Alert><Select label="Approved artifact" searchable data={candidates.map((item) => ({ value: candidateKey(item), label: `${typeLabel(item.productType)} · ${item.name}` }))} value={draft.candidateKey} onChange={(value) => setDraft({ ...draft, candidateKey: value || '', label: candidates.find((item) => candidateKey(item) === value)?.name || draft.label, description: candidates.find((item) => candidateKey(item) === value)?.description || draft.description })} /><SimpleGrid cols={{ base: 1, sm: 2 }}><TextInput label="Catalog name" value={draft.label} onChange={(event) => setDraft({ ...draft, label: event.currentTarget.value })} /><TextInput label="Category" value={draft.category} onChange={(event) => setDraft({ ...draft, category: event.currentTarget.value })} placeholder="Payments, Customer 360, Core banking" /></SimpleGrid><Textarea label="Tester-facing description" value={draft.description} onChange={(event) => setDraft({ ...draft, description: event.currentTarget.value })} minRows={3} /><TextInput label="Search tags" value={draft.tags} onChange={(event) => setDraft({ ...draft, tags: event.currentTarget.value })} placeholder="regression, cards, negative, masked" /><SimpleGrid cols={{ base: 1, sm: 2 }}><Select label="Approval" data={[{ value: 'REQUIRED', label: 'Always require' }, { value: 'OPTIONAL', label: 'Product policy' }, { value: 'NONE', label: 'Pre-approved instant' }]} value={draft.approvalMode} onChange={(value) => setDraft({ ...draft, approvalMode: value || 'REQUIRED' })} />{candidate?.productType === 'DATASCOPE' ? <NumberInput label="Maximum driver rows" description="Optional tester-controlled subset cap." min={1} value={draft.maxVolume} onChange={(value) => setDraft({ ...draft, maxVolume: typeof value === 'number' ? value : '' })} placeholder="Template maximum" /> : <Alert color="gray">Volume and delivery behavior remain locked to this artifact's approved design.</Alert>}</SimpleGrid><MultiSelect label="Allowed environments" data={DEFAULT_ENVIRONMENTS} value={draft.environments} onChange={(value) => setDraft({ ...draft, environments: value })} /><Textarea label="Delivery and usage instructions" value={draft.instructions} onChange={(event) => setDraft({ ...draft, instructions: event.currentTarget.value })} minRows={3} placeholder="Where data appears, cleanup responsibility, expected duration, and contact." />{candidate ? <Text size="xs" c="dimmed">The published questionnaire will be tailored for {typeLabel(candidate.productType)}.</Text> : null}<Group justify="flex-end"><Button variant="default" onClick={onClose}>Cancel</Button><Button loading={busy} disabled={!candidate || !draft.label.trim()} onClick={onSubmit}>Publish product</Button></Group></Stack></Modal>;
+  const normalizedSearch = pickerSearch.trim().toLowerCase();
+  const visibleCandidates = candidates.filter((item) => !normalizedSearch || [
+    item.name,
+    item.productType,
+    typeLabel(item.productType),
+    item.artifactId,
+    item.description
+  ].some((value) => String(value || '').toLowerCase().includes(normalizedSearch)));
+  const openPicker = () => {
+    setPickerSearch('');
+    setPickerOpened(true);
+  };
+  const closePublish = () => {
+    setPickerOpened(false);
+    onClose();
+  };
+  const chooseCandidate = (item: Candidate) => {
+    setDraft({
+      ...draft,
+      candidateKey: candidateKey(item),
+      label: item.name,
+      description: item.description || ''
+    });
+    setPickerOpened(false);
+  };
+
+  return <>
+    <Modal opened={opened} onClose={closePublish} title="Publish governed data product" size="xl">
+      <Stack>
+        <Alert color="blue">Publication exposes a safe questionnaire, not the underlying credentials, masking policy, generator design, or mapping internals.</Alert>
+        <div>
+          <Text size="sm" fw={700} mb={5}>Approved artifact</Text>
+          <Paper withBorder p="sm" radius="md">
+            <Group justify="space-between" align="center" wrap="nowrap">
+              {candidate ? <div style={{ minWidth: 0 }}>
+                <Group gap="xs" mb={3}>
+                  <Badge variant="light" color={typeColor(candidate.productType)}>{typeLabel(candidate.productType)}</Badge>
+                  <Text fw={800} truncate>{candidate.name}</Text>
+                </Group>
+                <Text size="xs" c="dimmed">Artifact ID: {candidate.artifactId}</Text>
+                {candidate.description ? <Text size="xs" c="dimmed" lineClamp={1}>{candidate.description}</Text> : null}
+              </div> : <div>
+                <Text fw={750} size="sm">No approved artifact selected</Text>
+                <Text size="xs" c="dimmed">Browse approved DataScope, synthetic, mapping, reservation, and virtual-data artifacts.</Text>
+              </div>}
+              <Button variant={candidate ? 'default' : 'light'} onClick={openPicker} style={{ flexShrink: 0 }}>
+                {candidate ? 'Change artifact' : 'Browse artifacts'}
+              </Button>
+            </Group>
+          </Paper>
+        </div>
+        <SimpleGrid cols={{ base: 1, sm: 2 }}>
+          <TextInput label="Catalog name" value={draft.label} onChange={(event) => setDraft({ ...draft, label: event.currentTarget.value })} />
+          <TextInput label="Category" value={draft.category} onChange={(event) => setDraft({ ...draft, category: event.currentTarget.value })} placeholder="Payments, Customer 360, Core banking" />
+        </SimpleGrid>
+        <Textarea label="Tester-facing description" value={draft.description} onChange={(event) => setDraft({ ...draft, description: event.currentTarget.value })} minRows={3} />
+        <TextInput label="Search tags" value={draft.tags} onChange={(event) => setDraft({ ...draft, tags: event.currentTarget.value })} placeholder="regression, cards, negative, masked" />
+        <SimpleGrid cols={{ base: 1, sm: 2 }}>
+          <Select label="Approval" data={[{ value: 'REQUIRED', label: 'Always require' }, { value: 'OPTIONAL', label: 'Product policy' }, { value: 'NONE', label: 'Pre-approved instant' }]} value={draft.approvalMode} onChange={(value) => setDraft({ ...draft, approvalMode: value || 'REQUIRED' })} />
+          {candidate?.productType === 'DATASCOPE'
+            ? <NumberInput label="Maximum driver rows" description="Optional tester-controlled subset cap." min={1} value={draft.maxVolume} onChange={(value) => setDraft({ ...draft, maxVolume: typeof value === 'number' ? value : '' })} placeholder="Template maximum" />
+            : <Alert color="gray">Volume and delivery behavior remain locked to this artifact&apos;s approved design.</Alert>}
+        </SimpleGrid>
+        <MultiSelect label="Allowed environments" data={DEFAULT_ENVIRONMENTS} value={draft.environments} onChange={(value) => setDraft({ ...draft, environments: value })} />
+        <Textarea label="Delivery and usage instructions" value={draft.instructions} onChange={(event) => setDraft({ ...draft, instructions: event.currentTarget.value })} minRows={3} placeholder="Where data appears, cleanup responsibility, expected duration, and contact." />
+        {candidate ? <Text size="xs" c="dimmed">The published questionnaire will be tailored for {typeLabel(candidate.productType)}.</Text> : null}
+        <Group justify="flex-end">
+          <Button variant="default" onClick={closePublish}>Cancel</Button>
+          <Button loading={busy} disabled={!candidate || !draft.label.trim()} onClick={onSubmit}>Publish product</Button>
+        </Group>
+      </Stack>
+    </Modal>
+
+    <Modal opened={opened && pickerOpened} onClose={() => setPickerOpened(false)} title="Browse approved artifacts" size="lg">
+      <Stack>
+        <TextInput
+          label="Search approved artifacts"
+          placeholder="Name, type, artifact ID, or description"
+          leftSection={<IconSearch size={15} />}
+          value={pickerSearch}
+          onChange={(event) => setPickerSearch(event.currentTarget.value)}
+          autoFocus
+        />
+        <Text size="xs" c="dimmed">Only approved artifacts eligible for governed self-service publication are shown.</Text>
+        {!candidates.length ? <Alert color="blue" title="No approved artifacts available">Approve an artifact before publishing it as a governed data product.</Alert>
+          : !visibleCandidates.length ? <Alert color="blue" title="No approved artifacts match this search">Try a name, product type, artifact ID, or a word from its description.</Alert>
+            : <ScrollArea.Autosize mah={460} offsetScrollbars>
+              <Stack gap="xs" pr="xs">
+                {visibleCandidates.map((item) => {
+                  const selected = candidateKey(item) === draft.candidateKey;
+                  return <Paper key={candidateKey(item)} withBorder p="md" radius="md">
+                    <Group justify="space-between" align="center" wrap="nowrap">
+                      <div style={{ minWidth: 0 }}>
+                        <Group gap="xs" mb={4}>
+                          <Badge variant="light" color={typeColor(item.productType)}>{typeLabel(item.productType)}</Badge>
+                          {selected ? <Badge variant="outline" color="green">SELECTED</Badge> : null}
+                        </Group>
+                        <Text fw={800}>{item.name}</Text>
+                        <Text size="xs" c="dimmed">Artifact ID: {item.artifactId}</Text>
+                        <Text size="sm" c="dimmed" mt={4}>{item.description || 'No artifact description provided.'}</Text>
+                      </div>
+                      <Button
+                        size="xs"
+                        variant={selected ? 'light' : 'default'}
+                        onClick={() => chooseCandidate(item)}
+                        aria-label={`Select ${typeLabel(item.productType)} artifact ${item.name} (${item.artifactId})`}
+                        style={{ flexShrink: 0 }}
+                      >{selected ? 'Use selected' : 'Select'}</Button>
+                    </Group>
+                  </Paper>;
+                })}
+              </Stack>
+            </ScrollArea.Autosize>}
+        <Group justify="flex-end"><Button variant="default" onClick={() => setPickerOpened(false)}>Back</Button></Group>
+      </Stack>
+    </Modal>
+  </>;
 }
 
 function CatalogManagement({ products, onToggle, onPublish }: { products: Product[]; onToggle: (product: Product, enabled: boolean) => void; onPublish: () => void }) {

@@ -117,7 +117,8 @@ class RequirementConnectorServiceTest {
     void humanClarificationDowngradesVerifiedConnectorSnapshotAndReintroducesUnverifiedBlocker() {
         Context context = context();
         RequirementContracts.Analysis analysis = emptyAnalysis();
-        when(context.engine().analyze(anyString(), anyString(), any(), any(), eq(true)))
+        when(context.engine().analyze(anyString(), anyString(), any(), any(), eq(true),
+                eq(false), eq("API")))
                 .thenReturn(new RequirementAnalysisEngine.Result(analysis, null, null, false));
         when(context.engine().readyForReview(any())).thenReturn(false);
         String content = "Provider-verified Customer story with enough immutable source content.";
@@ -132,7 +133,8 @@ class RequirementConnectorServiceTest {
                 () -> context.requirements().clarify(imported.id(), new RequirementContracts.ClarificationRequest(
                         1, List.of(), content + " Human amendment.", "human-rev-2", null, null)));
         assertEquals("API_UNVERIFIED", clarified.source().verificationStatus());
-        verify(context.engine()).analyze(anyString(), anyString(), any(), any(), eq(true));
+        verify(context.engine()).analyze(anyString(), anyString(), any(), any(), eq(true),
+                eq(false), eq("API"));
     }
 
     @Test
@@ -253,7 +255,8 @@ class RequirementConnectorServiceTest {
         jdbc.update("insert into forge_groups(id) values (10),(20)");
         new ResourceDatabasePopulator(
                 new ClassPathResource("db/migration/V99__agent_requirement_studio.sql"),
-                new ClassPathResource("db/migration/V100__agent_requirement_connectors.sql")).execute(source);
+                new ClassPathResource("db/migration/V100__agent_requirement_connectors.sql"),
+                new ClassPathResource("db/migration/V101__requirement_hosted_ai_evidence.sql")).execute(source);
         ObjectMapper json = new ObjectMapper().findAndRegisterModules();
         AuditService audit = mock(AuditService.class);
         OwnershipGuard ownership = new OwnershipGuard(audit);

@@ -1,12 +1,15 @@
 package io.forgetdm.businessentity;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.annotation.JsonAlias;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import io.forgetdm.audit.AuditService;
 import io.forgetdm.common.ApiException;
 import io.forgetdm.core.mask.MaskFunction;
+import io.forgetdm.core.mask.MaskingRuleValidator;
+import io.forgetdm.core.synth.Generators;
 import io.forgetdm.datasource.DataSourceEntity;
 import io.forgetdm.security.AccessContext;
 import jakarta.transaction.Transactional;
@@ -71,16 +74,41 @@ public class EntityArchitectureService {
                                    List<ApplicationSlice> applications, List<Relationship> relationships,
                                    List<FieldRule> fieldRules, List<TablePlan> tablePlans, JsonNode layout,
                                    List<String> expandedTableIds, String planMode, String changeReason) {}
+    public record PublishRequest(@JsonAlias("publicationVisibility") String visibility) {}
     public record WorkspaceResponse(Long entityId, String status, int currentVersionNo,
                                     Integer publishedVersionNo, Long primaryDatasetId,
                                     String name, String description, String domain, RootAnchor root,
                                     List<ApplicationSlice> applications, List<Relationship> relationships,
                                     List<FieldRule> fieldRules, List<TablePlan> tablePlans, JsonNode layout,
                                     List<String> expandedTableIds, String planMode,
-                                    Instant createdAt, Instant updatedAt, Instant publishedAt) {}
+                                    Instant createdAt, Instant updatedAt, Instant publishedAt,
+                                    String visibility) {
+        /** Backward-compatible constructor for existing internal callers and focused tests. */
+        public WorkspaceResponse(Long entityId, String status, int currentVersionNo,
+                                 Integer publishedVersionNo, Long primaryDatasetId,
+                                 String name, String description, String domain, RootAnchor root,
+                                 List<ApplicationSlice> applications, List<Relationship> relationships,
+                                 List<FieldRule> fieldRules, List<TablePlan> tablePlans, JsonNode layout,
+                                 List<String> expandedTableIds, String planMode,
+                                 Instant createdAt, Instant updatedAt, Instant publishedAt) {
+            this(entityId, status, currentVersionNo, publishedVersionNo, primaryDatasetId,
+                    name, description, domain, root, applications, relationships, fieldRules,
+                    tablePlans, layout, expandedTableIds, planMode, createdAt, updatedAt, publishedAt,
+                    null);
+        }
+    }
     public record ArchitectureSummary(Long entityId, String name, String description, String domain,
                                       String status, int currentVersionNo, Integer publishedVersionNo,
-                                      int applicationCount, int tableCount, Instant updatedAt, Instant publishedAt) {}
+                                      int applicationCount, int tableCount, Instant updatedAt, Instant publishedAt,
+                                      String visibility) {
+        /** Backward-compatible constructor for requirement matching tests compiled before visibility was exposed. */
+        public ArchitectureSummary(Long entityId, String name, String description, String domain,
+                                   String status, int currentVersionNo, Integer publishedVersionNo,
+                                   int applicationCount, int tableCount, Instant updatedAt, Instant publishedAt) {
+            this(entityId, name, description, domain, status, currentVersionNo, publishedVersionNo,
+                    applicationCount, tableCount, updatedAt, publishedAt, null);
+        }
+    }
     public record VersionSummary(int versionNo, String status, String planMode, String changeReason,
                                  String createdBy, Instant createdAt) {}
     public record VersionResponse(Long entityId, int versionNo, String status, String planMode,
@@ -146,7 +174,8 @@ public class EntityArchitectureService {
             int tableCount = applications.stream().mapToInt(application -> safe(application.tables()).size()).sum();
             out.add(new ArchitectureSummary(entity.getId(), workspace.name(), workspace.description(), workspace.domain(),
                     entity.getStatus(), entity.getCurrentVersionNo(), entity.getPublishedVersionNo(),
-                    applications.size(), tableCount, entity.getUpdatedAt(), entity.getPublishedAt()));
+                    applications.size(), tableCount, entity.getUpdatedAt(), entity.getPublishedAt(),
+                    normalizedStoredVisibility(entity.getVisibility())));
         }
         out.sort(Comparator.comparing(ArchitectureSummary::name, String.CASE_INSENSITIVE_ORDER));
         return List.copyOf(out);
@@ -154,10 +183,16 @@ public class EntityArchitectureService {
 
     @Transactional
     public WorkspaceResponse publish(Long entityId) {
+        return publish(entityId, null);
+    }
+
+    @Transactional
+    public WorkspaceResponse publish(Long entityId, PublishRequest publication) {
         BusinessEntityDefinitionEntity entity = requireArchitecture(entityId);
         requireStatus(entity, "DRAFT", "Only a draft can be published");
         WorkspaceRequest request = normalize(readWorkspace(entity.getArchitectureJson()));
         validate(request, true);
+        applyPublicationVisibility(entity, publication == null ? null : publication.visibility());
         businessEntities.compileArchitectureDataScopes(entityId);
         entity = businessEntities.get(entityId);
         entity.setStatus("PUBLISHED");
@@ -167,7 +202,8 @@ public class EntityArchitectureService {
         entity.setPublishedVersionNo(entity.getCurrentVersionNo());
         definitions.save(entity);
         audit.log(actor(), "ENTITY_ARCHITECTURE_PUBLISH",
-                "entity=" + entityId + " version=" + entity.getPublishedVersionNo());
+                "entity=" + entityId + " version=" + entity.getPublishedVersionNo()
+                        + " visibility=" + normalizedStoredVisibility(entity.getVisibility()));
         return response(entity, request);
     }
 
@@ -302,6 +338,7 @@ public class EntityArchitectureService {
                     throw ApiException.bad("API generators cannot run inside an Entity Architecture copy plan; use a governed lookup or saved synthetic job");
                 }
             }
+            validateRuleConfiguration(rule);
         }
 
         Map<String, String> compiledFilters = new LinkedHashMap<>();
@@ -319,6 +356,20 @@ public class EntityArchitectureService {
             compiledFilters.put(key, result.compiledFilterExpr());
         }
         return new ValidationState(compiledFilters);
+    }
+
+    private static void validateRuleConfiguration(FieldRule rule) {
+        try {
+            if ("GENERATE".equals(rule.executionAction())) {
+                Generators.validateConfiguration(rule.generator(), rule.generatorParam1(), rule.generatorParam2());
+            } else if ("MASK".equals(rule.executionAction()) || "LOOKUP".equals(rule.executionAction())) {
+                MaskingRuleValidator.validate(MaskFunction.valueOf(rule.maskFunction().trim().toUpperCase(Locale.ROOT)),
+                        rule.maskParam1(), rule.maskParam2());
+            }
+        } catch (IllegalArgumentException | ApiException error) {
+            throw ApiException.bad("Invalid " + rule.executionAction().toLowerCase(Locale.ROOT) + " rule for "
+                    + rule.table() + "." + rule.column() + ": " + error.getMessage());
+        }
     }
 
     private List<BusinessEntityMemberEntity> buildMembers(WorkspaceRequest request, ValidationState validation) {
@@ -465,7 +516,41 @@ public class EntityArchitectureService {
                 entity.getPublishedVersionNo(), entity.getPrimaryDatasetId(), workspace.name(), workspace.description(),
                 workspace.domain(), workspace.root(), workspace.applications(), workspace.relationships(), workspace.fieldRules(),
                 workspace.tablePlans(), workspace.layout(), workspace.expandedTableIds(), workspace.planMode(),
-                entity.getCreatedAt(), entity.getUpdatedAt(), entity.getPublishedAt());
+                entity.getCreatedAt(), entity.getUpdatedAt(), entity.getPublishedAt(),
+                normalizedStoredVisibility(entity.getVisibility()));
+    }
+
+    private void applyPublicationVisibility(BusinessEntityDefinitionEntity entity, String requestedVisibility) {
+        if (requestedVisibility == null || requestedVisibility.isBlank()) return;
+        String requested = normalizePublicationVisibility(requestedVisibility);
+        String current = normalizedStoredVisibility(entity.getVisibility());
+        if (Objects.equals(current, requested)) return;
+        assertOwnerOrAdmin(entity);
+        entity.setVisibility(requested);
+        entity.setUpdatedAt(Instant.now());
+        // The audience boundary is durable before compilation creates any published execution assets.
+        definitions.save(entity);
+        audit.log(actor(), "ENTITY_ARCHITECTURE_VISIBILITY_CHANGE",
+                "entity=" + entity.getId() + " from=" + current + " to=" + requested);
+    }
+
+    private static void assertOwnerOrAdmin(BusinessEntityDefinitionEntity entity) {
+        AccessContext.current().ifPresent(principal -> {
+            if (principal.isAdmin() || Objects.equals(principal.userId(), entity.getOwnerUserId())) return;
+            throw ApiException.forbidden("Only the Entity Architecture owner or a platform administrator can change publication visibility");
+        });
+    }
+
+    private static String normalizePublicationVisibility(String value) {
+        String normalized = trim(value).toUpperCase(Locale.ROOT);
+        if (!Set.of("PRIVATE", "GROUP", "SHARED").contains(normalized)) {
+            throw ApiException.bad("visibility must be PRIVATE, GROUP, or SHARED");
+        }
+        return normalized;
+    }
+
+    private static String normalizedStoredVisibility(String value) {
+        return value == null || value.isBlank() ? "GROUP" : value.trim().toUpperCase(Locale.ROOT);
     }
 
     private BusinessEntityDefinitionEntity requireArchitecture(Long entityId) {

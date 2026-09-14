@@ -1,0 +1,45 @@
+.flow-node-editor {
+  --flow-editor-surface: var(--forge-panel, #fff);
+  --flow-editor-inset: var(--forge-soft-panel, #f8fafc);
+}
+/* Use explicit theme tokens: the CSS compiler lowers light-dark() to toggle
+   variables that are absent in portalled drawers, making backgrounds invalid. */
+.flow-node-editor .mantine-Drawer-content { background: var(--flow-editor-surface); color: var(--forge-ink, #111827); }
+.flow-node-editor .mantine-Drawer-header { background: var(--flow-editor-surface); border-bottom: 1px solid var(--mantine-color-default-border); padding: 20px 24px; }
+.flow-node-editor .mantine-Drawer-body { padding: 20px 24px 0; }
+.flow-node-editor input, .flow-node-editor textarea, .flow-create-content input, .flow-create-content textarea { font-family: inherit; }
+.flow-node-editor .mantine-Tabs-list { background: var(--mantine-color-body); border-radius: 9px 9px 0 0; padding-inline: 8px; }
+.flow-node-editor .mantine-Tabs-tab { font-size: 12px; font-weight: 650; padding: 13px 16px; }
+.flow-node-editor-header { display: flex; gap: 11px; align-items: center; }
+.flow-node-type-icon { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 9px; background: var(--mantine-color-teal-light); color: var(--mantine-color-teal-light-color); }
+.flow-node-reference { background: var(--mantine-color-body); padding: 11px 13px; border: 1px solid var(--mantine-color-default-border); border-radius: 8px; }
+.flow-field-section { border: 1px solid var(--mantine-color-default-border); border-radius: 10px; padding: 14px; background: var(--mantine-color-body); }
+.flow-field-row { padding: 12px; border: 1px solid var(--mantine-color-default-border); border-radius: 8px; background: var(--flow-editor-inset, var(--forge-soft-panel, #f8fafc)); }
+.flow-field-name { flex: 1; min-width: 0; }
+.flow-value-field { margin-top: 10px; min-width: 0; }
+.flow-value-field.is-compact { margin-top: 0; }
+.flow-value-controls { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 8px; align-items: start; }
+.flow-binding-input { font-family: var(--font-mono), monospace; color: var(--mantine-color-violet-7); font-size: 12px; }
+.flow-fields-empty { padding: 18px 12px; text-align: center; border: 1px dashed var(--mantine-color-default-border); border-radius: 8px; line-height: 1.6; }
+.flow-binding-popover { padding: 12px; }
+.flow-binding-option { display: block; width: 100%; border-radius: 6px; padding: 8px; text-align: left; }
+.flow-binding-option:hover { background: var(--mantine-color-default-hover); }
+.flow-binding-option code, .flow-data-row code { display: block; overflow-wrap: anywhere; white-space: normal; font-size: 11px; margin: 4px 0; }
+.flow-data-row { padding: 12px; background: var(--mantine-color-body); border: 1px solid var(--mantine-color-default-border); border-radius: 8px; }
+.flow-editor-two-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+.flow-assertion { padding: 12px; border: 1px solid var(--mantine-color-default-border); border-radius: 8px; }
+.flow-generator-row { padding: 13px; border: 1px solid var(--mantine-color-default-border); border-radius: 8px; background: var(--mantine-color-body); }
+.flow-editor-json-details summary { color: var(--mantine-color-dimmed); font-size: 12px; cursor: pointer; padding: 10px 0; }
+.flow-editor-footer { position: sticky; bottom: 0; padding: 16px 0; background: var(--flow-editor-surface, var(--forge-panel, #fff)); border-top: 1px solid var(--mantine-color-default-border); z-index: 2; }
+.flow-settings-advanced { border-top: 1px solid var(--mantine-color-default-border); padding-top: 14px; }
+.flow-settings-advanced summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--mantine-color-dimmed); }
+.flow-create-content { background: var(--forge-panel, #fff); color: var(--forge-ink, #111827); border-radius: 16px; }
+.flow-create-header { background: var(--forge-panel, #fff); padding: 24px 24px 12px; }
+.flow-create-body { padding: 0 24px 24px; }
+.flow-create-preview { display: flex; align-items: center; gap: 10px; padding: 18px 0; color: var(--mantine-color-dimmed); }
+.flow-create-preview > span { display: flex; align-items: center; justify-content: center; gap: 7px; flex: 1; padding: 12px 8px; border: 1px solid var(--mantine-color-default-border); border-radius: 10px; background: var(--forge-soft-panel, #f8fafc); font-size: 12px; font-weight: 650; color: var(--forge-ink, #111827); }
+.flow-create-preview > svg { flex-shrink: 0; }
+.flow-create-preview > .flow-create-agent { border-color: var(--mantine-color-violet-light-hover); background: var(--mantine-color-violet-light); color: var(--mantine-color-violet-light-color); }
+.flow-create-actions { border-top: 1px solid var(--mantine-color-default-border); padding-top: 20px; margin-top: 8px; }
+@media (max-width: 520px) { .flow-node-editor .mantine-Drawer-header { padding: 16px; } .flow-node-editor .mantine-Drawer-body { padding: 16px 16px 0; } .flow-create-header { padding: 20px 18px 10px; } .flow-create-body { padding: 0 18px 20px; } .flow-create-preview { gap: 6px; } .flow-create-preview > span { padding: 10px 5px; gap: 4px; } }
+@media (max-width: 520px) { .flow-field-section { padding: 11px; } .flow-value-controls { grid-template-columns: 100px minmax(0, 1fr); } .flow-editor-two-cols { grid-template-columns: minmax(0, 1fr); } .flow-field-section > .mantine-Group-root { align-items: flex-start; } }

@@ -4,7 +4,9 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
 
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Configuration for the ForgeTDM AI assistant. Supports multiple selectable providers, each an
@@ -17,6 +19,33 @@ import java.util.Map;
 @Component
 @ConfigurationProperties(prefix = "forgetdm.ai")
 public class AiProperties {
+
+    /** Requirement Studio has a stricter, opt-in data-egress boundary than the general copilot. */
+    public static class Requirements {
+        private boolean hostedEnabled = false;
+        private Set<String> hostedProviderAllowlist = new LinkedHashSet<>(Set.of("groq"));
+        private Set<String> hostedOriginAllowlist = new LinkedHashSet<>(Set.of("https://api.groq.com"));
+        private Set<String> hostedModelAllowlist = new LinkedHashSet<>(Set.of("groq:openai/gpt-oss-20b"));
+        /** Bounded Requirement Studio budget for hosted structured completions. */
+        private int hostedStructuredMaxOutputTokens = 4096;
+
+        public boolean isHostedEnabled() { return hostedEnabled; }
+        public void setHostedEnabled(boolean value) { hostedEnabled = value; }
+        public Set<String> getHostedProviderAllowlist() { return hostedProviderAllowlist; }
+        public void setHostedProviderAllowlist(Set<String> value) {
+            hostedProviderAllowlist = value == null ? new LinkedHashSet<>() : new LinkedHashSet<>(value);
+        }
+        public Set<String> getHostedOriginAllowlist() { return hostedOriginAllowlist; }
+        public void setHostedOriginAllowlist(Set<String> value) {
+            hostedOriginAllowlist = value == null ? new LinkedHashSet<>() : new LinkedHashSet<>(value);
+        }
+        public Set<String> getHostedModelAllowlist() { return hostedModelAllowlist; }
+        public void setHostedModelAllowlist(Set<String> value) {
+            hostedModelAllowlist = value == null ? new LinkedHashSet<>() : new LinkedHashSet<>(value);
+        }
+        public int getHostedStructuredMaxOutputTokens() { return hostedStructuredMaxOutputTokens; }
+        public void setHostedStructuredMaxOutputTokens(int value) { hostedStructuredMaxOutputTokens = value; }
+    }
 
     /** A single OpenAI-compatible provider profile. */
     public static class Provider {
@@ -65,6 +94,7 @@ public class AiProperties {
     /** Smaller ceiling for workstation models; enough for intent JSON without long-form generation. */
     private int localMaxOutputTokens = 450;
     private String defaultProvider = "openai";
+    private final Requirements requirements = new Requirements();
 
     // ---- built-in self-hosted presets (on-prem; no key). Env: FORGETDM_AI_OLLAMA_BASE_URL / _MODEL / _ENABLED, etc. ----
     private boolean ollamaEnabled = true;                              // advertise the on-prem path out of the box
@@ -142,6 +172,7 @@ public class AiProperties {
     public void setLocalMaxOutputTokens(int v) { localMaxOutputTokens = v; }
     public String getDefaultProvider() { return defaultProvider; }
     public void setDefaultProvider(String v) { defaultProvider = v; }
+    public Requirements getRequirements() { return requirements; }
     public boolean isOllamaEnabled() { return ollamaEnabled; }
     public void setOllamaEnabled(boolean v) { ollamaEnabled = v; }
     public String getOllamaBaseUrl() { return ollamaBaseUrl; }

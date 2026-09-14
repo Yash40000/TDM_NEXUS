@@ -3,15 +3,20 @@ package io.forgetdm.businessentity;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import io.forgetdm.audit.AuditService;
+import io.forgetdm.common.ApiException;
 import io.forgetdm.datasource.DataSourceEntity;
+import io.forgetdm.security.AccessContext;
+import io.forgetdm.security.AccessPrincipal;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 
 import java.sql.Types;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -109,10 +114,73 @@ class EntityArchitectureServiceTest {
         assertEquals("PUBLISHED", result.status());
         assertEquals(2, result.currentVersionNo());
         assertEquals(2, result.publishedVersionNo());
+        assertEquals("GROUP", result.visibility());
         assertNotNull(result.publishedAt());
         verify(businessEntities).compileArchitectureDataScopes(42L);
         verify(versions).save(argThat(version -> version.getVersionNo() == 2
                 && "PUBLISHED".equals(version.getLifecycleStatus())));
+    }
+
+    @Test
+    void ownerCanFreezePublicationVisibilityBeforeArchitectureCompilation() throws Exception {
+        EntityArchitectureService.WorkspaceRequest request = workspace();
+        BusinessEntityDefinitionEntity entity = draftEntity(request);
+        entity.setOwnerUserId(7L);
+        entity.setVisibility("GROUP");
+        when(businessEntities.get(42L)).thenReturn(entity);
+
+        EntityArchitectureService.WorkspaceResponse result = AccessContext.callAs(
+                principal(7L, false), "owner-token",
+                () -> service.publish(42L, new EntityArchitectureService.PublishRequest("private")));
+
+        assertEquals("PRIVATE", result.visibility());
+        assertEquals("PRIVATE", entity.getVisibility());
+        InOrder persistedBeforeCompile = inOrder(definitions, businessEntities);
+        persistedBeforeCompile.verify(definitions).save(same(entity));
+        persistedBeforeCompile.verify(businessEntities).compileArchitectureDataScopes(42L);
+        verify(audit).log(eq("owner-7"), eq("ENTITY_ARCHITECTURE_VISIBILITY_CHANGE"),
+                contains("from=GROUP to=PRIVATE"));
+    }
+
+    @Test
+    void nonOwnerCannotChangePublicationVisibilityEvenWhenEntityIsVisible() throws Exception {
+        EntityArchitectureService.WorkspaceRequest request = workspace();
+        BusinessEntityDefinitionEntity entity = draftEntity(request);
+        entity.setOwnerUserId(7L);
+        entity.setVisibility("GROUP");
+        when(businessEntities.get(42L)).thenReturn(entity);
+
+        ApiException error = assertThrows(ApiException.class, () -> AccessContext.callAs(
+                principal(8L, false), "member-token",
+                () -> service.publish(42L, new EntityArchitectureService.PublishRequest("SHARED"))));
+
+        assertEquals(org.springframework.http.HttpStatus.FORBIDDEN, error.getStatus());
+        verify(businessEntities, never()).compileArchitectureDataScopes(anyLong());
+        verify(audit, never()).log(anyString(), eq("ENTITY_ARCHITECTURE_VISIBILITY_CHANGE"), anyString());
+    }
+
+    @Test
+    void administratorCanChangePublicationVisibilityAndInvalidScopesFailClosed() throws Exception {
+        EntityArchitectureService.WorkspaceRequest request = workspace();
+        BusinessEntityDefinitionEntity entity = draftEntity(request);
+        entity.setOwnerUserId(7L);
+        entity.setVisibility("PRIVATE");
+        when(businessEntities.get(42L)).thenReturn(entity);
+
+        EntityArchitectureService.WorkspaceResponse result = AccessContext.callAs(
+                principal(99L, true), "admin-token",
+                () -> service.publish(42L, new EntityArchitectureService.PublishRequest("SHARED")));
+        assertEquals("SHARED", result.visibility());
+
+        BusinessEntityDefinitionEntity second = draftEntity(request);
+        second.setOwnerUserId(7L);
+        second.setVisibility("GROUP");
+        when(businessEntities.get(43L)).thenReturn(second);
+        ApiException error = assertThrows(ApiException.class, () -> AccessContext.callAs(
+                principal(7L, false), "owner-token",
+                () -> service.publish(43L, new EntityArchitectureService.PublishRequest("GLOBAL"))));
+        assertEquals(org.springframework.http.HttpStatus.BAD_REQUEST, error.getStatus());
+        assertTrue(error.getMessage().contains("PRIVATE, GROUP, or SHARED"));
     }
 
     @Test
@@ -178,6 +246,70 @@ class EntityArchitectureServiceTest {
         assertEquals(2, result.get(0).tableCount());
         assertEquals(4, result.get(0).currentVersionNo());
         assertEquals(3, result.get(0).publishedVersionNo());
+        assertEquals("GROUP", result.get(0).visibility());
+    }
+
+    private BusinessEntityDefinitionEntity draftEntity(EntityArchitectureService.WorkspaceRequest request) throws Exception {
+        BusinessEntityDefinitionEntity entity = new BusinessEntityDefinitionEntity();
+        entity.setId(42L);
+        entity.setName(request.name());
+        entity.setStatus("DRAFT");
+        entity.setCurrentVersionNo(1);
+        entity.setArchitectureJson(mapper.writeValueAsString(request));
+        entity.setArchitectureGraphJson(mapper.writeValueAsString(request.relationships()));
+        return entity;
+    }
+
+    @Test
+    void invalidGeneratorNameAndParametersFailBeforeArchitecturePersistence() {
+        for (String[] settings : List.of(new String[]{"DOES_NOT_EXIST", null, null},
+                new String[]{"INT_RANGE", "100", "10"},
+                new String[]{"WEIGHTED", "ACTIVE:0|FAILED:0", null},
+                new String[]{"IBAN", "ZZ", null})) {
+            var rule = new EntityArchitectureService.FieldRule("invalid", "core", "CUSTOMER", "display_name", null,
+                    "VARCHAR", null, null, null, "GENERATE", null, null, null,
+                    settings[0], settings[1], settings[2], null, "MANUAL", null, null, null);
+            ApiException error = assertThrows(ApiException.class, () -> service.createDraft(withRule(rule)));
+            assertEquals(org.springframework.http.HttpStatus.BAD_REQUEST, error.getStatus());
+            assertTrue(error.getMessage().contains("CUSTOMER.display_name"));
+        }
+        verify(businessEntities, never()).create(any());
+        verify(versions, never()).save(any());
+    }
+
+    @Test
+    void invalidMaskParametersFailBeforeArchitecturePersistence() {
+        var rule = new EntityArchitectureService.FieldRule("invalid", "core", "CUSTOMER", "display_name", null,
+                "VARCHAR", null, null, null, "MASK", "NUMERIC_BUCKET", "0", null,
+                null, null, null, null, "MANUAL", null, null, null);
+        ApiException error = assertThrows(ApiException.class, () -> service.createDraft(withRule(rule)));
+        assertTrue(error.getMessage().contains("CUSTOMER.display_name"));
+        assertTrue(error.getMessage().contains("positive"));
+        verify(businessEntities, never()).create(any());
+    }
+
+    @Test
+    void inactiveRetainedSettingsDoNotBlockPassthrough() {
+        var rule = new EntityArchitectureService.FieldRule("retained", "core", "CUSTOMER", "display_name", null,
+                "VARCHAR", null, null, null, "PASSTHROUGH", "NUMERIC_BUCKET", "0", null,
+                "OLD_GENERATOR", null, null, null, "MANUAL", null, null, null);
+        BusinessEntityDefinitionEntity entity = new BusinessEntityDefinitionEntity();
+        entity.setId(77L);
+        entity.setStatus("DRAFT");
+        when(businessEntities.create(any())).thenReturn(entity);
+        assertEquals("PASSTHROUGH", service.createDraft(withRule(rule)).fieldRules().get(0).executionAction());
+    }
+
+    private static EntityArchitectureService.WorkspaceRequest withRule(EntityArchitectureService.FieldRule rule) {
+        var original = workspace();
+        return new EntityArchitectureService.WorkspaceRequest(original.name(), original.description(), original.domain(),
+                original.root(), original.applications(), original.relationships(), List.of(rule), original.tablePlans(),
+                original.layout(), original.expandedTableIds(), original.planMode(), original.changeReason());
+    }
+
+    private static AccessPrincipal principal(long userId, boolean admin) {
+        return new AccessPrincipal(userId, "owner-" + userId, "Owner " + userId,
+                Set.of("TDM_ARCHITECT"), admin ? Set.of("admin.all") : Set.of("datascope.manage"));
     }
 
     private static EntityArchitectureService.WorkspaceRequest workspace() {

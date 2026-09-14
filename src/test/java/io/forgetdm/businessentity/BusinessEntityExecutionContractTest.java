@@ -463,7 +463,7 @@ class BusinessEntityExecutionContractTest {
     }
 
     @Test
-    void unsupportedDataScopeFileTargetFailsPlanReadinessWithActionableMessage() throws Exception {
+    void dataScopeCsvTargetPassesReadinessAndFreezesTheOutputRoute() throws Exception {
         BusinessEntityExecutionOutputService outputs = mock(BusinessEntityExecutionOutputService.class);
         when(outputs.validateTarget("CSV", Map.of("fileName", "masked-customers.csv")))
                 .thenReturn(new BusinessEntityExecutionOutputService.ValidatedTarget(
@@ -478,16 +478,20 @@ class BusinessEntityExecutionContractTest {
 
         Map<String, Object> plan = asAdmin(() -> service.createExecutionPlan(1L,
                 new BusinessEntityEnterpriseService.ExecutionPlanRequest(
-                        "Unsupported subset file route", "SUBSET_MASK", "PROD", "UAT",
+                        "Subset CSV route", "SUBSET_MASK", "PROD", "UAT",
                         "APPROVED_RUN_READY", null, null, null, List.of(fileRoute))));
 
         Map<String, Object> validation = JSON.readValue(
                 String.valueOf(plan.get("validationJson")), new TypeReference<>() {});
-        assertEquals(false, validation.get("ready"));
-        String errors = String.valueOf(validation.get("errors"));
-        assertTrue(errors.toLowerCase().contains("file") || errors.toLowerCase().contains("api"), errors);
-        assertTrue(errors.toLowerCase().contains("subset") || errors.toLowerCase().contains("datascope"), errors);
-        assertTrue(errors.toLowerCase().contains("synthetic") || errors.toLowerCase().contains("database"), errors);
+        assertEquals(true, validation.get("ready"));
+        assertEquals(List.of(), validation.get("errors"));
+        Map<String, Object> frozen = JSON.readValue(
+                String.valueOf(plan.get("planJson")), new TypeReference<>() {});
+        @SuppressWarnings("unchecked")
+        Map<String, Object> route = ((List<Map<String, Object>>) frozen.get("applicationSlices")).get(0);
+        assertEquals("CSV", route.get("targetType"));
+        assertEquals(Map.of("fileName", "masked-customers.csv"), route.get("outputConfiguration"));
+        verify(outputs).validateTarget("CSV", Map.of("fileName", "masked-customers.csv"));
     }
 
     @Test

@@ -76,6 +76,12 @@ public class BusinessEntityReservationService {
     public ReservationDetail reserve(Long entityId, ReservationRequest request) {
         BusinessEntityService.BusinessEntityDetail detail = entities.getDetail(entityId);
         if (detail.members().isEmpty()) throw ApiException.bad("Business Entity has no member tables to reserve.");
+        if (detail.members().stream().anyMatch(member -> member.getDataSourceId() == null))
+            throw ApiException.bad("Every reserved member must identify its data source");
+        if (reservations.lockEntity(entityId) == null) throw ApiException.notFound("Business Entity no longer exists");
+        List<Long> sourceIds = detail.members().stream().map(BusinessEntityMemberEntity::getDataSourceId).filter(Objects::nonNull).distinct().sorted().toList();
+        if (sourceIds.isEmpty() || reservations.lockSources(sourceIds).size() != sourceIds.size())
+            throw ApiException.bad("Reservation source configuration is incomplete");
         int count = Math.max(1, request == null || request.count() == null ? 1 : request.count());
         String conflictPolicy = blankToDefault(request == null ? null : request.conflictPolicy(), "BLOCK").toUpperCase(Locale.ROOT);
         if (!"BLOCK".equals(conflictPolicy)) throw ApiException.bad("Only BLOCK conflict policy is supported for entity reservations.");
@@ -100,6 +106,7 @@ public class BusinessEntityReservationService {
         List<Map<String, Object>> businessKeys = request != null && request.businessKeys() != null && !request.businessKeys().isEmpty()
                 ? request.businessKeys()
                 : pickKeys(root, criteriaFor(root, request), count);
+        businessKeys = validateKeys(businessKeys, keyColumns(root, detail.entity()));
         if (businessKeys.size() < count) {
             throw ApiException.conflict("Only " + businessKeys.size() + " unreserved entity key(s) found; requested " + count + ".");
         }
@@ -120,26 +127,27 @@ public class BusinessEntityReservationService {
         int ttl = request == null || request.ttlHours() == null ? 24 : request.ttlHours();
         r.setExpiresAt(Instant.now().plus(Math.max(1, Math.min(ttl, 24 * 365)), ChronoUnit.HOURS));
         r.setStatus("ACTIVE");
-        r = reservations.save(r);
-
         List<BusinessEntityReservationMemberEntity> memberRows = new ArrayList<>();
         for (BusinessEntityMemberEntity member : detail.members()) {
             BusinessEntityReservationMemberEntity row = new BusinessEntityReservationMemberEntity();
-            row.setReservationId(r.getId());
             row.setEntityMemberId(member.getId());
             row.setDataSourceId(member.getDataSourceId());
             row.setSchemaName(member.getSchemaName());
             row.setTableName(member.getTableName());
             row.setKeyColumns(keyColumns(member, detail.entity()));
             row.setCriteria(criteriaFor(member, request));
-            List<Map<String, Object>> keys = member.getId() != null && Objects.equals(member.getId(), root.getId())
+            List<Map<String, Object>> keys = member == root || member.getId() != null && Objects.equals(member.getId(), root.getId())
                     ? businessKeys
-                    : safePickKeys(member, row.getCriteria(), count);
+                    : pickKeys(member, row.getCriteria(), count);
+            keys = validateKeys(keys, row.getKeyColumns());
             row.setRowKeysJson(writeJson(keys));
             row.setRowCount(keys.size());
             row.setStatus(keys.isEmpty() ? "NO_KEYS_CAPTURED" : "RESERVED");
             memberRows.add(row);
         }
+        assertNoMemberConflict(memberRows);
+        r = reservations.save(r);
+        for (BusinessEntityReservationMemberEntity row : memberRows) row.setReservationId(r.getId());
         memberRows = reservationMembers.saveAll(memberRows);
         audit.log(r.getReservedBy(), "BUSINESS_ENTITY_RESERVED",
                 "entity=" + detail.entity().getName() + " reservation=" + r.getId()
@@ -191,8 +199,7 @@ public class BusinessEntityReservationService {
             Set<String> active = canonicalSet(readKeys(existing.getBusinessKeyValuesJson()));
             active.retainAll(requestedKeys);
             if (!active.isEmpty()) {
-                throw ApiException.conflict("Entity key(s) already reserved by " + existing.getReservedBy()
-                        + " in reservation #" + existing.getId() + ": " + String.join(", ", active));
+                throw ApiException.conflict("Requested records have an active reservation. Release it or wait for expiry before reserving the same records again.");
             }
         }
     }
@@ -207,9 +214,44 @@ public class BusinessEntityReservationService {
         return detail.members().get(0);
     }
 
-    private List<Map<String, Object>> safePickKeys(BusinessEntityMemberEntity member, String criteria, int count) {
-        try { return pickKeys(member, criteria, count); }
-        catch (Exception e) { return List.of(); }
+    private void assertNoMemberConflict(List<BusinessEntityReservationMemberEntity> requested) {
+        Instant now = Instant.now();
+        for (BusinessEntityReservationEntity active : reservations.findByStatus("ACTIVE")) {
+            if (active.getExpiresAt() != null && !active.getExpiresAt().isAfter(now)) continue;
+            for (BusinessEntityReservationMemberEntity held : reservationMembers.findByReservationIdOrderByIdAsc(active.getId())) {
+                for (BusinessEntityReservationMemberEntity wanted : requested) {
+                    if (!Objects.equals(held.getDataSourceId(), wanted.getDataSourceId())
+                            || (!normalizedName(held.getSchemaName()).isEmpty() && !normalizedName(wanted.getSchemaName()).isEmpty()
+                                && !Objects.equals(normalizedName(held.getSchemaName()), normalizedName(wanted.getSchemaName())))
+                            || !Objects.equals(normalizedName(held.getTableName()), normalizedName(wanted.getTableName()))) continue;
+                    List<Map<String,Object>> heldRows = readKeys(held.getRowKeysJson());
+                    List<Map<String,Object>> wantedRows = readKeys(wanted.getRowKeysJson());
+                    if (heldRows.isEmpty() || wantedRows.isEmpty()) continue;
+                    if (held.getKeyColumns() == null || held.getKeyColumns().isBlank()) throw ApiException.conflict("Active member reservation has no record identity. Reconcile it before reserving this table again.");
+                    Set<String> heldColumns = new TreeSet<>(splitColumns(held.getKeyColumns()).stream().map(this::normalizedName).toList());
+                    Set<String> wantedColumns = new TreeSet<>(splitColumns(wanted.getKeyColumns()).stream().map(this::normalizedName).toList());
+                    if (!heldColumns.equals(wantedColumns)) throw ApiException.conflict("An active reservation uses different key columns for this table. Release it before changing record identity.");
+                    Set<String> overlap = canonicalSet(heldRows); overlap.retainAll(canonicalSet(wantedRows));
+                    if (!overlap.isEmpty()) throw ApiException.conflict("Requested member records have an active reservation. Release it or wait for expiry before reserving the same records again.");
+                }
+            }
+        }
+    }
+
+    private String normalizedName(String name) { return name == null ? "" : name.trim().toLowerCase(Locale.ROOT); }
+
+    private List<Map<String,Object>> validateKeys(List<Map<String,Object>> rows, String columns) {
+        if (columns == null || columns.isBlank()) throw ApiException.bad("Key columns are required to reserve records");
+        Set<String> expected = new TreeSet<>(splitColumns(columns).stream().map(this::normalizedName).toList());
+        Set<String> unique = new HashSet<>();
+        for (Map<String,Object> row : rows) {
+            if (row == null || row.isEmpty() || row.keySet().stream().anyMatch(Objects::isNull)
+                    || row.values().stream().anyMatch(v -> v == null || v instanceof Map || v instanceof Collection)
+                    || row.size() != expected.size() || !expected.equals(new TreeSet<>(row.keySet().stream().map(this::normalizedName).toList())))
+                throw ApiException.bad("Each reserved record must contain exactly its non-null key columns");
+            if (!unique.add(canonical(row))) throw ApiException.bad("Duplicate record keys in the reservation request");
+        }
+        return rows;
     }
 
     private List<Map<String, Object>> pickKeys(BusinessEntityMemberEntity member, String criteria, int count) {
@@ -264,8 +306,11 @@ public class BusinessEntityReservationService {
     }
 
     private List<Map<String, Object>> readKeys(String raw) {
-        try { return json.readValue(raw, new TypeReference<List<Map<String, Object>>>() {}); }
-        catch (Exception e) { return List.of(); }
+        try {
+            List<Map<String,Object>> rows = json.readValue(raw, new TypeReference<List<Map<String, Object>>>() {});
+            if (rows == null || rows.stream().anyMatch(row -> row == null || row.isEmpty() || row.values().stream().anyMatch(Objects::isNull))) throw new IllegalArgumentException();
+            return rows;
+        } catch (Exception e) { throw ApiException.conflict("Stored reservation key evidence is unreadable. Reconcile the active reservation before reserving more records."); }
     }
 
     private Set<String> canonicalSet(List<Map<String, Object>> rows) {
@@ -275,11 +320,14 @@ public class BusinessEntityReservationService {
     }
 
     private String canonical(Map<String, Object> row) {
-        return row.entrySet().stream()
-                .sorted(Map.Entry.comparingByKey())
-                .map(e -> e.getKey().toLowerCase(Locale.ROOT) + "=" + String.valueOf(e.getValue()))
-                .reduce((a, b) -> a + "|" + b)
-                .orElse("");
+        Map<String,String> normalized = new TreeMap<>();
+        row.forEach((key,value) -> {
+            String text = String.valueOf(value);
+            if (text.matches("[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?"))
+                text = new java.math.BigDecimal(text).stripTrailingZeros().toString();
+            normalized.put(normalizedName(key), text);
+        });
+        return writeJson(normalized);
     }
 
     private String writeJson(Object value) {

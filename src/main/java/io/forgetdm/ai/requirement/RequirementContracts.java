@@ -16,7 +16,7 @@ import java.util.Map;
  */
 public final class RequirementContracts {
     public static final String SCHEMA_VERSION = "requirement-analysis.v1";
-    public static final String COMPILER_VERSION = "requirement-compiler.v1";
+    public static final String COMPILER_VERSION = "requirement-compiler.v2";
 
     private RequirementContracts() {}
 
@@ -37,18 +37,40 @@ public final class RequirementContracts {
 
     public record CreateRequest(SourceInput source, String title, String content,
                                 String aiProvider, String aiModel) {}
-    public record AnalyzeRequest(String aiProvider, String aiModel) {}
+    public record AnalyzeRequest(String aiProvider, String aiModel, Boolean hostedEgressApproved,
+                                 Integer expectedRevisionNo, String expectedSourceContentHash) {
+        public AnalyzeRequest(String aiProvider, String aiModel) {
+            this(aiProvider, aiModel, false, null, null);
+        }
+        public AnalyzeRequest(String aiProvider, String aiModel, Boolean hostedEgressApproved) {
+            this(aiProvider, aiModel, hostedEgressApproved, null, null);
+        }
+    }
 
     public record ClarificationAnswer(String questionId, String answer) {}
 
     public record ClarificationRequest(Integer expectedRevisionNo, List<ClarificationAnswer> answers, String content,
-                                       String sourceRevision, String aiProvider, String aiModel) {}
+                                       String sourceRevision, String aiProvider, String aiModel,
+                                       Boolean hostedEgressApproved) {
+        public ClarificationRequest(Integer expectedRevisionNo, List<ClarificationAnswer> answers, String content,
+                                    String sourceRevision, String aiProvider, String aiModel) {
+            this(expectedRevisionNo, answers, content, sourceRevision, aiProvider, aiModel, false);
+        }
+    }
 
     public record DecisionRequest(Integer expectedRevisionNo, String reason) {}
     public record FeedbackRequest(Integer rating, String comment, List<String> labels) {}
     public record LearningDecisionRequest(String notes, Boolean deidentifiedAttested,
                                           String evaluationVersion, String evaluationFingerprint,
                                           Integer expiryDays, Long rollbackOfCandidateId) {}
+
+    /**
+     * Create one immutable execution contract from an already approved requirement revision.
+     * The requested format may only confirm the approved delivery contract; it cannot change
+     * the selected Entity Architecture, criteria, privacy actions, or root-record count.
+     */
+    public record FulfillmentRequest(Integer expectedRevisionNo, String dataRequirementId,
+                                     String outputFormat, String fileName) {}
 
     public record Story(String id, String title, String narrative,
                         List<String> acceptanceCriteria, List<String> sourceRefs) {
@@ -130,9 +152,16 @@ public final class RequirementContracts {
     public record Finding(String id, String severity, String code, String message,
                           String remediation, String stage) {}
 
+    /** Sanitized model evidence; never contains prompts, provider bodies, endpoints, or credentials. */
+    public record ModelUsage(Long inputTokens, Long outputTokens,
+                             Long reasoningTokens, Long totalTokens) {}
+
+    public record ModelDiagnostic(String category, Integer httpStatus, String providerCode,
+                                  String finishReason, String requestId, ModelUsage usage) {}
+
     public record AgentTrace(String stage, String role, String status, boolean modelAssisted,
                              String providerId, String modelName, Instant startedAt, Instant finishedAt,
-                             String summary, List<String> findingCodes) {
+                             String summary, List<String> findingCodes, ModelDiagnostic modelDiagnostic) {
         public AgentTrace { findingCodes = safe(findingCodes); }
     }
 
@@ -187,9 +216,11 @@ public final class RequirementContracts {
                                   String createdBy, Instant createdAt, String materialReason) {}
 
     public record RevisionDetail(long id, int revisionNo, String status, String content,
-                                 String sourceRevision, String sourceHash, String fingerprint,
-                                 String materialReason, String providerId, String modelName,
-                                 boolean modelAssisted, String createdBy, Instant createdAt,
+                                  String sourceRevision, String sourceHash, String fingerprint,
+                                  String materialReason, String providerId, String modelName,
+                                  boolean modelAssisted, String aiMode, boolean hostedEgressApproved,
+                                  String redactionStatus, String contentClassification,
+                                  String createdBy, Instant createdAt,
                                  List<Story> stories, List<TestCase> testCases,
                                  List<DataRequirement> dataRequirements,
                                  List<EntityMatch> entityMatches, List<Question> questions,
@@ -212,6 +243,23 @@ public final class RequirementContracts {
                          RevisionDetail activeRevision, List<RevisionSummary> revisionHistory,
                          List<Event> events, boolean canAnalyze, boolean canClarify,
                          boolean canApprove, boolean canReject) {}
+
+    public record Fulfillment(long id, long requirementId, String status, Long planId,
+                              Long entityId, String entityName, Integer architectureVersion,
+                              String architectureFingerprint, int revisionNo,
+                              String revisionFingerprint, String dataRequirementId,
+                              String operationType, Long rootRecordCount,
+                              CriteriaOverlay criteriaOverlay, String compiledFilter,
+                               String outputFormat, JsonNode outputContract,
+                               String contractFingerprint, JsonNode execution,
+                               List<Map<String, Object>> artifacts, int attemptNo,
+                               Long parentFulfillmentId, String createdBy,
+                              Instant createdAt, Instant launchedAt, Instant completedAt,
+                              String error) {
+        public Fulfillment {
+            artifacts = artifacts == null ? List.of() : List.copyOf(artifacts);
+        }
+    }
 
     public record LearningCandidate(long id, long requirementId, long revisionId, int revisionNo,
                                     String title, String status, String fingerprint,
@@ -273,7 +321,8 @@ public final class RequirementContracts {
     private static ObjectNode dataRequirementSchema(ObjectMapper json) {
         ObjectNode node = object(json); ObjectNode p = node.putObject("properties");
         string(p, "id"); string(p, "testCaseId");
-        enumeration(p, "mode", "GENERATE", "EXTRACT", "HYBRID");
+        // Each case chooses an operation; publisher-reviewed field rules remain authoritative.
+        enumeration(p, "mode", "EXTRACT", "GENERATE");
         strings(p, "businessEntityHints"); nullableInteger(p, "rootRecordCount");
         nullableInteger(p, "estimatedRelatedRows");
         ObjectNode needs = object(json); ObjectNode np = needs.putObject("properties");
@@ -285,7 +334,8 @@ public final class RequirementContracts {
         op.putObject("baseCriteriaPreserved").put("type", "boolean");
         required(overlay, "criteria", "baseCriteriaPreserved");
         p.set("criteriaOverlay", overlay);
-        enumeration(p, "privacyMode", "MASKED", "SYNTHETIC", "TOKENIZED", "PASSTHROUGH", "UNMASKED", "INHERIT");
+        // Requesters inherit the publisher-reviewed privacy design; they cannot weaken or replace it.
+        enumeration(p, "privacyMode", "INHERIT");
         p.set("delivery", deliverySchema(json));
         strings(p, "validations"); strings(p, "assumptions");
         required(node, "id", "testCaseId", "mode", "businessEntityHints", "rootRecordCount",
@@ -321,7 +371,7 @@ public final class RequirementContracts {
     private static ObjectNode questionSchema(ObjectMapper json) {
         ObjectNode node = object(json); ObjectNode p = node.putObject("properties");
         string(p, "id"); string(p, "text"); p.putObject("required").put("type", "boolean");
-        enumeration(p, "category", "REQUIREMENT", "DATA", "ENTITY", "COUNT", "PRIVACY", "DELIVERY", "GOVERNANCE");
+        enumeration(p, "category", "REQUIREMENT", "DATA", "ENTITY", "COUNT", "CRITERIA", "FORMAT", "PRIVACY", "DELIVERY", "GOVERNANCE");
         strings(p, "options"); required(node, "id", "text", "required", "category", "options");
         return node;
     }

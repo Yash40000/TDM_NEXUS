@@ -7,6 +7,7 @@ export const keys = {
     status: ['ai', 'status'] as const,
     runs: ['ai', 'runs'] as const,
     requirements: ['ai', 'requirements'] as const,
+    requirementAiOptions: ['ai', 'requirements', 'ai-options'] as const,
     requirement: (id: number | null | undefined) => ['ai', 'requirements', id || ''] as const,
     requirementConnectorCatalog: ['ai', 'requirements', 'connectors', 'catalog'] as const,
     requirementConnectors: ['ai', 'requirements', 'connectors'] as const,

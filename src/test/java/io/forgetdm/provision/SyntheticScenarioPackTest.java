@@ -34,6 +34,7 @@ import java.util.Set;
 import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -285,10 +286,9 @@ class SyntheticScenarioPackTest {
             return "0-row file generation returns header only.";
         });
         book.check("U2", () -> {
-            List<Map<String, Object>> rows = jsonRows(h.gen.generate(h.filePlan("JSON", table("bad_param", 3,
+            assertThrows(RuntimeException.class, () -> h.gen.generate(h.filePlan("JSON", table("bad_param", 3,
                     col("n", "NORMAL_INT", "not-a-number", "also-bad", false, null, null, "integer", null, null)))));
-            assertEquals(3L, rows.size(), rows);
-            return "Invalid NORMAL_INT params fall back safely and do not crash.";
+            return "Invalid NORMAL_INT params are rejected instead of silently generating different data.";
         });
         book.check("U4", () -> {
             List<Map<String, Object>> rows = jsonRows(h.gen.generate(h.filePlan("JSON", table("bad_template", 3,

@@ -184,6 +184,105 @@ class BusinessEntityEnterpriseServiceTest {
     }
 
     @Test
+    void requirementAttachedPlansRemainPrivateToTheirFulfillmentWorkflow() {
+        jdbc.update("""
+                INSERT INTO be_entity_execution_plans(id, entity_id, name, operation_type, mode, status,
+                    plan_json, validation_json, loader_strategy_json)
+                VALUES (799, 1, 'Private requirement plan', 'SUBSET_MASK', 'PLAN_ONLY', 'APPROVED',
+                    '{"requirementContract":{"requirementId":77,"compiledFilter":"REGION = US"}}',
+                    '{"ready":true,"approvalEvidence":{"approvedBy":"private-checker"}}', '[]')
+                """);
+
+        Map<String, Object> dashboard = service.dashboard(1L);
+        assertTrue(((List<?>) dashboard.get("executionPlans")).stream()
+                .map(item -> (Map<?, ?>) item)
+                .noneMatch(item -> ((Number) item.get("id")).longValue() == 799L));
+        assertTrue(((List<?>) dashboard.get("executionRuns")).isEmpty());
+
+        assertThrows(ApiException.class, () -> service.executionPlan(799L));
+        assertThrows(ApiException.class, () -> service.createOperationalPackage(1L,
+                new BusinessEntityEnterpriseService.OperationalPackageRequest(
+                        "Leaked package", 799L, "SCHEDULER_RUNNER", "QA")));
+        assertThrows(ApiException.class, () -> asUser("entity-maker", () -> service.createGovernanceRequest(1L,
+                new BusinessEntityEnterpriseService.GovernanceRequestRequest(
+                        "EXECUTION_PLAN", 799L, "RUN", "entity-checker", "HIGH", "must be rejected"))));
+        assertEquals(0, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM be_operational_packages WHERE execution_plan_id = 799", Integer.class));
+
+        jdbc.update("""
+                INSERT INTO be_governance_requests(id, entity_id, object_type, object_id, action, requested_by,
+                    reviewer, status, risk_level, risk_json, evidence_json)
+                VALUES (800, 1, 'EXECUTION_PLAN', 799, 'RUN', 'entity-maker', 'entity-checker',
+                    'PENDING', 'HIGH', '{}', '{}')
+                """);
+        Map<String, Object> dashboardWithLegacyGovernance = service.dashboard(1L);
+        assertTrue(((List<?>) dashboardWithLegacyGovernance.get("governanceRequests")).stream()
+                .map(item -> (Map<?, ?>) item)
+                .noneMatch(item -> ((Number) item.get("id")).longValue() == 800L),
+                "generic entity dashboards must not reveal governance rows for private requirement plans");
+        assertThrows(ApiException.class, () -> asUser("entity-checker", () -> service.approveGovernanceRequest(
+                800L, new BusinessEntityEnterpriseService.DecisionRequest(
+                        "entity-checker", "should not mutate", "signature"))));
+        assertEquals("PENDING", jdbc.queryForObject(
+                "SELECT status FROM be_governance_requests WHERE id = 800", String.class));
+        assertEquals("APPROVED", jdbc.queryForObject(
+                "SELECT status FROM be_entity_execution_plans WHERE id = 799", String.class));
+    }
+
+    @Test
+    void requirementApprovalEvidenceNeverErasesFailedOperationalPreflight() {
+        jdbc.update("""
+                INSERT INTO be_entity_execution_plans(id, entity_id, name, operation_type, mode, status,
+                    plan_json, validation_json, loader_strategy_json)
+                VALUES (798, 1, 'Not ready requirement plan', 'SUBSET_MASK', 'PLAN_ONLY', 'READY_FOR_APPROVAL',
+                    '{"maxRows":25}', '{"ready":false,"errors":["target route unavailable"]}', '[]')
+                """);
+        Map<String, Object> contract = Map.of(
+                "operationType", "SUBSET_MASK", "entityId", 1L, "rootRecordCount", 25L,
+                "contractFingerprint", "c".repeat(64), "tableCriteria", List.of());
+        ProvisioningService.ApprovalEvidence approval = new ProvisioningService.ApprovalEvidence(
+                "REQUIREMENT_STUDIO", "77:1", "checker", "approved immutable revision");
+
+        ApiException failure = assertThrows(ApiException.class,
+                () -> service.attachApprovedRequirementContract(798L, contract, approval));
+        assertTrue(failure.getMessage().contains("preflight is not ready"));
+        assertEquals("READY_FOR_APPROVAL", jdbc.queryForObject(
+                "SELECT status FROM be_entity_execution_plans WHERE id = 798", String.class));
+        assertTrue(jdbc.queryForObject(
+                "SELECT validation_json FROM be_entity_execution_plans WHERE id = 798", String.class)
+                .contains("target route unavailable"));
+        assertFalse(jdbc.queryForObject(
+                "SELECT plan_json FROM be_entity_execution_plans WHERE id = 798", String.class)
+                .contains("requirementContract"));
+    }
+
+    @Test
+    void approvedGenerationContractIsPinnedWithoutAcceptingOperationOrFilterOverrides() {
+        jdbc.update("""
+                INSERT INTO be_entity_execution_plans(id, entity_id, name, operation_type, mode, status,
+                    plan_json, validation_json, loader_strategy_json)
+                VALUES (797, 1, 'Approved case generation', 'SYNTHETIC', 'PLAN_ONLY', 'READY_FOR_APPROVAL',
+                    '{"maxRows":25,"generationRowsPerTable":25}', '{"ready":true}', '[]')
+                """);
+        ProvisioningService.ApprovalEvidence approval = new ProvisioningService.ApprovalEvidence(
+                "REQUIREMENT_STUDIO", "77:1", "checker", "approved immutable revision");
+        Map<String, Object> contract = new java.util.LinkedHashMap<>(Map.of(
+                "operationType", "SUBSET_MASK", "entityId", 1L, "rootRecordCount", 25L,
+                "contractFingerprint", "c".repeat(64), "tableCriteria", List.of()));
+        assertThrows(ApiException.class, () -> service.attachApprovedRequirementContract(797L, contract, approval));
+        contract.put("operationType", "SYNTHETIC");
+        contract.put("compiledFilter", "status = 'FAILED'");
+        assertThrows(ApiException.class, () -> service.attachApprovedRequirementContract(797L, contract, approval));
+        contract.remove("compiledFilter");
+        service.attachApprovedRequirementContract(797L, contract, approval);
+        assertEquals("APPROVED", jdbc.queryForObject(
+                "SELECT status FROM be_entity_execution_plans WHERE id = 797", String.class));
+        String frozen = jdbc.queryForObject("SELECT plan_json FROM be_entity_execution_plans WHERE id = 797", String.class);
+        assertTrue(frozen.contains("\"operationType\":\"SYNTHETIC\""));
+        assertTrue(frozen.contains("\"approvedBy\":\"checker\""));
+    }
+
+    @Test
     void governanceAndPackageAuditsAreStructuredAttributedAndSecretFree() {
         Map<String, Object> release = asUser("maker1", () -> service.createGovernanceRequest(1L,
                 new BusinessEntityEnterpriseService.GovernanceRequestRequest(
@@ -519,6 +618,86 @@ class BusinessEntityEnterpriseServiceTest {
     }
 
     @Test
+    void syntheticPreflightReportsEveryMissingActiveRelationshipEndpointBeforeLaunch() throws Exception {
+        approveRun();
+        entity.setStatus("PUBLISHED");
+        entity.setCurrentVersionNo(8);
+        entity.setPublishedVersionNo(8);
+        entity.setArchitecturePlanMode("GENERATE");
+        entity.setArchitectureJson("""
+                {
+                  "planMode":"GENERATE",
+                  "applications":[{"id":"app-core","tables":["customers","accounts"]}],
+                  "relationships":[
+                    {"id":"customer-accounts","enabled":true,"preference":"AUTO","kind":"PARENT_CHILD",
+                     "parentSliceId":"app-core","parentTable":"customers","parentColumn":"customer_id",
+                     "childSliceId":"app-core","childTable":"accounts","childColumn":"customer_id"},
+                    {"id":"same-account-number","enabled":true,"preference":"AUTO","kind":"SAME_AS",
+                     "parentSliceId":"app-core","parentTable":"customers","parentColumn":"account_no",
+                     "childSliceId":"app-core","childTable":"accounts","childColumn":"account_no"},
+                    {"id":"ignored-link","enabled":true,"preference":"NONE","kind":"PARENT_CHILD",
+                     "parentSliceId":"app-core","parentTable":"customers","parentColumn":"ignored_parent",
+                     "childSliceId":"app-core","childTable":"accounts","childColumn":"ignored_child"}
+                  ],
+                  "tablePlans":[],
+                   "fieldRules":[
+                     {"sliceId":"app-core","table":"customers","column":"customer_id",
+                      "dataType":"BIGINT","executionAction":"GENERATE","generator":"SEQUENCE"},
+                     {"sliceId":"app-core","table":"accounts","column":"customer_id",
+                      "dataType":"BIGINT","executionAction":"SUPPRESS","generator":"SEQUENCE"},
+                     {"sliceId":"app-core","table":"customers","column":"account_no",
+                      "dataType":"VARCHAR(20)","executionAction":"GENERATE","generator":"API"},
+                     {"sliceId":"app-core","table":"accounts","column":"account_no",
+                      "dataType":"VARCHAR(20)","executionAction":"GENERATE","generator":"ALPHANUMERIC",
+                      "generatorParam1":"16"}
+                  ]
+                }
+                """);
+        BusinessEntityMemberEntity customer = member(11L, 101L, "customers", "customer_id", "customer");
+        customer.setApplicationId("app-core");
+        customer.setSystemName("Core Banking");
+        customer.setDatasetId(201L);
+        BusinessEntityMemberEntity account = member(12L, 101L, "accounts", "account_id", "account");
+        account.setApplicationId("app-core");
+        account.setSystemName("Core Banking");
+        account.setDatasetId(201L);
+        when(entities.getDetail(1L)).thenReturn(new BusinessEntityService.BusinessEntityDetail(
+                entity, List.of(customer, account), null, Map.of(101L, "pg-source")));
+
+        var target = new BusinessEntityEnterpriseService.ApplicationTargetRequest(
+                201L, "Core Banking", 102L, "uat", null, "REPLACE", "DELETE", 5000, true);
+        Map<String, Object> plan = service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest(
+                        "Incomplete relationship generation", "SYNTHETIC", "PROD", "UAT",
+                        "EXECUTE", null, null, null, List.of(target), 1000));
+
+        JsonNode validation = new ObjectMapper().findAndRegisterModules()
+                .readTree(String.valueOf(plan.get("validationJson")));
+        assertFalse(validation.path("ready").asBoolean());
+        JsonNode mappingCheck = null;
+        for (JsonNode check : validation.path("preflightChecks")) {
+            if ("ARCHITECTURE_GENERATION_MAPPING".equals(check.path("name").asText())) {
+                mappingCheck = check;
+                break;
+            }
+        }
+        assertNotNull(mappingCheck);
+        assertEquals("FAILED", mappingCheck.path("status").asText());
+        String message = mappingCheck.path("message").asText();
+        assertTrue(message.contains("app-core.accounts.customer_id"), message);
+        assertTrue(message.contains("app-core.customers.account_no"), message);
+        assertFalse(message.contains("ignored_parent"), message);
+        assertFalse(message.contains("ignored_child"), message);
+
+        ApiException launchFailure = assertThrows(ApiException.class,
+                () -> service.launchExecutionPlan(((Number) plan.get("id")).longValue(), null));
+        assertTrue(launchFailure.getMessage().contains("Execution plan preflight failed"));
+        assertEquals("APPROVED", jdbc.queryForObject(
+                "SELECT status FROM be_entity_execution_plans WHERE id = ?", String.class, plan.get("id")));
+        verifyNoInteractions(synthetic);
+    }
+
+    @Test
     void architectureSyntheticPlanGeneratesTheFrozenExactRowsWithoutReadingSourceRows() {
         approveRun();
         entity.setStatus("PUBLISHED");
@@ -778,6 +957,125 @@ class BusinessEntityEnterpriseServiceTest {
     }
 
     @Test
+    void confirmedInPlaceRouteIsFrozenAndPropagatedToProvisioning() throws Exception {
+        approveRun();
+        when(dataSources.findById(101L)).thenReturn(Optional.of(source(101L, "POSTGRES")));
+        ProvisionJobEntity submitted = new ProvisionJobEntity();
+        ReflectionTestUtils.setField(submitted, "id", 701L);
+        submitted.setStatus("PENDING");
+        submitted.setApprovalStatus("NOT_REQUIRED");
+        when(provisioning.submit(any(ProvisionJobEntity.class))).thenReturn(submitted);
+
+        Map<String, Object> plan = service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest(
+                        "Mask source in place", "SUBSET_MASK", "SIT", "SIT", "APPROVED_RUN_READY",
+                        null, null, null, List.of(inPlaceRoute(101L, "public", "NONE",
+                        Map.of("customers", "customers", "accounts", "accounts"), true)), 100));
+
+        JsonNode frozen = new ObjectMapper().findAndRegisterModules()
+                .readTree(String.valueOf(plan.get("planJson")));
+        assertTrue(frozen.path("applicationSlices").get(0)
+                .path("confirmInPlaceSubsetDelete").asBoolean());
+
+        service.launchExecutionPlan(((Number) plan.get("id")).longValue(), null);
+
+        verify(provisioning).submit(argThat(job ->
+                Long.valueOf(101L).equals(job.getSourceId())
+                        && Long.valueOf(101L).equals(job.getTargetId())
+                        && job.getSpecJson().contains("\"loadAction\":\"IN_PLACE\"")
+                        && job.getSpecJson().contains("\"confirmInPlaceSubsetDelete\":true")));
+    }
+
+    @Test
+    void inPlacePlanRejectsEveryUnsafeRouteVariantBeforePersistence() {
+        when(dataSources.findById(101L)).thenReturn(Optional.of(source(101L, "POSTGRES")));
+
+        ApiException wrongOperation = assertThrows(ApiException.class, () -> service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest(
+                        "Wrong operation", "EXTRACT_ONLY", "SIT", "SIT", "PLAN_ONLY",
+                        null, null, null, List.of(inPlaceRoute(101L, "public", "NONE", Map.of(), true)), 100)));
+        assertTrue(wrongOperation.getMessage().contains("only for the Subset and mask"));
+
+        ApiException wrongTarget = assertThrows(ApiException.class, () -> service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest(
+                        "Wrong target", "SUBSET_MASK", "SIT", "SIT", "PLAN_ONLY",
+                        null, null, null, List.of(inPlaceRoute(102L, "public", "NONE", Map.of(), true)), 100)));
+        assertTrue(wrongTarget.getMessage().contains("same data source connection"));
+
+        ApiException wrongSchema = assertThrows(ApiException.class, () -> service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest(
+                        "Wrong schema", "SUBSET_MASK", "SIT", "SIT", "PLAN_ONLY",
+                        null, null, null, List.of(inPlaceRoute(101L, "archive", "NONE", Map.of(), true)), 100)));
+        assertTrue(wrongSchema.getMessage().contains("same source and target schema"));
+
+        ApiException destructivePrep = assertThrows(ApiException.class, () -> service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest(
+                        "Wrong prep", "SUBSET_MASK", "SIT", "SIT", "PLAN_ONLY",
+                        null, null, null, List.of(inPlaceRoute(101L, "public", "DELETE", Map.of(), true)), 100)));
+        assertTrue(destructivePrep.getMessage().contains("target preparation NONE"));
+
+        ApiException redirectedTable = assertThrows(ApiException.class, () -> service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest(
+                        "Wrong table", "SUBSET_MASK", "SIT", "SIT", "PLAN_ONLY",
+                        null, null, null, List.of(inPlaceRoute(101L, "public", "NONE",
+                        Map.of("customers", "customers_copy"), true)), 100)));
+        assertTrue(redirectedTable.getMessage().contains("identity table mappings"));
+
+        ApiException unconfirmed = assertThrows(ApiException.class, () -> service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest(
+                        "No confirmation", "SUBSET_MASK", "SIT", "SIT", "PLAN_ONLY",
+                        null, null, null, List.of(inPlaceRoute(101L, "public", "NONE", Map.of(), false)), 100)));
+        assertTrue(unconfirmed.getMessage().contains("Confirm the destructive in-place subset"));
+
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM be_entity_execution_plans", Integer.class));
+    }
+
+    @Test
+    void inPlacePlanRequiresTheSharedConnectionRoleToRemainBoth() {
+        DataSourceEntity sourceOnly = source(101L, "POSTGRES");
+        sourceOnly.setRole("SOURCE");
+        when(dataSources.findById(101L)).thenReturn(Optional.of(sourceOnly));
+
+        ApiException failure = assertThrows(ApiException.class, () -> service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest(
+                        "Source-only in place", "SUBSET_MASK", "SIT", "SIT", "PLAN_ONLY",
+                        null, null, null, List.of(inPlaceRoute(101L, "public", "NONE", Map.of(), true)), 100)));
+
+        assertTrue(failure.getMessage().contains("role must be BOTH"));
+    }
+
+    @Test
+    void inPlacePlanRejectsGenerateFieldActionsBeforePersistence() {
+        entity.setStatus("PUBLISHED");
+        entity.setCurrentVersionNo(3);
+        entity.setPublishedVersionNo(3);
+        entity.setArchitectureJson("""
+                {
+                  "planMode":"MASK",
+                  "applications":[{"id":"core","tables":["customers","accounts"]}],
+                  "relationships":[],
+                  "tablePlans":[],
+                  "fieldRules":[
+                    {"table":"customers","column":"email_address","executionAction":"GENERATE",
+                     "generator":"EMAIL"},
+                    {"table":"accounts","column":"account_status","executionAction":"MASK",
+                     "maskFunction":"HASH"}
+                  ]
+                }
+                """);
+        when(dataSources.findById(101L)).thenReturn(Optional.of(source(101L, "POSTGRES")));
+
+        ApiException failure = assertThrows(ApiException.class, () -> service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest(
+                        "Unsafe generated source field", "SUBSET_MASK", "SIT", "SIT", "PLAN_ONLY",
+                        null, null, null, List.of(inPlaceRoute(101L, "public", "NONE", Map.of(), true)), 100)));
+
+        assertTrue(failure.getMessage().contains("cannot execute GENERATE field actions"));
+        assertTrue(failure.getMessage().contains("customers.email_address"));
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM be_entity_execution_plans", Integer.class));
+    }
+
+    @Test
     void legacyLookalikeOperationStillRequiresAProfile() {
         approveRun();
         publishGenerationArchitecture();
@@ -901,6 +1199,19 @@ class BusinessEntityEnterpriseServiceTest {
         ds.setRole("BOTH");
         ds.setJdbcUrl("jdbc:h2:mem:none");
         return ds;
+    }
+
+    private BusinessEntityEnterpriseService.ApplicationTargetRequest inPlaceRoute(
+            Long targetDataSourceId,
+            String targetSchema,
+            String targetPrep,
+            Object targetTableMappings,
+            boolean confirmed) {
+        return new BusinessEntityEnterpriseService.ApplicationTargetRequest(
+                201L, "Customer Scope", targetDataSourceId, targetSchema, 301L,
+                "IN_PLACE", targetPrep, 10_000, true, targetTableMappings, List.of(),
+                "JDBC", List.of("ROW_COUNT", "REFERENTIAL_INTEGRITY", "PRIVACY"),
+                "DATABASE", Map.of(), confirmed);
     }
 
     private DataSetDefinitionEntity dataset(Long id) {

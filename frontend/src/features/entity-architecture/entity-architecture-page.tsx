@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ActionIcon, Alert, Badge, Button, Group, Loader, Modal, ScrollArea, Stack, Text, TextInput, Tooltip, UnstyledButton } from '@mantine/core';
 import { useDisclosure, useLocalStorage } from '@mantine/hooks';
 import { notifications } from '@mantine/notifications';
-import { IconEdit, IconFolderOpen, IconGitMerge, IconHistory, IconLink, IconLock, IconPlus, IconRefresh, IconRoute, IconSearch, IconShieldSearch, IconTablePlus, IconTrash } from '@tabler/icons-react';
+import { IconEdit, IconFolderOpen, IconFocusCentered, IconGitMerge, IconHistory, IconLink, IconLock, IconPlus, IconRefresh, IconRoute, IconSearch, IconShieldSearch, IconTablePlus, IconTrash, IconUser, IconUsers, IconWorld } from '@tabler/icons-react';
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import Link from 'next/link';
 
@@ -16,6 +16,7 @@ import { ApplicationDrawer } from './application-drawer';
 import { ArchitectureCanvas } from './architecture-canvas';
 import { CrossLinkDrawer } from './cross-link-drawer';
 import { FieldIntelligenceWorkspace } from './field-intelligence-workspace';
+import { EntityAiDesign } from './entity-ai-design';
 import { MergeDrawer, type EntityMergeDraft } from './merge-drawer';
 import { EntityOperationWorkspace } from './entity-operation-workspace';
 import { emptyPlan, TablePlanningWorkspace } from './table-planning-workspace';
@@ -27,6 +28,7 @@ import type {
   CreatedArchitecture,
   CrossDatabaseLink,
   EntityArchitectureSummary,
+  EntityArchitectureVisibility,
   EntityArchitectureWorkspace,
   EntityArchitectureVersionSummary,
   EntityTablePlan,
@@ -50,6 +52,17 @@ const PLAN_MODE_STORAGE_KEY = 'forgetdm.entity-architecture.plan-mode';
 const DIRTY_STORAGE_KEY = 'forgetdm.entity-architecture.dirty';
 const HISTORY_SELECTION_KEY = 'forgetdmEntityArchitectureSelection';
 
+const PUBLISH_AUDIENCES: Array<{
+  value: EntityArchitectureVisibility;
+  label: string;
+  description: string;
+  icon: typeof IconLock;
+}> = [
+  { value: 'PRIVATE', label: 'Private', description: 'Only the entity application owner and administrators can open it.', icon: IconUser },
+  { value: 'GROUP', label: 'Owner group', description: 'The owner and members of the owner group can open it.', icon: IconUsers },
+  { value: 'SHARED', label: 'Shared', description: 'Any authenticated user with Entity Architecture route permission can open it.', icon: IconWorld }
+];
+
 export function EntityArchitecturePage() {
   const queryClient = useQueryClient();
   const [applications, setApplications] = useLocalStorage<ApplicationSlice[]>({ key: STORAGE_KEY, defaultValue: [] });
@@ -69,6 +82,7 @@ export function EntityArchitecturePage() {
   const { confirm, confirmElement } = useConfirm();
   const [editing, setEditing] = useState<ApplicationSlice | null>(null);
   const [focusedFieldTable, setFocusedFieldTable] = useState<{ sliceId: string; table: string } | null>(null);
+  const [aiDesignOpened, setAiDesignOpened] = useState(false);
   const [focusedPlanTable, setFocusedPlanTable] = useState<{ sliceId: string; table: string } | null>(null);
   const [applicationOpened, applicationDrawer] = useDisclosure(false);
   const [crossLinkOpened, crossLinkDrawer] = useDisclosure(false);
@@ -78,8 +92,12 @@ export function EntityArchitecturePage() {
   const [operationOpened, operationWorkspace] = useDisclosure(false);
   const [versionsOpened, versionsModal] = useDisclosure(false);
   const [entityPickerOpened, entityPicker] = useDisclosure(false);
+  const [publishAudienceOpened, publishAudienceModal] = useDisclosure(false);
+  const [publishVisibility, setPublishVisibility] = useState<EntityArchitectureVisibility>('GROUP');
+  const [publishVisibilityChoice, setPublishVisibilityChoice] = useState<EntityArchitectureVisibility>('GROUP');
   const [entitySearch, setEntitySearch] = useState('');
   const [openingEntityId, setOpeningEntityId] = useState<number | null>(null);
+  const [canvasFocusRequest, setCanvasFocusRequest] = useState<{ applicationId: string; sequence: number } | null>(null);
   const [loadedEntityId, setLoadedEntityId] = useState<number | null>(null);
   const pendingHydrationRef = useRef<string | null>(null);
   const [urlSelection, setUrlSelection] = useState<{
@@ -166,6 +184,9 @@ export function EntityArchitecturePage() {
     setLayout(hydratedLayout);
     setExpandedTableIds(hydratedExpandedTableIds);
     setPlanMode(hydratedPlanMode);
+    const hydratedVisibility = normalizeVisibility(workspace.visibility);
+    setPublishVisibility(hydratedVisibility);
+    setPublishVisibilityChoice(hydratedVisibility);
     setWorkspaceDirty(false);
   }, [setAnchors, setApplications, setCrossLinks, setExpandedTableIds, setFieldRules, setLayout, setModelDescription, setModelDomain, setModelName, setModelStatus, setPlanMode, setStoredEntityId, setTablePlans, setWorkspaceDirty]);
 
@@ -184,6 +205,8 @@ export function EntityArchitecturePage() {
     setLayout({ nodes: {}, groups: {} });
     setExpandedTableIds([]);
     setPlanMode('PASSTHROUGH');
+    setPublishVisibility('GROUP');
+    setPublishVisibilityChoice('GROUP');
     setWorkspaceDirty(false);
   }, [setAnchors, setApplications, setCrossLinks, setExpandedTableIds, setFieldRules, setLayout, setModelDescription, setModelDomain, setModelName, setModelStatus, setPlanMode, setStoredEntityId, setTablePlans, setWorkspaceDirty]);
 
@@ -371,16 +394,20 @@ export function EntityArchitecturePage() {
   });
 
   const publishWorkspace = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (visibility: EntityArchitectureVisibility) => {
       const saved = await saveWorkspace.mutateAsync();
-      return apiPost<EntityArchitectureWorkspace>(`/api/entity-architectures/${saved.entityId || entityId}/publish`, {});
+      return apiPost<EntityArchitectureWorkspace>(`/api/entity-architectures/${saved.entityId || entityId}/publish`, { visibility });
     },
-    onSuccess: (published) => {
+    onSuccess: (published, requestedVisibility) => {
       queryClient.setQueryData(['entity-architectures', published.entityId || entityId], published);
       void queryClient.invalidateQueries({ queryKey: ['entity-architectures', published.entityId || entityId, 'versions'] });
       void queryClient.invalidateQueries({ queryKey: ['entity-architectures', 'summaries'] });
       applyWorkspace(published, anchors);
-      notifications.show({ color: 'green', title: 'Entity application published', message: 'This governed version is read-only. Choose Edit to create the next draft version.' });
+      const effectiveVisibility = normalizeVisibility(published.visibility || requestedVisibility);
+      setPublishVisibility(effectiveVisibility);
+      setPublishVisibilityChoice(effectiveVisibility);
+      publishAudienceModal.close();
+      notifications.show({ color: 'green', title: 'Entity application published', message: `This governed version is read-only and ${audienceSentence(published.visibility || requestedVisibility)} Choose Edit to create the next draft version.` });
     },
     onError: (error) => notifications.show({ color: 'red', title: 'Could not publish architecture', message: error instanceof Error ? error.message : 'Unexpected error' })
   });
@@ -403,6 +430,16 @@ export function EntityArchitecturePage() {
   const saveApplication = (slice: ApplicationSlice) => {
     if (readOnly) return;
     setWorkspaceDirty(true);
+    const retainedTableIds = new Set(slice.tables.map((table) => architectureTableNodeId(slice.id, table)));
+    setLayout((current) => ({
+      nodes: Object.fromEntries(Object.entries(current.nodes || {}).filter(([id]) =>
+        !id.startsWith(`table:${slice.id}:`) || retainedTableIds.has(id)
+      )),
+      groups: current.groups || {}
+    }));
+    setExpandedTableIds((current) => current.filter((id) =>
+      !id.startsWith(`table:${slice.id}:`) || retainedTableIds.has(id)
+    ));
     setApplications((current) => {
       const found = current.some((item) => item.id === slice.id);
       return found ? current.map((item) => item.id === slice.id ? slice : item) : [...current, slice];
@@ -427,6 +464,11 @@ export function EntityArchitecturePage() {
   const removeApplication = (sliceId: string) => {
     if (readOnly) return;
     setWorkspaceDirty(true);
+    setLayout((current) => ({
+      nodes: Object.fromEntries(Object.entries(current.nodes || {}).filter(([id]) => !id.startsWith(`table:${sliceId}:`))),
+      groups: Object.fromEntries(Object.entries(current.groups || {}).filter(([id]) => id !== `app:${sliceId}`))
+    }));
+    setExpandedTableIds((current) => current.filter((id) => !id.startsWith(`table:${sliceId}:`)));
     setApplications((current) => current.filter((item) => item.id !== sliceId));
     setAnchors((current) => current.filter((anchor) => anchor.sliceId !== sliceId));
     setCrossLinks((current) => current.filter((link) => link.parentSliceId !== sliceId && link.childSliceId !== sliceId));
@@ -434,31 +476,42 @@ export function EntityArchitecturePage() {
     setTablePlans((current) => current.filter((plan) => plan.sliceId !== sliceId));
   };
 
-  const removeTable = (sliceId: string, tableName: string) => {
-    if (readOnly) return;
-    setWorkspaceDirty(true);
-    setApplications((current) => current.flatMap((application) => {
-      if (application.id !== sliceId) return [application];
-      const tables = application.tables.filter((table) => normalize(table) !== normalize(tableName));
+  const removeTables = (tablesToRemove: Array<{ applicationId: string; table: string }>) => {
+    if (readOnly || !tablesToRemove.length) return;
+    const removalKeys = new Set(tablesToRemove.map(({ applicationId, table }) => `${applicationId}\u0000${normalize(table)}`));
+    const isRemoved = (applicationId: string, table: string) => removalKeys.has(`${applicationId}\u0000${normalize(table)}`);
+    const removedNodeIds = new Set(tablesToRemove.map(({ applicationId, table }) => architectureTableNodeId(applicationId, table)));
+    const nextApplications = applications.flatMap((application) => {
+      const tables = application.tables.filter((table) => !isRemoved(application.id, table));
       return tables.length ? [{ ...application, tables }] : [];
+    });
+    const retainedApplicationIds = new Set(nextApplications.map((application) => application.id));
+    setWorkspaceDirty(true);
+    setLayout((current) => ({
+      nodes: Object.fromEntries(Object.entries(current.nodes || {}).filter(([id]) => !removedNodeIds.has(id))),
+      groups: Object.fromEntries(Object.entries(current.groups || {}).filter(([id]) =>
+        !id.startsWith('app:') || retainedApplicationIds.has(id.slice('app:'.length))
+      ))
     }));
+    setExpandedTableIds((current) => current.filter((id) => !removedNodeIds.has(id)));
+    setApplications(nextApplications);
     setAnchors((current) => current.filter((anchor) =>
-      anchor.sliceId !== sliceId || normalize(anchor.table) !== normalize(tableName)
+      !isRemoved(anchor.sliceId, anchor.table)
     ));
     setCrossLinks((current) => current.filter((link) =>
-      !(link.parentSliceId === sliceId && normalize(link.parentTable) === normalize(tableName))
-      && !(link.childSliceId === sliceId && normalize(link.childTable) === normalize(tableName))
+      !isRemoved(link.parentSliceId, link.parentTable)
+      && !isRemoved(link.childSliceId, link.childTable)
     ));
     setFieldRules((current) => current.filter((rule) =>
-      rule.sliceId !== sliceId || normalize(rule.table) !== normalize(tableName)
+      !isRemoved(rule.sliceId, rule.table)
     ));
     setTablePlans((current) => current.filter((plan) =>
-      plan.sliceId !== sliceId || normalize(plan.table) !== normalize(tableName)
+      !isRemoved(plan.sliceId, plan.table)
     ));
     notifications.show({
       color: 'blue',
-      title: 'Table removed from architecture',
-      message: `${tableName} was removed from this canvas. The physical database table was not changed.`
+      title: `${tablesToRemove.length === 1 ? 'Table' : 'Tables'} removed from architecture`,
+      message: `${tablesToRemove.map(({ table }) => table).join(', ')} ${tablesToRemove.length === 1 ? 'was' : 'were'} removed from this canvas. The physical database tables were not changed.`
     });
   };
 
@@ -499,16 +552,66 @@ export function EntityArchitecturePage() {
     }
   };
 
+  const startNewArchitecture = async () => {
+    const localOnlyWorkspace = storedEntityId === null && (
+      applications.length > 0
+      || crossLinks.length > 0
+      || fieldRules.length > 0
+      || tablePlans.length > 0
+      || anchors.length > 0
+      || Boolean(modelName.trim())
+      || modelStatus !== 'DRAFT'
+    );
+    if (workspaceDirty || localOnlyWorkspace) {
+      const discard = await confirm({
+        title: 'Discard unsaved architecture changes?',
+        message: localOnlyWorkspace
+          ? 'This architecture exists only in this browser. Start a new entity application and discard its applications, links, rules, plans, and canvas layout?'
+          : 'Start a new entity application and discard the unsaved applications, links, rules, plans, or canvas changes in this browser? Saved entity applications and published versions will not be changed.',
+        okText: 'Discard and start new',
+        danger: true
+      });
+      if (!discard) return;
+    }
+
+    commitEntitySelectionUrl(entityId, null);
+    pendingHydrationRef.current = null;
+    clearWorkspace();
+    setUrlSelection({ resolved: true, present: false, historyBound: true, entityId: null, error: null });
+    setEditing(null);
+    setFocusedFieldTable(null);
+    setFocusedPlanTable(null);
+    setEntitySearch('');
+    setOpeningEntityId(null);
+    entityPicker.close();
+    notifications.show({
+      color: 'blue',
+      title: 'New entity application workspace',
+      message: 'Add the first source application. Existing saved entity applications were not changed.'
+    });
+  };
+
   return (
     <main className="entity-architecture-page">
       {confirmElement}
       <header className="entity-architecture-header">
-        <div>
+        <div className="entity-architecture-heading-row">
+        <div className="entity-architecture-heading-copy">
           <Text className="entity-architecture-eyebrow">DATA FOUNDATION</Text>
           <h1>Entity Architecture</h1>
-          <Text c="dimmed">Compose selected tables from multiple applications into one governed business entity.</Text>
         </div>
-        <Group gap="sm">
+        <Group gap="sm" className="entity-architecture-navigation">
+          <Button component={Link} href="/flow-studio" variant="default" size="sm" leftSection={<IconRoute size={16} />}>
+            API Flow Studio
+          </Button>
+          <Button
+            size="sm"
+            variant="default"
+            leftSection={<IconPlus size={16} />}
+            onClick={() => void startNewArchitecture()}
+          >
+            New entity application
+          </Button>
           <Button
             variant="default"
             size="sm"
@@ -521,7 +624,13 @@ export function EntityArchitecturePage() {
           >
             Open entity application
           </Button>
+        </Group>
+        </div>
+        <div className="entity-architecture-document-bar">
+        <Group gap="xs" className="entity-architecture-document-context">
           {workspaceReady && applications.length ? <Badge color={readOnly ? 'green' : 'blue'} variant="light" leftSection={readOnly ? <IconLock size={12} /> : undefined}>{readOnly ? `${modelName || 'Entity application'} / published` : entityId ? `${modelName || 'Entity application'} / draft` : 'Unsaved architecture'}</Badge> : null}
+          {workspaceReady && workspaceDirty ? <Text size="xs" c="orange" role="status">Unsaved changes</Text> : null}
+          {workspaceReady && entityId ? <Badge variant="outline" color="gray">Audience: {audienceLabel(publishVisibility)}</Badge> : null}
           {entity?.id ? (
             <>
               <Button component={Link} href="/business-entities" variant="subtle" size="sm">
@@ -530,11 +639,10 @@ export function EntityArchitecturePage() {
               <Button variant="subtle" size="sm" leftSection={<IconHistory size={15} />} onClick={versionsModal.open}>
                 Versions{workspaceQuery.data?.currentVersionNo ? ` · v${workspaceQuery.data.currentVersionNo}` : ''}
               </Button>
-              <Button leftSection={<IconRoute size={17} />} onClick={operationWorkspace.open}>
-                Plan &amp; provision
-              </Button>
             </>
           ) : null}
+        </Group>
+        <Group gap="xs" className="entity-architecture-edit-actions">
           {workspaceReady && !readOnly ? <Button
             variant="default"
             leftSection={<IconPlus size={17} />}
@@ -545,14 +653,14 @@ export function EntityArchitecturePage() {
           >
             Add source application
           </Button> : null}
-          <Button
+          {!readOnly ? <Button
             variant="default"
             leftSection={<IconLink size={17} />}
             disabled={!workspaceReady || readOnly || totalTables < 2}
             onClick={crossLinkDrawer.open}
           >
             Manage links{crossLinks.length ? ` (${crossLinks.length})` : ''}
-          </Button>
+          </Button> : null}
           <Button
             variant="default"
             leftSection={<IconShieldSearch size={17} />}
@@ -564,7 +672,8 @@ export function EntityArchitecturePage() {
           >
             Field intelligence
           </Button>
-          {workspaceReady && !entityId ? <Button
+          <Tooltip label={!entityId ? 'Create a saved architecture first' : readOnly ? 'Choose Edit first' : workspaceDirty ? 'Save draft before AI analysis' : 'Inspect data and propose one mode of rules'}><span><Button variant="light" disabled={!workspaceReady || !entityId || readOnly || workspaceDirty || !workspaceQuery.data} onClick={() => setAiDesignOpened(true)}>AI design</Button></span></Tooltip>
+          {workspaceReady && !entityId && !readOnly ? <Button
             leftSection={<IconGitMerge size={17} />}
             disabled={readOnly || applications.length < 1}
             onClick={mergeDrawer.open}
@@ -593,11 +702,16 @@ export function EntityArchitecturePage() {
               Edit entity application
             </Button>
           ) : workspaceReady && entityId ? (
-            <Button color="teal" leftSection={<IconLock size={16} />} loading={publishWorkspace.isPending} disabled={!totalTables || !anchors.length} onClick={() => publishWorkspace.mutate()}>
+            <Button color="teal" leftSection={<IconLock size={16} />} loading={publishWorkspace.isPending} disabled={!totalTables || !anchors.length} onClick={() => {
+              setPublishVisibilityChoice(publishVisibility);
+              publishAudienceModal.open();
+            }}>
               Publish and lock
             </Button>
           ) : null}
+          {entity?.id ? <Button leftSection={<IconRoute size={17} />} onClick={operationWorkspace.open}>Plan &amp; provision</Button> : null}
         </Group>
+        </div>
       </header>
 
       {urlSelection.error ? (
@@ -636,6 +750,11 @@ export function EntityArchitecturePage() {
                 <Text c="dimmed" size="xs">{application.dataSourceName} · {application.schema}</Text>
               </div>
               <Group gap={2} wrap="nowrap">
+                <Tooltip label="Show application on canvas">
+                  <ActionIcon variant="subtle" aria-label={`Locate ${application.label} on canvas`} onClick={() => setCanvasFocusRequest((current) => ({ applicationId: application.id, sequence: (current?.sequence || 0) + 1 }))}>
+                    <IconFocusCentered size={16} />
+                  </ActionIcon>
+                </Tooltip>
                 {!readOnly ? <Tooltip label="Add or remove tables">
                   <ActionIcon
                     variant="subtle"
@@ -661,6 +780,7 @@ export function EntityArchitecturePage() {
 
           <ArchitectureCanvas
             applications={loadedApplications}
+            focusRequest={canvasFocusRequest}
             anchors={anchors}
             crossLinks={crossLinks}
             entityName={entity?.name}
@@ -671,7 +791,7 @@ export function EntityArchitecturePage() {
               if (!readOnly) setWorkspaceDirty(true);
               setCrossLinks(links);
             }}
-            onRemoveTable={removeTable}
+            onRemoveTables={removeTables}
             onOpenFields={(sliceId, table) => {
               setFocusedFieldTable({ sliceId, table });
               fieldWorkspace.open();
@@ -723,6 +843,13 @@ export function EntityArchitecturePage() {
         onClose={mergeDrawer.close}
         onSave={(draft) => createEntity.mutate(draft)}
       />
+      {aiDesignOpened && workspaceQuery.data ? <EntityAiDesign workspace={workspaceQuery.data} onClose={() => setAiDesignOpened(false)} onApply={(mode, rules, plans) => {
+        setFieldRules(current => [...current, ...rules]);
+        setTablePlans(current => [...current.filter(old => !plans.some(plan => plan.sliceId === old.sliceId && normalize(plan.table) === normalize(old.table))), ...plans]);
+        setPlanMode(mode === 'SUBSET' ? 'PASSTHROUGH' : mode);
+        setWorkspaceDirty(true);
+        notifications.show({ color: 'green', title: 'AI design applied to draft', message: `${rules.length} field rules and ${plans.length} table filters added. Review and Save draft; nothing has been executed.` });
+      }} /> : null}
       <FieldIntelligenceWorkspace
         opened={fieldWorkspaceOpened}
         applications={loadedApplications}
@@ -758,6 +885,8 @@ export function EntityArchitecturePage() {
         opened={operationOpened}
         entity={entity}
         applications={applications}
+        relationships={crossLinks}
+        fieldRules={fieldRules}
         onClose={operationWorkspace.close}
       />
       <Modal
@@ -768,9 +897,14 @@ export function EntityArchitecturePage() {
         centered
       >
         <Stack gap="md">
-          <Text size="sm" c="dimmed">
-            Choose a saved entity application to load its applications, tables, links, rules, and canvas layout.
-          </Text>
+          <Group justify="space-between" align="center" wrap="wrap">
+            <Text size="sm" c="dimmed">
+              Choose a saved entity application to load its applications, tables, links, rules, and canvas layout.
+            </Text>
+            <Button size="xs" leftSection={<IconPlus size={14} />} onClick={() => void startNewArchitecture()}>
+              New entity application
+            </Button>
+          </Group>
           <TextInput
             aria-label="Search entity applications"
             placeholder="Search by name, domain, status, or id"
@@ -826,6 +960,7 @@ export function EntityArchitecturePage() {
                       <Group gap="xs" justify="flex-end" wrap="wrap" className="entity-architecture-picker-facts">
                         {openingEntityId === architecture.entityId ? <Loader size="xs" /> : null}
                         <Badge color={status === 'PUBLISHED' ? 'green' : 'blue'} variant="light">{status}</Badge>
+                        <Badge color="gray" variant="outline">{audienceLabel(architecture.visibility)}</Badge>
                         <Badge variant="outline">Current v{architecture.currentVersionNo || 1}</Badge>
                         {architecture.publishedVersionNo && architecture.publishedVersionNo !== architecture.currentVersionNo
                           ? <Badge color="green" variant="outline">Published v{architecture.publishedVersionNo}</Badge>
@@ -850,6 +985,47 @@ export function EntityArchitecturePage() {
               </Text>
             </div>
           )}
+        </Stack>
+      </Modal>
+      <Modal
+        opened={publishAudienceOpened}
+        onClose={publishWorkspace.isPending ? () => undefined : publishAudienceModal.close}
+        title="Publish entity application"
+        size="lg"
+        centered
+        closeOnClickOutside={!publishWorkspace.isPending}
+        closeOnEscape={!publishWorkspace.isPending}
+      >
+        <Stack gap="md">
+          <Alert color="blue" title="Choose who can discover this published architecture">
+            This coarse audience is enforced by the server and recorded with the publication. Only the owner or an administrator can change it on a later draft.
+          </Alert>
+          <Stack gap="xs" role="radiogroup" aria-label="Published architecture audience">
+            {PUBLISH_AUDIENCES.map((option) => {
+              const AudienceIcon = option.icon;
+              const selected = publishVisibilityChoice === option.value;
+              return <UnstyledButton
+                key={option.value}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                aria-label={`${option.label}: ${option.description}`}
+                className={`entity-architecture-audience-choice${selected ? ' is-selected' : ''}`}
+                onClick={() => setPublishVisibilityChoice(option.value)}
+              >
+                <AudienceIcon size={20} />
+                <div><Text fw={800}>{option.label}</Text><Text size="sm" c="dimmed">{option.description}</Text></div>
+                {selected ? <Badge color="blue" variant="light">Selected</Badge> : null}
+              </UnstyledButton>;
+            })}
+          </Stack>
+          <Alert color="gray" title="Named ACLs are not part of this publication">
+            This MVP supports owner, owner-group, or route-authorized shared access. Named users and individually selected groups require a future ACL workflow.
+          </Alert>
+          <Group justify="flex-end">
+            <Button variant="default" disabled={publishWorkspace.isPending} onClick={publishAudienceModal.close}>Cancel</Button>
+            <Button color="teal" leftSection={<IconLock size={16} />} loading={publishWorkspace.isPending} onClick={() => publishWorkspace.mutate(publishVisibilityChoice)}>Publish and lock</Button>
+          </Group>
         </Stack>
       </Modal>
       <Modal opened={versionsOpened} onClose={versionsModal.close} title="Entity architecture versions" size="lg" centered>
@@ -896,7 +1072,7 @@ function replaceEntitySelectionUrl(entityId: number | null) {
   );
 }
 
-function commitEntitySelectionUrl(currentEntityId: number | null, nextEntityId: number) {
+function commitEntitySelectionUrl(currentEntityId: number | null, nextEntityId: number | null) {
   if (currentEntityId === nextEntityId) {
     replaceEntitySelectionUrl(nextEntityId);
     return;
@@ -974,6 +1150,8 @@ function resolvePlanMode(rules: ArchitectureFieldRule[], fallback: EntityArchite
   const hasMask = actions.has('MASK') || actions.has('LOOKUP');
   const hasGeneration = actions.has('GENERATE');
   const hasPass = actions.has('PASSTHROUGH') || actions.has('SUPPRESS');
+  if (fallback === 'MASK' && hasMask && !hasGeneration) return 'MASK';
+  if (fallback === 'GENERATE' && hasGeneration && !hasMask) return 'GENERATE';
   if (Number(hasMask) + Number(hasGeneration) + Number(hasPass) > 1) return 'MIXED';
   if (hasMask) return 'MASK';
   if (hasGeneration) return 'GENERATE';
@@ -985,6 +1163,25 @@ function normalizeModelStatus(status?: string | null): ArchitectureModelStatus {
   const normalized = String(status || 'DRAFT').toUpperCase();
   if (normalized === 'PUBLISHED' || normalized === 'ACTIVE' || normalized === 'CREATED' || normalized === 'EDITING') return normalized;
   return 'DRAFT';
+}
+
+function normalizeVisibility(value?: string | null): EntityArchitectureVisibility {
+  const normalized = String(value || 'GROUP').trim().toUpperCase();
+  return normalized === 'PRIVATE' || normalized === 'SHARED' ? normalized : 'GROUP';
+}
+
+function audienceLabel(value?: string | null) {
+  const normalized = normalizeVisibility(value);
+  if (normalized === 'PRIVATE') return 'Private';
+  if (normalized === 'SHARED') return 'Shared';
+  return 'Owner group';
+}
+
+function audienceSentence(value?: string | null) {
+  const normalized = normalizeVisibility(value);
+  if (normalized === 'PRIVATE') return 'visible only to its owner and administrators.';
+  if (normalized === 'SHARED') return 'visible to authenticated users who have route permission.';
+  return 'visible to its owner group.';
 }
 
 function materializeRelationships(
@@ -1031,6 +1228,10 @@ function materializeRelationships(
 
 function normalize(value?: string | null) {
   return String(value || '').trim().toLowerCase();
+}
+
+function architectureTableNodeId(sliceId: string, table: string) {
+  return `table:${sliceId}:${normalize(table)}`;
 }
 
 function formatArchitectureDate(value: string) {

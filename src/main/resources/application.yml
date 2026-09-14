@@ -48,6 +48,10 @@ spring:
   lifecycle:
     timeout-per-shutdown-phase: ${FORGETDM_SHUTDOWN_TIMEOUT:45s}
 forgetdm:
+  api-flow:
+    # Testing default: administrators can launch AGENT workflows directly.
+    # Set true to restore a separate approval step. Other users still require approval.
+    agent-admin-approval-required: ${FORGETDM_FLOW_AGENT_ADMIN_APPROVAL_REQUIRED:false}
   integrations:
     allow-http: ${FORGETDM_INTEGRATIONS_ALLOW_HTTP:false}
     dispatch-ms: ${FORGETDM_INTEGRATIONS_DISPATCH_MS:10000}
@@ -66,6 +70,14 @@ forgetdm:
     max-output-tokens: ${FORGETDM_AI_MAX_OUTPUT_TOKENS:900}
     local-max-output-tokens: ${FORGETDM_AI_LOCAL_MAX_OUTPUT_TOKENS:450}
     lean-local-prompt: true
+    requirements:
+      # Requirement text can leave the ForgeTDM network only after both this server flag and
+      # per-request user consent are present. Provider ids are exact and never fall back.
+      hosted-enabled: ${FORGETDM_REQUIREMENTS_HOSTED_AI_ENABLED:false}
+      hosted-provider-allowlist: ${FORGETDM_REQUIREMENTS_HOSTED_AI_ALLOWLIST:groq}
+      hosted-origin-allowlist: ${FORGETDM_REQUIREMENTS_HOSTED_AI_ORIGIN_ALLOWLIST:https://api.groq.com}
+      hosted-model-allowlist: ${FORGETDM_REQUIREMENTS_HOSTED_AI_MODEL_ALLOWLIST:groq:openai/gpt-oss-20b}
+      hosted-structured-max-output-tokens: ${FORGETDM_REQUIREMENTS_HOSTED_AI_MAX_OUTPUT_TOKENS:4096}
     providers:
       openai:
         label: OpenAI
@@ -76,7 +88,7 @@ forgetdm:
         label: Groq (free tier)
         base-url: ${GROQ_BASE_URL:https://api.groq.com/openai/v1}
         api-key: ${GROQ_API_KEY:}
-        model: ${GROQ_MODEL:llama-3.3-70b-versatile}
+        model: ${GROQ_MODEL:openai/gpt-oss-20b}
       ollama:
         label: "Local · Ollama"
         base-url: ${OLLAMA_BASE_URL:http://localhost:11434/v1}

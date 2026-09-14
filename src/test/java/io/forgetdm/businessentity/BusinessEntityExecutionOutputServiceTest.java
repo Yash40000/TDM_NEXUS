@@ -79,6 +79,34 @@ class BusinessEntityExecutionOutputServiceTest {
     }
 
     @Test
+    void enforcesPerArtifactRetentionWithoutExceedingPlatformMaximum() {
+        BusinessEntityExecutionOutputService.ValidatedTarget target = service.validateTarget(
+                "XLSX", Map.of("fileName", "seven-day.xlsx", "retentionDays", 7));
+        assertEquals(7, target.configuration().get("retentionDays"));
+
+        ApiException tooLong = assertThrows(ApiException.class,
+                () -> service.validateTarget("XLSX", Map.of("retentionDays", 46)));
+        assertTrue(tooLong.getMessage().contains("between 1 and 45"));
+
+        Map<String, Object> created = service.materializeSyntheticTarget(
+                new BusinessEntityExecutionOutputService.ExecutionContext(
+                        1L, 10L, "run-retention", "core", "Core Banking"),
+                "XLSX", Map.of("fileName", "seven-day.xlsx", "retentionDays", 7),
+                List.of(new BusinessEntityExecutionOutputService.OutputTable(
+                        "customers",
+                        List.of(new BusinessEntityExecutionOutputService.OutputColumn("customer_id", "BIGINT")),
+                        List.of(Map.of("customer_id", "1")))));
+
+        Map<String, Object> stored = jdbc.queryForMap(
+                "select created_at as \"createdAt\", expires_at as \"expiresAt\" "
+                        + "from be_execution_output_artifacts where id = ?", created.get("artifactId"));
+        Instant createdAt = ((Timestamp) stored.get("createdAt")).toInstant();
+        Instant expiresAt = ((Timestamp) stored.get("expiresAt")).toInstant();
+        assertEquals(7, java.time.temporal.ChronoUnit.DAYS.between(createdAt, expiresAt));
+        assertEquals(7, service.list(10L).get("retentionDays"));
+    }
+
+    @Test
     void httpApiConfigurationIsFailClosedAndNeverStoresRawAuthorization() {
         ApiException noAllowList = assertThrows(ApiException.class, () -> service.validateTarget(
                 "HTTP_API", Map.of("endpointUrl", "https://example.com/ingest")));

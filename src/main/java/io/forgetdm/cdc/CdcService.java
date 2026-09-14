@@ -8,6 +8,7 @@ import io.forgetdm.datasource.DataSourceEntity;
 import io.forgetdm.datasource.DataSourceService;
 import io.forgetdm.security.OwnershipGuard;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -19,6 +20,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
@@ -43,12 +45,22 @@ public class CdcService {
     private final OwnershipGuard ownership;
     private final AuditService audit;
     private final ObjectMapper json;
+    private final CdcBatchPersistence batches;
     private final Map<Long, Object> pollLocks = new ConcurrentHashMap<>();
 
     public CdcService(CdcCaptureRepository captures, CdcChangeRepository changes,
                       DataSourceService dataSources, List<CdcProvider> providers,
                       CdcIncrementalApplier applier, OwnershipGuard ownership,
                       AuditService audit, ObjectMapper json) {
+        this(captures, changes, dataSources, providers, applier, ownership, audit, json, null);
+    }
+
+    /** Production always receives the separate, transactionally proxied persistence collaborator. */
+    @Autowired
+    public CdcService(CdcCaptureRepository captures, CdcChangeRepository changes,
+                      DataSourceService dataSources, List<CdcProvider> providers,
+                      CdcIncrementalApplier applier, OwnershipGuard ownership,
+                      AuditService audit, ObjectMapper json, CdcBatchPersistence batches) {
         this.captures = captures;
         this.changes = changes;
         this.dataSources = dataSources;
@@ -57,6 +69,7 @@ public class CdcService {
         this.ownership = ownership;
         this.audit = audit;
         this.json = json;
+        this.batches = batches;
     }
 
     // ------------------------------------------------------------------ queries
@@ -112,13 +125,21 @@ public class CdcService {
 
     public Status enable(Long dataSourceId, String schema, List<String> tables,
                          String controlSchema) {
+        Object lock = pollLocks.computeIfAbsent(dataSourceId, ignored -> new Object());
+        synchronized (lock) {
+            return enableLocked(dataSourceId, schema, tables, controlSchema);
+        }
+    }
+
+    private Status enableLocked(Long dataSourceId, String schema, List<String> tables,
+                                String controlSchema) {
         DataSourceEntity ds = requireVisibleDataSource(dataSourceId);
         CdcProvider provider = providerFor(ds);
         CdcProvider.CaptureOptions options = new CdcProvider.CaptureOptions(controlSchema);
 
         Optional<CdcCaptureEntity> existing = captures.findByDataSourceId(dataSourceId);
+        existing.ifPresent(this::assertCanTouch);
         if (existing.isPresent() && "ACTIVE".equals(existing.get().getStatus())) {
-            assertCanTouch(existing.get());
             return status(dataSourceId);
         }
 
@@ -142,6 +163,8 @@ public class CdcService {
         c.setStatus("ACTIVE");
         c.setRestartLsn(slotInfo.restartLsn());
         c.setConfirmedLsn(slotInfo.confirmedLsn());
+        // A recreated capture must not collide with event identities from an earlier slot lifecycle.
+        c.setCaptureEpoch(UUID.randomUUID().toString());
         c.setLastError(null);
         if (c.getId() == null) {
             c.setOwnerUserId(ownership.defaultOwnerUserId());
@@ -158,6 +181,15 @@ public class CdcService {
     }
 
     public Status disable(Long dataSourceId) {
+        // Read the capture only after an in-flight poll has committed and released its stream.
+        // This is in-process serialization, not a distributed source lease.
+        Object lock = pollLocks.computeIfAbsent(dataSourceId, ignored -> new Object());
+        synchronized (lock) {
+            return disableLocked(dataSourceId);
+        }
+    }
+
+    private Status disableLocked(Long dataSourceId) {
         CdcCaptureEntity c = requireCapture(dataSourceId);
         assertCanTouch(c);
         DataSourceEntity ds = dataSources.get(dataSourceId);
@@ -188,53 +220,67 @@ public class CdcService {
 
         Set<String> wanted = wantedTables(c);
         String wantSchema = c.getSchemaName();
+        CdcBatchPersistence.ExpectedCapture expected = CdcBatchPersistence.ExpectedCapture.of(c);
 
-        CdcProvider.PollResult result;
-        try {
-            result = provider.poll(ds, c, MAX_POLL_CHANGES, POLL_BUDGET_MS);
-        } catch (RuntimeException e) {
-            c.setLastError(e.getMessage());
-            c.setLastPolledAt(Instant.now());
-            captures.save(c);
-            audit.log(actor(), "CDC_POLL_FAILED", "dataSource=" + ds.getName() + " error=" + e.getMessage());
-            throw e;
+        boolean durable = false;
+        try (CdcProvider.PollResult result = provider.poll(ds, c, MAX_POLL_CHANGES, POLL_BUDGET_MS)) {
+            if (batches == null) {
+                // Legacy direct constructors remain usable for read/status tests, never for an
+                // unprotected write followed by source acknowledgement.
+                throw new IllegalStateException("CDC polling requires the transaction-managed batch persistence service");
+            }
+            List<CdcChangeEntity> toSave = new ArrayList<>();
+            for (CdcProvider.DecodedChange d : result.changes()) {
+                if (wantSchema != null && !wantSchema.isBlank() && !wantSchema.equalsIgnoreCase(d.schema)) continue;
+                if (!wanted.isEmpty() && !wanted.contains((d.schema + "." + d.table).toLowerCase(Locale.ROOT))) continue;
+                CdcChangeEntity e = new CdcChangeEntity();
+                e.setCaptureId(c.getId());
+                e.setDataSourceId(dataSourceId);
+                e.setLsn(d.lsn);
+                e.setXid(d.xid);
+                e.setSourceEventKey(d.eventKey == null ? null : expected.epoch() + ":" + d.eventKey);
+                e.setSchemaName(d.schema);
+                e.setTableName(d.table);
+                e.setOp(d.op);
+                e.setPkJson(writeJson(d.pk));
+                e.setChangeJson(writeJson(d.values));
+                toSave.add(e);
+            }
+            CdcBatchPersistence.StoredBatch stored = batches.persist(expected, toSave, result.confirmedLsn());
+            // The REQUIRES_NEW proxy has completed its commit before returning here. Closing
+            // the provider result on any failure does not acknowledge or release source history.
+            durable = true;
+            result.acknowledge();
+
+            audit.log(actor(), "CDC_POLLED",
+                    "dataSource=" + ds.getName() + " captured=" + stored.inserted()
+                            + " duplicates=" + stored.duplicates() + " decoded=" + result.changes().size()
+                            + " lsn=" + stored.position());
+            return new PollSummary(dataSourceId, stored.inserted(), result.changes().size(),
+                    stored.position(), result.reachedEnd());
+        } catch (RuntimeException failure) {
+            String message = durable
+                    ? "Changes and checkpoint are durable; source acknowledgement or completion failed. Retry from the stored checkpoint."
+                    : failure.getMessage();
+            try {
+                if (batches != null) batches.recordFailure(expected, message);
+                else {
+                    c.setLastError(message);
+                    c.setLastPolledAt(Instant.now());
+                    captures.save(c);
+                }
+            } catch (RuntimeException recordingFailure) {
+                failure.addSuppressed(recordingFailure);
+            }
+            audit.log(actor(), "CDC_POLL_FAILED", "dataSource=" + ds.getName() + " durable=" + durable
+                    + " error=" + String.valueOf(message));
+            throw failure;
         }
-
-        List<CdcChangeEntity> toSave = new ArrayList<>();
-        for (CdcProvider.DecodedChange d : result.changes()) {
-            if (wantSchema != null && !wantSchema.isBlank() && !wantSchema.equalsIgnoreCase(d.schema)) continue;
-            if (!wanted.isEmpty() && !wanted.contains((d.schema + "." + d.table).toLowerCase(Locale.ROOT))) continue;
-            CdcChangeEntity e = new CdcChangeEntity();
-            e.setCaptureId(c.getId());
-            e.setDataSourceId(dataSourceId);
-            e.setLsn(d.lsn);
-            e.setXid(d.xid);
-            e.setSchemaName(d.schema);
-            e.setTableName(d.table);
-            e.setOp(d.op);
-            e.setPkJson(writeJson(d.pk));
-            e.setChangeJson(writeJson(d.values));
-            toSave.add(e);
-        }
-        if (!toSave.isEmpty()) changes.saveAll(toSave);
-
-        c.setConfirmedLsn(result.confirmedLsn());
-        c.setRowsCaptured(c.getRowsCaptured() + toSave.size());
-        c.setLastPolledAt(Instant.now());
-        c.setLastError(null);
-        captures.save(c);
-
-        audit.log(actor(), "CDC_POLLED",
-                "dataSource=" + ds.getName() + " captured=" + toSave.size()
-                        + " decoded=" + result.changes().size() + " lsn=" + result.confirmedLsn());
-
-        return new PollSummary(dataSourceId, toSave.size(), result.changes().size(),
-                result.confirmedLsn(), result.reachedEnd());
     }
 
     /**
      * Incremental refresh: apply the buffered CDC changes to a target as netted UPSERT/DELETE
-     * (only altered rows), then optionally purge the applied changes from the buffer.
+     * (only altered rows). Purging is deferred until shared-history dependencies can be proven safe.
      */
     @Transactional
     public Map<String, Object> applyIncremental(Long dataSourceId, Long targetDataSourceId, boolean purge) {
@@ -244,9 +290,8 @@ public class CdcService {
     /**
      * Point-in-time apply: replay the buffered CDC changes to a target up to a chosen bound —
      * {@code throughChangeId} (inclusive) and/or {@code throughTs} (captured at or before) — so the
-     * target reflects the source's exact state as of that moment. With no bound this is a full
-     * incremental refresh. Bounded replays default to NOT purging (so the same buffer can be replayed
-     * to different points), which is what makes a virtual DB "as of time T".
+     * bounds refer to buffered capture order/time, not a source commit-time snapshot guarantee.
+     * With no bound this applies the full retained buffer. Shared history is not purged by an apply.
      */
     @Transactional
     public Map<String, Object> applyIncremental(Long dataSourceId, Long targetDataSourceId, boolean purge,
@@ -270,9 +315,9 @@ public class CdcService {
         }
 
         CdcIncrementalApplier.ApplyResult r = applier.apply(target, ordered);
-        // Never purge past the requested point; only a full (unbounded) apply may purge.
-        long purged = (purge && !pointInTime)
-                ? changes.deleteByCaptureIdAndIdLessThanEqual(c.getId(), r.consumedThroughId()) : 0;
+        // The buffer is shared by anchors and potentially several targets. Until retained ranges
+        // have dependency-aware per-consumer checkpoints, one successful apply cannot release it.
+        long purged = 0;
 
         String pointDesc = pointInTime
                 ? ("throughChangeId=" + throughChangeId + " throughTs=" + throughTs)
@@ -290,6 +335,8 @@ public class CdcService {
         m.put("appliedThroughChangeId", r.consumedThroughId());
         m.put("changesReplayed", ordered.size());
         m.put("purgedFromBuffer", purged);
+        m.put("purgeDeferred", purge);
+        if (purge) m.put("purgeDeferredReason", "Shared CDC history was retained. Dependency-aware retention for anchors and per-target checkpoints is required before purging.");
         return m;
     }
 

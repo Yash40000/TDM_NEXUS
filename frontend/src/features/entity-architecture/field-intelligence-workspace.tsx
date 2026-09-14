@@ -5,12 +5,12 @@ import {
   ActionIcon,
   Badge,
   Button,
+  Checkbox,
   Divider,
   Group,
   Loader,
   Modal,
   Select,
-  Stack,
   Text,
   TextInput,
   Tooltip
@@ -43,6 +43,8 @@ import type { GeneratorSpec, ProfileResponse } from '@/features/synthetic/types'
 import { apiPatch, apiPost } from '@/lib/api';
 import { keys } from '@/lib/keys';
 import type { DataColumn, MaskPreview } from '@/lib/types';
+import { ArchitectureSearchChoice } from './architecture-search-choice';
+import { FieldRuleBrowser, type FieldRuleCatalogItem } from './field-rule-browser';
 import type { ArchitectureFieldRule, CrossDatabaseLink, LoadedApplication } from './types';
 
 type Props = {
@@ -87,6 +89,36 @@ const DETERMINISTIC_LINK_FUNCTIONS = new Set([
 ]);
 const LOOKUP_MASK_FUNCTIONS = new Set(['HASH_LOOKUP', 'DIRECT_LOOKUP']);
 type RulePropagation = 'NONE' | 'MASK' | 'GENERATE' | 'LOOKUP' | 'PASSTHROUGH';
+type BulkFieldAction = 'GENERATE' | 'MASK' | 'PASSTHROUGH';
+type BulkFieldScope = 'CURRENT_TABLE' | 'ALL_ARCHITECTURE';
+
+type BulkFieldPreview = {
+  rules: ArchitectureFieldRule[];
+  action: BulkFieldAction;
+  scope: BulkFieldScope;
+  tableCount: number;
+  fieldCount: number;
+  changedCount: number;
+  linkedCount: number;
+  preservedManualCount: number;
+  unresolved: string[];
+  blockingIssues: string[];
+};
+
+type BulkTableTarget = {
+  application: LoadedApplication;
+  table: string;
+  wholeTable: boolean;
+  endpointColumns: Set<string>;
+};
+
+type BulkColumnEvidence = {
+  application: LoadedApplication;
+  table: string;
+  column: DataColumn;
+  finding?: DiscoveryFinding;
+  recommendation?: NonNullable<ProfileResponse['columns']>[number];
+};
 
 const EXECUTION_ACTIONS: Array<{ value: NonNullable<ArchitectureFieldRule['executionAction']>; label: string }> = [
   { value: 'PASSTHROUGH', label: 'Passthrough · copy source value' },
@@ -114,11 +146,16 @@ export function FieldIntelligenceWorkspace({
   const [search, setSearch] = useState('');
   const [previewValues, setPreviewValues] = useState<Record<string, string>>({});
   const [previewResults, setPreviewResults] = useState<Record<string, MaskPreview>>({});
+  const [bulkAction, setBulkAction] = useState<BulkFieldAction>('GENERATE');
+  const [bulkScope, setBulkScope] = useState<BulkFieldScope>('CURRENT_TABLE');
+  const [preserveManualRules, setPreserveManualRules] = useState(false);
+  const [bulkPreview, setBulkPreview] = useState<BulkFieldPreview | null>(null);
+  const [bulkPreviewApplied, setBulkPreviewApplied] = useState(false);
   const wasOpened = useRef(false);
 
   useEffect(() => {
     if (opened && !wasOpened.current) {
-      const preferredApplication = applications.find((application) => application.id === initialSelection?.sliceId)
+      const preferredApplication = applications.find((application) => normalize(application.id) === normalize(initialSelection?.sliceId))
         || applications[0];
       const preferredTable = preferredApplication?.tables.find((table) => normalize(table) === normalize(initialSelection?.table))
         || preferredApplication?.tables[0]
@@ -130,6 +167,11 @@ export function FieldIntelligenceWorkspace({
       setSearch('');
       setPreviewValues({});
       setPreviewResults({});
+      setBulkAction('GENERATE');
+      setBulkScope('CURRENT_TABLE');
+      setPreserveManualRules(false);
+      setBulkPreview(null);
+      setBulkPreviewApplied(false);
     }
     wasOpened.current = opened;
   }, [applications, initialSelection, opened, rules]);
@@ -163,7 +205,7 @@ export function FieldIntelligenceWorkspace({
     () => completePiiTypeCatalog(piiTypesQuery.data || []).map((value) => ({ value, label: value.replaceAll('_', ' ') })),
     [piiTypesQuery.data]
   );
-  const generatorOptions = useMemo(() => generatorCatalogOptions(generatorsQuery.data || []), [generatorsQuery.data]);
+  const generatorCatalog = useMemo(() => generatorCatalogItems(generatorsQuery.data || []), [generatorsQuery.data]);
   const fieldViews = useMemo(() => buildFieldViews(
     selectedApplication,
     effectiveTable,
@@ -185,7 +227,7 @@ export function FieldIntelligenceWorkspace({
     ].some((value) => normalize(value).includes(needle))) : fieldViews;
   }, [fieldViews, search]);
   const tableRules = useMemo(() => draftRules.filter((rule) =>
-    rule.sliceId === selectedApplication?.id && normalize(rule.table) === normalize(effectiveTable)
+    normalize(rule.sliceId) === normalize(selectedApplication?.id) && normalize(rule.table) === normalize(effectiveTable)
   ), [draftRules, effectiveTable, selectedApplication?.id]);
   const approvedCount = tableRules.filter((rule) => normalize(rule.piiStatus) === 'approved' && rule.piiType).length;
   const linkedCount = fieldViews.filter((field) => field.rule.dependencyGroup).length;
@@ -231,6 +273,38 @@ export function FieldIntelligenceWorkspace({
       color: 'red',
       title: 'Could not analyze table',
       message: error instanceof Error ? error.message : 'Unexpected analysis error'
+    })
+  });
+
+  const bulkPreviewMutation = useMutation({
+    mutationFn: (input: {
+      action: BulkFieldAction;
+      scope: BulkFieldScope;
+      preserveManual: boolean;
+      baseRules: ArchitectureFieldRule[];
+    }) => buildBulkFieldPreview({
+      ...input,
+      applications,
+      selectedApplication,
+      selectedTable: effectiveTable,
+      crossLinks,
+      generators: generatorsQuery.data || []
+    }),
+    onSuccess: (preview) => {
+      setBulkPreview(preview);
+      setBulkPreviewApplied(false);
+      notifications.show({
+        color: preview.blockingIssues.length ? 'yellow' : 'blue',
+        title: preview.blockingIssues.length ? 'Bulk mapping needs review' : 'Bulk mapping preview ready',
+        message: preview.blockingIssues.length
+          ? `${preview.blockingIssues.length} linked-key issue${preview.blockingIssues.length === 1 ? '' : 's'} must be resolved before these defaults can be applied.`
+          : `${preview.changedCount} field mapping${preview.changedCount === 1 ? '' : 's'} can be applied across ${preview.tableCount} table${preview.tableCount === 1 ? '' : 's'}.`
+      });
+    },
+    onError: (error) => notifications.show({
+      color: 'red',
+      title: 'Could not build bulk mapping preview',
+      message: error instanceof Error ? error.message : 'Unexpected bulk field analysis error'
     })
   });
 
@@ -318,6 +392,8 @@ export function FieldIntelligenceWorkspace({
 
   const updateRule = (field: FieldView, patch: Partial<ArchitectureFieldRule>, propagation: RulePropagation = 'NONE') => {
     if (!selectedApplication || readOnly) return;
+    setBulkPreview(null);
+    setBulkPreviewApplied(false);
     if ((propagation === 'MASK' || propagation === 'LOOKUP') && patch.maskFunction && !DETERMINISTIC_LINK_FUNCTIONS.has(patch.maskFunction)) {
       notifications.show({
         color: 'yellow',
@@ -333,14 +409,20 @@ export function FieldIntelligenceWorkspace({
       component.forEach((key) => {
         const target = decodeEndpoint(key);
         if (!target) return;
-        const relationship = dependencyFor(target.sliceId, target.table, target.column, crossLinks);
+        const targetApplication = applications.find((application) => normalize(application.id) === normalize(target.sliceId));
+        const targetSliceId = targetApplication?.id || target.sliceId;
+        const targetTable = targetApplication?.tables.find((table) => normalize(table) === normalize(target.table)) || target.table;
+        const relationship = dependencyFor(targetSliceId, targetTable, target.column, crossLinks);
+        const actionPatch = key === endpoint
+          ? { ...patch, recommendationSource: 'MANUAL' as const }
+          : { ...propagatedActionPatch(patch, propagation), recommendationSource: 'RELATIONSHIP' as const };
         next = upsertRule(next, {
-          id: ruleId(target.sliceId, target.table, target.column),
-          sliceId: target.sliceId,
-          table: target.table,
+          id: ruleId(targetSliceId, targetTable, target.column),
+          sliceId: targetSliceId,
+          table: targetTable,
           column: target.column,
           ...relationship,
-          ...(key === endpoint ? patch : propagatedActionPatch(patch, propagation)),
+          ...actionPatch,
           updatedAt: new Date().toISOString()
         });
       });
@@ -372,11 +454,17 @@ export function FieldIntelligenceWorkspace({
 
   const updateSubfieldRule = (id: string, patch: Partial<ArchitectureFieldRule>) => {
     if (readOnly) return;
-    setDraftRules((current) => current.map((rule) => rule.id === id ? { ...rule, ...patch, updatedAt: new Date().toISOString() } : rule));
+    setBulkPreview(null);
+    setBulkPreviewApplied(false);
+    setDraftRules((current) => current.map((rule) => rule.id === id
+      ? { ...rule, ...patch, recommendationSource: 'MANUAL', updatedAt: new Date().toISOString() }
+      : rule));
   };
 
   const addSubfieldRule = (field: FieldView) => {
     if (!selectedApplication || readOnly) return;
+    setBulkPreview(null);
+    setBulkPreviewApplied(false);
     const id = `${ruleId(selectedApplication.id, effectiveTable, field.column)}:path:${Date.now()}`;
     setDraftRules((current) => [...current, {
       ...field.rule,
@@ -394,11 +482,13 @@ export function FieldIntelligenceWorkspace({
   };
 
   const switchApplication = (sliceId: string | null) => {
-    const application = applications.find((candidate) => candidate.id === sliceId);
+    const application = applications.find((candidate) => normalize(candidate.id) === normalize(sliceId));
     setSelectedSliceId(sliceId || '');
     setSelectedTable(application?.tables[0] || '');
     setExpandedField(null);
     setSearch('');
+    setBulkPreview(null);
+    setBulkPreviewApplied(false);
   };
 
   return (
@@ -438,27 +528,39 @@ export function FieldIntelligenceWorkspace({
         </header>
 
         <section className="entity-field-workspace-context">
-          <Select
+          <ArchitectureSearchChoice
             label="Application"
-            data={applications.map((application) => ({ value: application.id, label: `${application.label} · ${application.dataSourceName}` }))}
+            options={applications.map((application) => ({
+              value: application.id,
+              label: application.label,
+              description: `${application.dataSourceName} · ${application.schema} · ${application.tables.length} table${application.tables.length === 1 ? '' : 's'}`,
+              keywords: `${application.dataSourceName} ${application.schema}`
+            }))}
             value={selectedApplication?.id || null}
             onChange={switchApplication}
-            searchable
-            allowDeselect={false}
-            nothingFoundMessage="No applications match your search"
+            modalTitle="Choose field-intelligence application"
+            searchPlaceholder="Search applications, databases, or schemas"
+            emptyMessage="No applications match your search."
           />
-          <Select
+          <ArchitectureSearchChoice
             label="Table"
-            data={(selectedApplication?.tables || []).map((table) => ({ value: table, label: table }))}
+            options={(selectedApplication?.tables || []).map((table) => ({
+              value: table,
+              label: table,
+              description: selectedApplication ? `${selectedApplication.dataSourceName} · ${selectedApplication.schema}` : undefined
+            }))}
             value={effectiveTable || null}
+            disabled={!selectedApplication}
+            modalTitle={`Choose table${selectedApplication ? ` for ${selectedApplication.label}` : ''}`}
+            searchPlaceholder="Search architecture tables"
+            emptyMessage="No tables match your search."
             onChange={(value) => {
               setSelectedTable(value || '');
               setExpandedField(null);
               setSearch('');
+              setBulkPreview(null);
+              setBulkPreviewApplied(false);
             }}
-            searchable
-            allowDeselect={false}
-            nothingFoundMessage="No tables match your search"
           />
           <TextInput label="Find field" placeholder="Column, PII type, mask, or generator" value={search} onChange={(event) => setSearch(event.currentTarget.value)} />
           <div className="entity-field-workspace-metrics">
@@ -467,6 +569,97 @@ export function FieldIntelligenceWorkspace({
             <div><small>LINKED FIELDS</small><b>{linkedCount}</b></div>
           </div>
         </section>
+
+        {!readOnly ? <section className="entity-field-bulk">
+          <div className="entity-field-bulk-copy">
+            <Group gap="xs">
+              <IconSparkles size={17} />
+              <Text fw={800} size="sm">Bulk field defaults</Text>
+              <Badge variant="light" color="violet">PREVIEW FIRST</Badge>
+            </Group>
+            <Text size="xs" c="dimmed">Profile the selected scope and replace its scalar column actions. Enable manual exceptions only when specific reviewed mappings must remain unchanged.</Text>
+          </div>
+          <Select
+            label="Default action"
+            data={[
+              { value: 'GENERATE', label: 'Generate from profile' },
+              { value: 'MASK', label: 'Mask discovered PII' },
+              { value: 'PASSTHROUGH', label: 'Passthrough source values' }
+            ]}
+            value={bulkAction}
+            allowDeselect={false}
+            onChange={(value) => {
+              setBulkAction((value || 'GENERATE') as BulkFieldAction);
+              setBulkPreview(null);
+              setBulkPreviewApplied(false);
+            }}
+          />
+          <Select
+            label="Apply scope"
+            data={[
+              { value: 'CURRENT_TABLE', label: 'Current table' },
+              { value: 'ALL_ARCHITECTURE', label: 'All architecture tables' }
+            ]}
+            value={bulkScope}
+            allowDeselect={false}
+            onChange={(value) => {
+              setBulkScope((value || 'CURRENT_TABLE') as BulkFieldScope);
+              setBulkPreview(null);
+              setBulkPreviewApplied(false);
+            }}
+          />
+          <Checkbox
+            className="entity-field-bulk-preserve"
+            label="Keep manual exceptions"
+            description="Off by default. Turn on only when reviewed MANUAL mappings must not be overridden."
+            checked={preserveManualRules}
+            onChange={(event) => {
+              setPreserveManualRules(event.currentTarget.checked);
+              setBulkPreview(null);
+              setBulkPreviewApplied(false);
+            }}
+          />
+          <Button
+            variant="light"
+            leftSection={<IconDatabaseSearch size={16} />}
+            loading={bulkPreviewMutation.isPending}
+            disabled={!selectedApplication || !effectiveTable || (bulkAction === 'GENERATE' && generatorsQuery.isPending)}
+            onClick={() => bulkPreviewMutation.mutate({
+              action: bulkAction,
+              scope: bulkScope,
+              preserveManual: preserveManualRules,
+              baseRules: draftRules
+            })}
+          >Analyze override</Button>
+          {bulkPreview ? <div className={`entity-field-bulk-preview${bulkPreview.blockingIssues.length ? ' has-blockers' : ''}${bulkPreviewApplied ? ' is-applied' : ''}`}>
+            <div className="entity-field-bulk-preview-summary">
+              <span><b>{bulkPreview.changedCount}</b><small>CHANGES</small></span>
+              <span><b>{bulkPreview.tableCount}</b><small>TABLES</small></span>
+              <span><b>{bulkPreview.linkedCount}</b><small>LINKED FIELDS</small></span>
+              <span><b>{bulkPreview.preservedManualCount}</b><small>MANUAL KEPT</small></span>
+            </div>
+            <div className="entity-field-bulk-preview-message">
+              <Text fw={750} size="sm">{bulkPreviewApplied ? 'Default override applied to this draft' : bulkPreview.blockingIssues.length ? 'Resolve linked-key conflicts' : 'Override is ready to apply'}</Text>
+              {bulkPreview.blockingIssues.length ? <Text size="xs" c="red">{bulkPreview.blockingIssues.slice(0, 3).join(' ')}</Text>
+                  : bulkPreview.unresolved.length ? <Text size="xs" c="yellow.8">{bulkPreview.unresolved.length} independent field{bulkPreview.unresolved.length === 1 ? '' : 's'} had no safe recommendation and will remain unchanged: {bulkPreview.unresolved.slice(0, 4).join(', ')}{bulkPreview.unresolved.length > 4 ? '...' : ''}</Text>
+                  : <Text size="xs" c="dimmed">Every selected scalar field has a governed action; linked keys use one relationship-safe mapping.</Text>}
+            </div>
+            <Button
+              size="xs"
+              color={bulkPreviewApplied ? 'green' : 'blue'}
+              disabled={bulkPreviewApplied || bulkPreview.changedCount === 0 || bulkPreview.blockingIssues.length > 0}
+              onClick={() => {
+                setDraftRules(bulkPreview.rules);
+                setBulkPreviewApplied(true);
+                notifications.show({
+                  color: 'green',
+                  title: 'Bulk defaults applied',
+                  message: `${bulkPreview.changedCount} mapping${bulkPreview.changedCount === 1 ? '' : 's'} are in the draft. Save field intelligence to keep them.`
+                });
+              }}
+            >Override {bulkPreview.changedCount} mappings</Button>
+          </div> : null}
+        </section> : null}
 
         <section className="entity-field-workspace-content">
           {columnQuery.isPending || reviewQuery.isPending ? (
@@ -486,17 +679,13 @@ export function FieldIntelligenceWorkspace({
                   endpointKey(field.rule.sliceId, field.rule.table, field.rule.column),
                   crossLinks
                 ).size : 1;
-                const compatibleMaskOptions = compatibleFunctions(maskFunctionsQuery.data || [], field.dataType, field.rule.maskFunction);
-                const deterministicMaskOptions = field.rule.dependencyGroup
-                  ? compatibleMaskOptions.filter((option) => DETERMINISTIC_LINK_FUNCTIONS.has(option.value))
-                  : compatibleMaskOptions;
-                const maskOptions = field.rule.executionAction === 'LOOKUP'
-                  ? deterministicMaskOptions.filter((option) => LOOKUP_MASK_FUNCTIONS.has(option.value))
-                  : deterministicMaskOptions;
-                const maskParams = paramLabels(field.rule.maskFunction);
+                const maskCatalog = maskingCatalogItems(maskFunctionsQuery.data || [], field.dataType);
+                const maskingRestriction = field.rule.executionAction === 'LOOKUP'
+                  ? [...LOOKUP_MASK_FUNCTIONS]
+                  : field.rule.dependencyGroup ? [...DETERMINISTIC_LINK_FUNCTIONS] : undefined;
                 const sample = previewValues[key] ?? field.review?.sampleValue ?? '';
                 const preview = previewResults[key];
-                const subfieldRules = draftRules.filter((rule) => rule.sliceId === field.rule.sliceId
+                const subfieldRules = draftRules.filter((rule) => normalize(rule.sliceId) === normalize(field.rule.sliceId)
                   && normalize(rule.table) === normalize(field.rule.table)
                   && normalize(rule.column) === normalize(field.column)
                   && Boolean(rule.fieldPath));
@@ -569,14 +758,15 @@ export function FieldIntelligenceWorkspace({
                       <section>
                         <Group justify="space-between" mb="xs"><div><Text fw={750} size="sm">PII and masking</Text><Text size="xs" c="dimmed">Linked columns receive the same deterministic mask and semantic dependency group.</Text></div>{field.rule.recommendationSource ? <Badge variant="outline">{field.rule.recommendationSource}</Badge> : null}</Group>
                         <div className="entity-field-control-grid">
-                          <Select
+                          <ArchitectureSearchChoice
                             label="PII type"
-                            data={piiTypeOptions}
+                            options={piiTypeOptions}
                             value={field.rule.piiType || null}
                             disabled={readOnly}
-                            searchable
                             clearable
-                            nothingFoundMessage="No PII types match your search"
+                            modalTitle={`Choose PII type for ${field.column}`}
+                            searchPlaceholder="Search PII types"
+                            emptyMessage="No PII types match your search."
                             onChange={(value) => updateRule(field, {
                               piiType: value,
                               piiStatus: value ? field.rule.piiStatus || 'SUGGESTED' : null,
@@ -586,35 +776,30 @@ export function FieldIntelligenceWorkspace({
                               recommendationSource: value ? field.rule.recommendationSource || 'MANUAL' : null
                             })}
                           />
-                          <Select
-                            label="Masking function"
-                            data={maskOptions}
+                          {['MASK', 'LOOKUP'].includes(field.rule.executionAction || '') ? <FieldRuleBrowser
+                            kind="MASK"
+                            column={field.column}
+                            dataType={field.dataType}
+                            fallbackItems={maskCatalog}
+                            registryPending={maskFunctionsQuery.isPending}
+                            registryError={maskFunctionsQuery.isError}
+                            restrictedTo={maskingRestriction}
+                            contextNote={field.rule.dependencyGroup ? `This is a linked key. Applying this mask updates ${linkedEndpoints} connected fields in the same identity domain.` : undefined}
                             value={field.rule.maskFunction || null}
-                            disabled={readOnly || !['MASK', 'LOOKUP'].includes(field.rule.executionAction || '')}
-                            searchable
-                            clearable
-                            nothingFoundMessage="No compatible masking functions match your search"
-                            onChange={(value) => updateRule(field, {
-                              maskFunction: value,
-                              executionAction: value ? (field.rule.executionAction === 'LOOKUP' ? 'LOOKUP' : 'MASK') : field.rule.executionAction,
-                              recommendationSource: value ? 'MANUAL' : field.rule.recommendationSource
+                            param1={field.rule.maskParam1}
+                            param2={field.rule.maskParam2}
+                            disabled={readOnly}
+                            onApply={(selection) => updateRule(field, {
+                              maskFunction: selection.name,
+                              maskParam1: selection.param1,
+                              maskParam2: selection.param2,
+                              executionAction: selection.name ? (field.rule.executionAction === 'LOOKUP' ? 'LOOKUP' : 'MASK') : field.rule.executionAction,
+                              recommendationSource: selection.name ? 'MANUAL' : field.rule.recommendationSource
                             }, field.rule.dependencyGroup ? (field.rule.executionAction === 'LOOKUP' ? 'LOOKUP' : 'MASK') : 'NONE')}
-                          />
-                          {[0, 1].map((index) => {
-                            const meta = maskParams[index];
-                            const property = index === 0 ? 'maskParam1' : 'maskParam2';
-                            return <TextInput
-                              key={property}
-                              label={meta?.label || `Mask parameter ${index + 1}`}
-                              placeholder={meta ? 'Optional' : 'Not used by this function'}
-                              value={String(field.rule[property] || '')}
-                              disabled={readOnly || !field.rule.maskFunction || !meta}
-                              onChange={(event) => updateRule(field, { [property]: event.currentTarget.value }, field.rule.dependencyGroup ? (field.rule.executionAction === 'LOOKUP' ? 'LOOKUP' : 'MASK') : 'NONE')}
-                            />;
-                          })}
+                          /> : null}
                         </div>
                         {field.rule.dependencyGroup && field.rule.maskFunction && !DETERMINISTIC_LINK_FUNCTIONS.has(field.rule.maskFunction) ? <Text className="entity-field-warning" size="xs">This linked field uses a function that may not produce an identical token in every system. Prefer FORMAT_PRESERVE, CHARACTER_MAP, HASH_LOOKUP, or DIRECT_LOOKUP for cross-application identity keys.</Text> : null}
-                        <Divider my="sm" />
+                        {['MASK', 'LOOKUP'].includes(field.rule.executionAction || '') ? <><Divider my="sm" />
                         <div className="entity-field-preview">
                           <TextInput label="Safe preview value" value={sample} onChange={(event) => {
                             const value = event.currentTarget.value;
@@ -622,32 +807,36 @@ export function FieldIntelligenceWorkspace({
                           }} />
                           <Button variant="light" leftSection={<IconEye size={15} />} loading={previewMutation.isPending && previewMutation.variables?.field.column === field.column} disabled={!field.rule.maskFunction || !sample.trim()} onClick={() => previewMutation.mutate({ field, value: sample })}>Preview</Button>
                           <div><small>MASKED RESULT</small><b>{preview?.masked ?? 'Run preview'}</b></div>
-                        </div>
+                        </div></> : null}
                       </section>
 
-                      <section>
+                      {field.rule.executionAction === 'GENERATE' ? <section>
                         <Group justify="space-between" mb="xs"><div><Text fw={750} size="sm">Synthetic generation</Text><Text size="xs" c="dimmed">Live profiling recommends data shape; relationship keys use parent lookup to preserve RI.</Text></div>{field.rule.confidence ? <Badge color={confidencePercent(field.rule.confidence) >= 90 ? 'green' : 'yellow'} variant="light">{confidencePercent(field.rule.confidence)}% confidence</Badge> : null}</Group>
                         <div className="entity-field-control-grid is-generation">
-                          <Select
-                            label="Generator"
-                            data={generatorOptions}
+                          <FieldRuleBrowser
+                            kind="GENERATE"
+                            column={field.column}
+                            dataType={field.dataType}
+                            fallbackItems={generatorCatalog}
+                            registryPending={generatorsQuery.isPending}
+                            registryError={generatorsQuery.isError}
+                            contextNote={field.rule.dependencyGroup ? `This is a linked key. Applying a generator propagates a governed mapping across ${linkedEndpoints} connected fields.` : undefined}
                             value={field.rule.generator || null}
-                            disabled={readOnly || field.rule.executionAction !== 'GENERATE'}
-                            searchable
-                            clearable
-                            nothingFoundMessage="No generators match your search"
-                            onChange={(value) => updateRule(field, {
-                              generator: value,
-                              executionAction: value ? 'GENERATE' : field.rule.executionAction,
-                              recommendationSource: value ? 'MANUAL' : field.rule.recommendationSource,
-                              confidence: value ? 1 : field.rule.confidence
+                            param1={field.rule.generatorParam1}
+                            param2={field.rule.generatorParam2}
+                            disabled={readOnly}
+                            onApply={(selection) => updateRule(field, {
+                              generator: selection.name,
+                              generatorParam1: selection.param1,
+                              generatorParam2: selection.param2,
+                              executionAction: selection.name ? 'GENERATE' : field.rule.executionAction,
+                              recommendationSource: selection.name ? 'MANUAL' : field.rule.recommendationSource,
+                              confidence: selection.name ? null : field.rule.confidence
                             }, field.rule.dependencyGroup ? 'GENERATE' : 'NONE')}
                           />
-                          <TextInput label="Generator parameter 1" value={String(field.rule.generatorParam1 || '')} disabled={readOnly || !field.rule.generator} onChange={(event) => updateRule(field, { generatorParam1: event.currentTarget.value }, field.rule.dependencyGroup ? 'GENERATE' : 'NONE')} />
-                          <TextInput label="Generator parameter 2" value={String(field.rule.generatorParam2 || '')} disabled={readOnly || !field.rule.generator} onChange={(event) => updateRule(field, { generatorParam2: event.currentTarget.value }, field.rule.dependencyGroup ? 'GENERATE' : 'NONE')} />
                         </div>
                         {field.rule.dependencyGroup ? <div className="entity-field-ri-note"><IconGitBranch size={16} /><div><b>Connected key domain</b><small>An explicit MASK or GENERATE choice is propagated to every connected key. Until configured, linked fields remain PASSTHROUGH.</small></div></div> : null}
-                      </section>
+                      </section> : null}
                       <section className="entity-field-subfields">
                         <Group justify="space-between" mb="xs"><div><Text fw={750} size="sm">Structured subfields</Text><Text size="xs" c="dimmed">Create independent rules for JSON/XML paths without classifying the complete parent column.</Text></div>{!readOnly ? <Button size="xs" variant="light" onClick={() => addSubfieldRule(field)}>Add subfield</Button> : null}</Group>
                         {subfieldRules.map((rule) => <div className="entity-field-subfield-rule" key={rule.id}>
@@ -662,9 +851,9 @@ export function FieldIntelligenceWorkspace({
                                   ? { executionAction: action, generator: null, generatorParam1: null, generatorParam2: null }
                                   : { executionAction: action, maskFunction: null, maskParam1: null, maskParam2: null, generator: null, generatorParam1: null, generatorParam2: null });
                           }} />
-                          <Select label="PII type" data={piiTypeOptions} value={rule.piiType || null} disabled={readOnly} searchable clearable nothingFoundMessage="No PII types match your search" onChange={(value) => updateSubfieldRule(rule.id, { piiType: value, piiStatus: value ? 'APPROVED' : null })} />
-                          <Select label="Masking function" data={rule.executionAction === 'LOOKUP' ? maskOptions.filter((option) => LOOKUP_MASK_FUNCTIONS.has(option.value)) : maskOptions} value={rule.maskFunction || null} disabled={readOnly || !['MASK', 'LOOKUP'].includes(rule.executionAction || '')} searchable clearable nothingFoundMessage="No compatible masking functions match your search" onChange={(value) => updateSubfieldRule(rule.id, { maskFunction: value, executionAction: value ? (rule.executionAction === 'LOOKUP' ? 'LOOKUP' : 'MASK') : rule.executionAction })} />
-                          <Select label="Generator" data={generatorOptions} value={rule.generator || null} disabled={readOnly || rule.executionAction !== 'GENERATE'} searchable clearable nothingFoundMessage="No generators match your search" onChange={(value) => updateSubfieldRule(rule.id, { generator: value, executionAction: value ? 'GENERATE' : rule.executionAction })} />
+                          <ArchitectureSearchChoice label="PII type" options={piiTypeOptions} value={rule.piiType || null} disabled={readOnly} clearable modalTitle={`Choose PII type for ${field.column} ${rule.fieldPath || 'subfield'}`} searchPlaceholder="Search PII types" emptyMessage="No PII types match your search." onChange={(value) => updateSubfieldRule(rule.id, { piiType: value, piiStatus: value ? 'APPROVED' : null })} />
+                          {['MASK', 'LOOKUP'].includes(rule.executionAction || '') ? <FieldRuleBrowser kind="MASK" column={`${field.column} ${rule.fieldPath || 'subfield'}`} dataType="" contextNote="This rule applies only to the selected JSON/XML path. Verify the subfield value type; the parent column type is not its scalar type." fallbackItems={maskingCatalogItems(maskFunctionsQuery.data || [], '')} registryPending={maskFunctionsQuery.isPending} registryError={maskFunctionsQuery.isError} restrictedTo={rule.executionAction === 'LOOKUP' ? [...LOOKUP_MASK_FUNCTIONS] : undefined} value={rule.maskFunction || null} param1={rule.maskParam1} param2={rule.maskParam2} disabled={readOnly} onApply={(selection) => updateSubfieldRule(rule.id, { maskFunction: selection.name, maskParam1: selection.param1, maskParam2: selection.param2, executionAction: selection.name ? (rule.executionAction === 'LOOKUP' ? 'LOOKUP' : 'MASK') : rule.executionAction })} /> : null}
+                          {rule.executionAction === 'GENERATE' ? <FieldRuleBrowser kind="GENERATE" column={`${field.column} ${rule.fieldPath || 'subfield'}`} dataType="" contextNote="This rule applies only to the selected JSON/XML path. Verify the subfield value type; the parent column type is not its scalar type." fallbackItems={generatorCatalog} registryPending={generatorsQuery.isPending} registryError={generatorsQuery.isError} value={rule.generator || null} param1={rule.generatorParam1} param2={rule.generatorParam2} disabled={readOnly} onApply={(selection) => updateSubfieldRule(rule.id, { generator: selection.name, generatorParam1: selection.param1, generatorParam2: selection.param2, executionAction: selection.name ? 'GENERATE' : rule.executionAction })} /> : null}
                           {!readOnly ? <ActionIcon color="red" variant="subtle" aria-label={`Remove subfield ${rule.fieldPath || ''}`} onClick={() => setDraftRules((current) => current.filter((candidate) => candidate.id !== rule.id))}><IconX size={15} /></ActionIcon> : null}
                         </div>)}
                         {!subfieldRules.length ? <Text size="xs" c="dimmed">No subfield-specific rules. The column-level action applies to the complete value.</Text> : null}
@@ -692,6 +881,458 @@ export function FieldIntelligenceWorkspace({
   );
 }
 
+async function buildBulkFieldPreview(input: {
+  action: BulkFieldAction;
+  scope: BulkFieldScope;
+  preserveManual: boolean;
+  baseRules: ArchitectureFieldRule[];
+  applications: LoadedApplication[];
+  selectedApplication: LoadedApplication | null;
+  selectedTable: string;
+  crossLinks: CrossDatabaseLink[];
+  generators: GeneratorSpec[];
+}): Promise<BulkFieldPreview> {
+  const {
+    action,
+    scope,
+    preserveManual,
+    baseRules,
+    applications,
+    selectedApplication,
+    selectedTable,
+    crossLinks,
+    generators
+  } = input;
+  if (!selectedApplication || !selectedTable) throw new Error('Choose an application and table first.');
+
+  const activeLinks = crossLinks.filter(activeKeyDomainLink);
+  const initialTables = scope === 'ALL_ARCHITECTURE'
+    ? applications.flatMap((application) => application.tables.map((table) => ({ application, table })))
+    : [{ application: selectedApplication, table: selectedTable }];
+  const initialTableKeys = new Set(initialTables.map(({ application, table }) => bulkTableKey(application.id, table)));
+  const components = relationshipComponents(activeLinks);
+  const relevantComponents = components.filter((component) => component.some((endpoint) => {
+    const decoded = decodeEndpoint(endpoint);
+    return decoded ? initialTableKeys.has(bulkTableKey(decoded.sliceId, decoded.table)) : false;
+  }));
+  const linkedEndpointKeys = new Set(relevantComponents.flat());
+  const targetByTable = new Map<string, BulkTableTarget>();
+  const blockingIssues: string[] = [];
+
+  const addTarget = (application: LoadedApplication, table: string, wholeTable: boolean, endpointColumn?: string) => {
+    const key = bulkTableKey(application.id, table);
+    const current = targetByTable.get(key) || { application, table, wholeTable: false, endpointColumns: new Set<string>() };
+    current.wholeTable ||= wholeTable;
+    if (endpointColumn) current.endpointColumns.add(normalize(endpointColumn));
+    targetByTable.set(key, current);
+  };
+  initialTables.forEach(({ application, table }) => addTarget(application, table, true));
+  linkedEndpointKeys.forEach((endpoint) => {
+    const decoded = decodeEndpoint(endpoint);
+    const application = applications.find((candidate) => normalize(candidate.id) === normalize(decoded?.sliceId));
+    const table = application?.tables.find((candidate) => normalize(candidate) === normalize(decoded?.table));
+    if (!decoded || !application || !table) {
+      blockingIssues.push(`Relationship endpoint ${bulkEndpointLabel(endpoint)} is not part of the selected architecture.`);
+      return;
+    }
+    addTarget(application, table, initialTableKeys.has(bulkTableKey(application.id, table)), decoded.column);
+  });
+
+  const supportedGenerators = new Set(generators.flatMap((generator) => {
+    const name = String(generator.name || generator.id || '').trim();
+    return name ? [name.toUpperCase()] : [];
+  }));
+  if (action === 'GENERATE' && supportedGenerators.size === 0) {
+    throw new Error('The governed generator catalog is unavailable. Reload the catalog before applying generation defaults.');
+  }
+
+  const evidenceByEndpoint = new Map<string, BulkColumnEvidence>();
+  for (const target of targetByTable.values()) {
+    const columns = await fetchColumns(target.application.dataSourceId, target.application.schema, target.table);
+    let findings: DiscoveryFinding[] = [];
+    let profile: ProfileResponse = {};
+    if (action === 'MASK') {
+      findings = await apiPost<DiscoveryFinding[]>(
+        `/api/discovery/scan/${target.application.dataSourceId}?schema=${encodeURIComponent(target.application.schema)}`,
+        { piiTypes: [], tableNames: [target.table] }
+      );
+    } else if (action === 'GENERATE') {
+      profile = await apiPost<ProfileResponse>('/api/synthetic/profile', {
+        dataSourceId: target.application.dataSourceId,
+        schema: target.application.schema,
+        table: target.table,
+        bankingSafeProfile: true
+      });
+    }
+    const findingByColumn = new Map(findings
+      .filter((finding) => normalize(finding.tableName) === normalize(target.table))
+      .map((finding) => [normalize(finding.columnName), finding]));
+    const recommendationByColumn = new Map((profile.columns || [])
+      .filter((column) => column.name)
+      .map((column) => [normalize(column.name), column]));
+    columns.filter((column) => target.wholeTable || target.endpointColumns.has(normalize(column.column))).forEach((column) => {
+      const endpoint = endpointKey(target.application.id, target.table, column.column);
+      evidenceByEndpoint.set(endpoint, {
+        application: target.application,
+        table: target.table,
+        column,
+        finding: findingByColumn.get(normalize(column.column)),
+        recommendation: recommendationByColumn.get(normalize(column.column))
+      });
+    });
+  }
+  linkedEndpointKeys.forEach((endpoint) => {
+    if (!evidenceByEndpoint.has(endpoint)) {
+      blockingIssues.push(`Column metadata is unavailable for linked field ${bulkEndpointLabel(endpoint)}.`);
+    }
+  });
+
+  let proposedRules = [...baseRules];
+  const protectedManualKeys = new Set<string>();
+  const preservedManualKeys = new Set<string>();
+  const structuredMaskReviews = new Set<string>();
+  const now = new Date().toISOString();
+  evidenceByEndpoint.forEach((evidence, endpoint) => {
+    const existing = scalarRuleForEndpoint(proposedRules, endpoint);
+    if (preserveManual && normalize(existing?.recommendationSource) === 'manual') {
+      protectedManualKeys.add(endpoint);
+      preservedManualKeys.add(endpoint);
+      return;
+    }
+    const relationship = dependencyFor(evidence.application.id, evidence.table, evidence.column.column, activeLinks);
+    const structuredReview = structuredFindingRequiresFieldPath(evidence.finding);
+    const scalarFinding = structuredReview ? undefined : evidence.finding;
+    const common: ArchitectureFieldRule = {
+      id: existing?.id || ruleId(evidence.application.id, evidence.table, evidence.column.column),
+      sliceId: evidence.application.id,
+      table: evidence.table,
+      column: evidence.column.column,
+      dataType: String(evidence.column.type || evidence.finding?.dataType || evidence.recommendation?.sqlType || existing?.dataType || ''),
+      classificationId: scalarFinding?.id || (structuredReview ? null : existing?.classificationId),
+      piiType: scalarFinding?.piiType || (structuredReview ? null : existing?.piiType),
+      piiStatus: scalarFinding?.status || (structuredReview ? null : existing?.piiStatus) || (scalarFinding?.piiType ? 'SUGGESTED' : null),
+      ...relationship,
+      updatedAt: now
+    };
+    if (action === 'GENERATE') {
+      const recommendedGenerator = String(evidence.recommendation?.generator || '').trim();
+      const generator = recommendedGenerator && supportedGenerators.has(recommendedGenerator.toUpperCase())
+        ? recommendedGenerator
+        : String(existing?.generator || '').trim();
+      if (!generator) return;
+      proposedRules = upsertRule(proposedRules, {
+        ...common,
+        executionAction: 'GENERATE',
+        maskFunction: null,
+        maskParam1: null,
+        maskParam2: null,
+        generator,
+        generatorParam1: evidence.recommendation?.param1 ?? existing?.generatorParam1 ?? null,
+        generatorParam2: evidence.recommendation?.param2 ?? existing?.generatorParam2 ?? null,
+        confidence: evidence.recommendation?.generator ? 0.95 : existing?.confidence,
+        recommendationSource: evidence.recommendation?.generator ? 'PROFILE' : existing?.recommendationSource || 'PROFILE'
+      });
+      return;
+    }
+    if (action === 'MASK') {
+      if (structuredReview) {
+        structuredMaskReviews.add(`${evidence.table}.${evidence.column.column} (review nested paths)`);
+        proposedRules = upsertRule(proposedRules, {
+          ...common,
+          executionAction: 'PASSTHROUGH',
+          maskFunction: null,
+          maskParam1: null,
+          maskParam2: null,
+          generator: null,
+          generatorParam1: null,
+          generatorParam2: null,
+          recommendationSource: 'DISCOVERY'
+        });
+        return;
+      }
+      const piiType = scalarFinding?.piiType || existing?.piiType;
+      if (piiType) {
+        const suggestedMask = scalarFinding?.suggestedFunction || existing?.maskFunction || defaultFunctionForPii(piiType);
+        proposedRules = upsertRule(proposedRules, {
+          ...common,
+          executionAction: 'MASK',
+          maskFunction: relationship.dependencyGroup ? relationshipSafeMask(suggestedMask) : suggestedMask,
+          maskParam1: scalarFinding?.suggestedParam1 ?? existing?.maskParam1 ?? null,
+          maskParam2: scalarFinding?.suggestedParam2 ?? existing?.maskParam2 ?? null,
+          generator: null,
+          generatorParam1: null,
+          generatorParam2: null,
+          confidence: scalarFinding?.confidence ?? existing?.confidence,
+          recommendationSource: scalarFinding ? 'DISCOVERY' : existing?.recommendationSource || 'DISCOVERY'
+        });
+        return;
+      }
+    }
+    proposedRules = upsertRule(proposedRules, {
+      ...common,
+      executionAction: 'PASSTHROUGH',
+      maskFunction: null,
+      maskParam1: null,
+      maskParam2: null,
+      generator: null,
+      generatorParam1: null,
+      generatorParam2: null,
+      recommendationSource: action === 'PASSTHROUGH' ? null : existing?.recommendationSource || 'PROFILE'
+    });
+  });
+
+  for (const component of relevantComponents) {
+    const componentSet = new Set(component);
+    const componentLinks = activeLinks.filter((link) => componentSet.has(endpointKey(link.parentSliceId, link.parentTable, link.parentColumn))
+      && componentSet.has(endpointKey(link.childSliceId, link.childTable, link.childColumn)));
+    const protectedRules = component.flatMap((endpoint) => {
+      if (!protectedManualKeys.has(endpoint)) return [];
+      const rule = scalarRuleForEndpoint(proposedRules, endpoint);
+      return rule ? [{ endpoint, rule }] : [];
+    });
+
+    if (action === 'GENERATE') {
+      const incompleteManual = protectedRules.find(({ rule }) => rule.executionAction !== 'GENERATE' || !String(rule.generator || '').trim());
+      if (incompleteManual) {
+        blockingIssues.push(`Manual linked field ${bulkEndpointLabel(incompleteManual.endpoint)} does not provide a generator.`);
+        continue;
+      }
+      const manualSignatures = new Set(protectedRules.map(({ rule }) => generatorRuleSignature(rule)));
+      if (manualSignatures.size > 1) {
+        blockingIssues.push(`Manual generators conflict inside linked domain ${component.map(bulkEndpointLabel).join(' <-> ')}.`);
+        continue;
+      }
+      const rootEndpoints = relationshipRootEndpoints(component, componentLinks);
+      const candidates = component.flatMap((endpoint) => {
+        const rule = scalarRuleForEndpoint(proposedRules, endpoint);
+        return rule?.executionAction === 'GENERATE' && rule.generator ? [{ endpoint, rule }] : [];
+      });
+      const canonical = protectedRules[0]
+        || rootEndpoints.flatMap((endpoint) => candidates.filter((candidate) => candidate.endpoint === endpoint))[0]
+        || candidates[0];
+      if (!canonical) {
+        blockingIssues.push(`No safe generator was recommended for linked domain ${component.map(bulkEndpointLabel).join(' <-> ')}.`);
+        continue;
+      }
+      const manualConflict = protectedRules.find(({ rule }) => generatorRuleSignature(rule) !== generatorRuleSignature(canonical.rule));
+      if (manualConflict) {
+        blockingIssues.push(`Manual generator for ${bulkEndpointLabel(manualConflict.endpoint)} conflicts with its linked parent mapping.`);
+        continue;
+      }
+      component.forEach((endpoint) => {
+        const evidence = evidenceByEndpoint.get(endpoint);
+        if (!evidence) return;
+        const relationship = dependencyFor(evidence.application.id, evidence.table, evidence.column.column, activeLinks);
+        const current = scalarRuleForEndpoint(proposedRules, endpoint);
+        proposedRules = upsertRule(proposedRules, {
+          ...(current || canonical.rule),
+          id: current?.id || ruleId(evidence.application.id, evidence.table, evidence.column.column),
+          sliceId: evidence.application.id,
+          table: evidence.table,
+          column: evidence.column.column,
+          dataType: String(evidence.column.type || current?.dataType || canonical.rule.dataType || ''),
+          executionAction: 'GENERATE',
+          maskFunction: null,
+          maskParam1: null,
+          maskParam2: null,
+          generator: canonical.rule.generator,
+          generatorParam1: canonical.rule.generatorParam1 ?? null,
+          generatorParam2: canonical.rule.generatorParam2 ?? null,
+          recommendationSource: protectedManualKeys.has(endpoint)
+            ? current?.recommendationSource || 'MANUAL'
+            : endpoint === canonical.endpoint ? canonical.rule.recommendationSource || 'PROFILE' : 'RELATIONSHIP',
+          ...relationship,
+          updatedAt: now
+        });
+      });
+      continue;
+    }
+
+    if (action === 'MASK') {
+      const manualMasks = protectedRules.filter(({ rule }) => rule.executionAction === 'MASK' && rule.maskFunction);
+      const manualMaskSignatures = new Set(manualMasks.map(({ rule }) => maskRuleSignature(rule)));
+      if (manualMaskSignatures.size > 1) {
+        blockingIssues.push(`Manual masks conflict inside linked domain ${component.map(bulkEndpointLabel).join(' <-> ')}.`);
+        continue;
+      }
+      const candidates = component.flatMap((endpoint) => {
+        const rule = scalarRuleForEndpoint(proposedRules, endpoint);
+        return rule?.executionAction === 'MASK' && rule.maskFunction ? [{ endpoint, rule }] : [];
+      });
+      const rootEndpoints = relationshipRootEndpoints(component, componentLinks);
+      const canonical = manualMasks[0]
+        || rootEndpoints.flatMap((endpoint) => candidates.filter((candidate) => candidate.endpoint === endpoint))[0]
+        || candidates[0];
+      if (!canonical) {
+        const incompatibleManual = protectedRules.find(({ rule }) => rule.executionAction !== 'PASSTHROUGH');
+        if (incompatibleManual) {
+          blockingIssues.push(`Manual action for ${bulkEndpointLabel(incompatibleManual.endpoint)} conflicts with a linked mask domain that has no reviewed scalar mask.`);
+        }
+        continue;
+      }
+      if (!DETERMINISTIC_LINK_FUNCTIONS.has(canonical.rule.maskFunction || '')) {
+        blockingIssues.push(`Manual mask for linked field ${bulkEndpointLabel(canonical.endpoint)} is not deterministic.`);
+        continue;
+      }
+      const incompatibleManual = protectedRules.find(({ rule }) => rule.executionAction !== 'MASK'
+        || maskRuleSignature(rule) !== maskRuleSignature(canonical.rule));
+      if (incompatibleManual) {
+        blockingIssues.push(`Manual action for ${bulkEndpointLabel(incompatibleManual.endpoint)} conflicts with the linked mask mapping.`);
+        continue;
+      }
+      component.forEach((endpoint) => {
+        const evidence = evidenceByEndpoint.get(endpoint);
+        if (!evidence) return;
+        const current = scalarRuleForEndpoint(proposedRules, endpoint);
+        proposedRules = upsertRule(proposedRules, {
+          ...(current || canonical.rule),
+          id: current?.id || ruleId(evidence.application.id, evidence.table, evidence.column.column),
+          sliceId: evidence.application.id,
+          table: evidence.table,
+          column: evidence.column.column,
+          dataType: String(evidence.column.type || current?.dataType || canonical.rule.dataType || ''),
+          executionAction: 'MASK',
+          maskFunction: canonical.rule.maskFunction,
+          maskParam1: canonical.rule.maskParam1 ?? null,
+          maskParam2: canonical.rule.maskParam2 ?? null,
+          generator: null,
+          generatorParam1: null,
+          generatorParam2: null,
+          recommendationSource: protectedManualKeys.has(endpoint)
+            ? current?.recommendationSource || 'MANUAL'
+            : endpoint === canonical.endpoint ? canonical.rule.recommendationSource || 'DISCOVERY' : 'RELATIONSHIP',
+          ...dependencyFor(evidence.application.id, evidence.table, evidence.column.column, activeLinks),
+          updatedAt: now
+        });
+      });
+      continue;
+    }
+
+    const incompatibleManual = protectedRules.find(({ rule }) => rule.executionAction !== 'PASSTHROUGH');
+    if (incompatibleManual) {
+      blockingIssues.push(`Manual action for ${bulkEndpointLabel(incompatibleManual.endpoint)} conflicts with the linked passthrough default.`);
+    }
+  }
+
+  const unresolved = action === 'GENERATE'
+    ? [...evidenceByEndpoint.entries()].flatMap(([endpoint, evidence]) => {
+        const rule = scalarRuleForEndpoint(proposedRules, endpoint);
+        if (rule?.executionAction === 'GENERATE' && rule.generator) return [];
+        if (linkedEndpointKeys.has(endpoint)) return [];
+        return [`${evidence.table}.${evidence.column.column}`];
+      })
+    : action === 'MASK' ? [...structuredMaskReviews] : [];
+  const before = scalarRuleFingerprintMap(baseRules);
+  const changedCount = proposedRules.filter((rule) => !rule.fieldPath)
+    .filter((rule) => before.get(scalarRuleKey(rule)) !== scalarRuleFingerprint(rule)).length;
+
+  return {
+    rules: proposedRules,
+    action,
+    scope,
+    tableCount: targetByTable.size,
+    fieldCount: evidenceByEndpoint.size,
+    changedCount,
+    linkedCount: linkedEndpointKeys.size,
+    preservedManualCount: preservedManualKeys.size,
+    unresolved: [...new Set(unresolved)].sort(),
+    blockingIssues: [...new Set(blockingIssues)]
+  };
+}
+
+function relationshipComponents(links: CrossDatabaseLink[]) {
+  const adjacency = new Map<string, Set<string>>();
+  links.forEach((link) => {
+    const parent = endpointKey(link.parentSliceId, link.parentTable, link.parentColumn);
+    const child = endpointKey(link.childSliceId, link.childTable, link.childColumn);
+    if (!adjacency.has(parent)) adjacency.set(parent, new Set());
+    if (!adjacency.has(child)) adjacency.set(child, new Set());
+    adjacency.get(parent)?.add(child);
+    adjacency.get(child)?.add(parent);
+  });
+  const seen = new Set<string>();
+  const components: string[][] = [];
+  adjacency.forEach((_, start) => {
+    if (seen.has(start)) return;
+    const component: string[] = [];
+    const queue = [start];
+    seen.add(start);
+    while (queue.length) {
+      const current = queue.shift() as string;
+      component.push(current);
+      adjacency.get(current)?.forEach((next) => {
+        if (seen.has(next)) return;
+        seen.add(next);
+        queue.push(next);
+      });
+    }
+    components.push(component);
+  });
+  return components;
+}
+
+function relationshipRootEndpoints(component: string[], links: CrossDatabaseLink[]) {
+  const children = new Set(links.filter((link) => normalize(link.kind || 'PARENT_CHILD') === 'parent_child')
+    .map((link) => endpointKey(link.childSliceId, link.childTable, link.childColumn)));
+  const parents = new Set(links.filter((link) => normalize(link.kind || 'PARENT_CHILD') === 'parent_child')
+    .map((link) => endpointKey(link.parentSliceId, link.parentTable, link.parentColumn)));
+  const roots = component.filter((endpoint) => parents.has(endpoint) && !children.has(endpoint));
+  return roots.length ? roots : component.filter((endpoint) => parents.has(endpoint));
+}
+
+function scalarRuleForEndpoint(rules: ArchitectureFieldRule[], endpoint: string) {
+  const decoded = decodeEndpoint(endpoint);
+  if (!decoded) return undefined;
+  return rules.find((rule) => !rule.fieldPath
+    && normalize(rule.sliceId) === normalize(decoded.sliceId)
+    && normalize(rule.table) === normalize(decoded.table)
+    && normalize(rule.column) === normalize(decoded.column));
+}
+
+function bulkTableKey(sliceId: string, table: string) {
+  return `${normalize(sliceId)}|${normalize(table)}`;
+}
+
+function bulkEndpointLabel(endpoint: string) {
+  const decoded = decodeEndpoint(endpoint);
+  return decoded ? `${decoded.table}.${decoded.column}` : endpoint;
+}
+
+function generatorRuleSignature(rule: ArchitectureFieldRule) {
+  return [rule.generator, rule.generatorParam1, rule.generatorParam2].map(normalize).join('|');
+}
+
+function maskRuleSignature(rule: ArchitectureFieldRule) {
+  return [rule.maskFunction, rule.maskParam1, rule.maskParam2].map(normalize).join('|');
+}
+
+function scalarRuleKey(rule: ArchitectureFieldRule) {
+  return endpointKey(rule.sliceId, rule.table, rule.column);
+}
+
+function scalarRuleFingerprintMap(rules: ArchitectureFieldRule[]) {
+  return new Map(rules.filter((rule) => !rule.fieldPath).map((rule) => [scalarRuleKey(rule), scalarRuleFingerprint(rule)]));
+}
+
+function scalarRuleFingerprint(rule: ArchitectureFieldRule) {
+  return JSON.stringify({
+    dataType: rule.dataType || null,
+    executionAction: rule.executionAction || null,
+    classificationId: rule.classificationId || null,
+    piiType: rule.piiType || null,
+    piiStatus: rule.piiStatus || null,
+    maskFunction: rule.maskFunction || null,
+    maskParam1: rule.maskParam1 || null,
+    maskParam2: rule.maskParam2 || null,
+    generator: rule.generator || null,
+    generatorParam1: rule.generatorParam1 || null,
+    generatorParam2: rule.generatorParam2 || null,
+    recommendationSource: rule.recommendationSource || null,
+    dependencyGroup: rule.dependencyGroup || null,
+    dependencyRole: rule.dependencyRole || null
+  });
+}
+
 function buildFieldViews(
   application: LoadedApplication | null,
   table: string,
@@ -714,13 +1355,14 @@ function buildFieldViews(
   });
   return [...columnByName.values()].sort((a, b) => a.column.localeCompare(b.column)).map((column) => {
     const review = reviewByColumn.get(normalize(column.column));
-    const existingRule = rules.find((rule) => rule.sliceId === application.id
+    const scalarReview = structuredFindingRequiresFieldPath(review) ? undefined : review;
+    const existingRule = rules.find((rule) => normalize(rule.sliceId) === normalize(application.id)
       && normalize(rule.table) === normalize(table)
       && normalize(rule.column) === normalize(column.column)
       && !rule.fieldPath);
     const existing = existingRule ? normalizeLegacyLinkedRule(existingRule) : undefined;
     const relationship = dependencyFor(application.id, table, column.column, links);
-    const discoveredMask = review?.suggestedFunction || (review?.piiType ? defaultFunctionForPii(review.piiType) : null);
+    const discoveredMask = scalarReview?.suggestedFunction || (scalarReview?.piiType ? defaultFunctionForPii(scalarReview.piiType) : null);
     const baseRule: ArchitectureFieldRule = existing ? {
       ...existing,
       ...relationship
@@ -731,14 +1373,14 @@ function buildFieldViews(
       column: column.column,
       dataType: String(column.type || review?.dataType || ''),
       executionAction: relationship.dependencyGroup ? 'PASSTHROUGH' : discoveredMask ? 'MASK' : 'PASSTHROUGH',
-      classificationId: review?.classificationId,
-      piiType: review?.piiType,
-      piiStatus: review?.status || (review?.piiType ? 'SUGGESTED' : null),
+      classificationId: scalarReview?.classificationId,
+      piiType: scalarReview?.piiType,
+      piiStatus: scalarReview?.status || (scalarReview?.piiType ? 'SUGGESTED' : null),
       maskFunction: relationship.dependencyGroup ? null : discoveredMask,
-      maskParam1: review?.suggestedParam1,
-      maskParam2: review?.suggestedParam2,
-      confidence: review?.confidence,
-      recommendationSource: review?.piiType ? 'DISCOVERY' : null,
+      maskParam1: scalarReview?.suggestedParam1,
+      maskParam2: scalarReview?.suggestedParam2,
+      confidence: scalarReview?.confidence,
+      recommendationSource: scalarReview?.piiType ? 'DISCOVERY' : null,
       ...relationship
     };
     return {
@@ -775,15 +1417,16 @@ function mergeAnalysis(
 
   allColumns.forEach((column) => {
     const finding = findingByColumn.get(normalize(column.column));
+    const scalarFinding = structuredFindingRequiresFieldPath(finding) ? undefined : finding;
     const recommendation = profileByColumn.get(normalize(column.column));
     const relationship = dependencyFor(application.id, table, column.column, links);
-    const existingRule = next.find((rule) => rule.sliceId === application.id
+    const existingRule = next.find((rule) => normalize(rule.sliceId) === normalize(application.id)
       && normalize(rule.table) === normalize(table)
       && normalize(rule.column) === normalize(column.column)
       && !rule.fieldPath);
     const existing = existingRule ? normalizeLegacyLinkedRule(existingRule) : undefined;
-    const discoveredMask = existing?.maskFunction || finding?.suggestedFunction
-      || (finding?.piiType ? defaultFunctionForPii(finding.piiType) : null);
+    const discoveredMask = existing?.maskFunction || scalarFinding?.suggestedFunction
+      || (scalarFinding?.piiType ? defaultFunctionForPii(scalarFinding.piiType) : null);
     next = upsertRule(next, {
       id: ruleId(application.id, table, column.column),
       sliceId: application.id,
@@ -791,17 +1434,17 @@ function mergeAnalysis(
       column: column.column,
       dataType: String(column.type || finding?.dataType || recommendation?.sqlType || ''),
       executionAction: existing?.executionAction || (relationship.dependencyGroup ? 'PASSTHROUGH' : discoveredMask ? 'MASK' : recommendation?.generator ? 'GENERATE' : 'PASSTHROUGH'),
-      classificationId: finding?.id || existing?.classificationId,
-      piiType: finding?.piiType || existing?.piiType,
-      piiStatus: finding?.status || existing?.piiStatus || (finding ? 'SUGGESTED' : null),
+      classificationId: scalarFinding?.id || existing?.classificationId,
+      piiType: scalarFinding?.piiType || existing?.piiType,
+      piiStatus: scalarFinding?.status || existing?.piiStatus || (scalarFinding ? 'SUGGESTED' : null),
       maskFunction: existing?.maskFunction || (relationship.dependencyGroup ? null : discoveredMask),
-      maskParam1: existing?.maskParam1 || finding?.suggestedParam1,
-      maskParam2: existing?.maskParam2 || finding?.suggestedParam2,
+      maskParam1: existing?.maskParam1 || scalarFinding?.suggestedParam1,
+      maskParam2: existing?.maskParam2 || scalarFinding?.suggestedParam2,
       generator: existing?.generator || (relationship.dependencyGroup ? null : recommendation?.generator),
       generatorParam1: existing?.generatorParam1 || (relationship.dependencyGroup ? null : recommendation?.param1),
       generatorParam2: existing?.generatorParam2 || (relationship.dependencyGroup ? null : recommendation?.param2),
-      confidence: finding?.confidence || (recommendation?.generator ? 0.95 : existing?.confidence),
-      recommendationSource: finding?.piiType ? 'DISCOVERY' : recommendation?.generator ? 'PROFILE' : existing?.recommendationSource,
+      confidence: scalarFinding?.confidence || (recommendation?.generator ? 0.95 : existing?.confidence),
+      recommendationSource: scalarFinding?.piiType ? 'DISCOVERY' : recommendation?.generator ? 'PROFILE' : existing?.recommendationSource,
       ...relationship,
       updatedAt: new Date().toISOString()
     });
@@ -809,12 +1452,33 @@ function mergeAnalysis(
   return next;
 }
 
+function activeKeyDomainLink(link: CrossDatabaseLink) {
+  const kind = String(link.kind || 'PARENT_CHILD').trim().toUpperCase();
+  const preference = String(link.preference || '').trim().toUpperCase();
+  return link.enabled !== false
+    && preference !== 'NONE'
+    && (kind === 'PARENT_CHILD' || kind === 'SAME_AS');
+}
+
+function structuredFindingRequiresFieldPath(finding?: {
+  contentFormat?: string | null;
+  logicalPaths?: string | null;
+  pathReviewRequired?: boolean;
+}) {
+  if (!finding) return false;
+  const format = normalize(finding.contentFormat);
+  return Boolean(finding.pathReviewRequired)
+    || Boolean(String(finding.logicalPaths || '').trim())
+    || format === 'json'
+    || format === 'xml';
+}
+
 function dependencyFor(sliceId: string, table: string, column: string, links: CrossDatabaseLink[]) {
-  const active = links.filter((link) => link.enabled !== false && link.preference !== 'NONE');
-  const child = active.find((link) => link.childSliceId === sliceId
+  const active = links.filter(activeKeyDomainLink);
+  const child = active.find((link) => normalize(link.childSliceId) === normalize(sliceId)
     && normalize(link.childTable) === normalize(table)
     && normalize(link.childColumn) === normalize(column));
-  const parent = active.find((link) => link.parentSliceId === sliceId
+  const parent = active.find((link) => normalize(link.parentSliceId) === normalize(sliceId)
     && normalize(link.parentTable) === normalize(table)
     && normalize(link.parentColumn) === normalize(column));
   if (child && parent) return { dependencyGroup: child.id, dependencyRole: 'PEER' as const, parentColumn: child.parentColumn };
@@ -828,7 +1492,7 @@ function connectedFieldKeys(start: string, links: CrossDatabaseLink[]) {
   const queue = [start];
   while (queue.length) {
     const current = queue.shift() as string;
-    links.filter((link) => link.enabled !== false && link.preference !== 'NONE').forEach((link) => {
+    links.filter(activeKeyDomainLink).forEach((link) => {
       const parent = endpointKey(link.parentSliceId, link.parentTable, link.parentColumn);
       const child = endpointKey(link.childSliceId, link.childTable, link.childColumn);
       const next = parent === current ? child : child === current ? parent : null;
@@ -842,7 +1506,7 @@ function connectedFieldKeys(start: string, links: CrossDatabaseLink[]) {
 }
 
 function upsertRule(rules: ArchitectureFieldRule[], patch: ArchitectureFieldRule) {
-  const index = rules.findIndex((rule) => rule.sliceId === patch.sliceId
+  const index = rules.findIndex((rule) => normalize(rule.sliceId) === normalize(patch.sliceId)
     && normalize(rule.table) === normalize(patch.table)
     && normalize(rule.column) === normalize(patch.column)
     && normalize(rule.fieldPath) === normalize(patch.fieldPath));
@@ -895,18 +1559,44 @@ function relationshipSafeMask(maskFunction?: string | null) {
 function mergePersistedIds(rules: ArchitectureFieldRule[], sliceId: string, table: string, findings: PersistedFinding[]) {
   const persistedByColumn = new Map(findings.map((finding) => [normalize(finding.columnName), finding]));
   return rules.map((rule) => {
-    if (rule.sliceId !== sliceId || normalize(rule.table) !== normalize(table) || rule.fieldPath) return rule;
+    if (normalize(rule.sliceId) !== normalize(sliceId) || normalize(rule.table) !== normalize(table) || rule.fieldPath) return rule;
     const persisted = persistedByColumn.get(normalize(rule.column));
     return persisted?.id ? { ...rule, classificationId: persisted.id } : rule;
   });
 }
 
-function generatorCatalogOptions(generators: GeneratorSpec[]) {
-  const options = generators.flatMap((generator) => {
+function generatorCatalogItems(generators: GeneratorSpec[]): FieldRuleCatalogItem[] {
+  return generators.flatMap((generator) => {
     const value = String(generator.name || generator.id || '').trim();
-    return value ? [{ value, label: generator.label ? `${generator.label} (${value})` : value }] : [];
+    return value ? [{
+      id: `GENERATE:${value}`,
+      kind: 'GENERATE' as const,
+      name: value,
+      label: generator.label || value,
+      category: generator.category,
+      description: generator.description,
+      example: generator.example,
+      parameters: [generator.param1, generator.param2].flatMap((label, index) => label ? [{ key: `param${index + 1}`, label }] : []),
+      compatibility: 'REVIEW' as const,
+      readiness: 'REVIEW' as const,
+      readinessReason: 'The registry lists this generator. Detailed type compatibility and dependencies require catalogue or execution-plan validation.'
+    }] : [];
   });
-  return options.sort((a, b) => a.label.localeCompare(b.label));
+}
+
+function maskingCatalogItems(functions: string[], dataType: string): FieldRuleCatalogItem[] {
+  const compatibleNames = new Set(functions.length ? compatibleFunctions(functions, dataType).map((option) => option.value) : []);
+  return functions.map((name) => ({
+    id: `MASK:${name}`,
+    kind: 'MASK',
+    name,
+    label: name,
+    category: 'Masking functions',
+    parameters: paramLabels(name).map((parameter) => ({ key: `param${parameter.n}`, label: parameter.label, required: LOOKUP_MASK_FUNCTIONS.has(name) && parameter.n === 1 })),
+    compatibility: !dataType ? 'REVIEW' : compatibleNames.has(name) ? 'COMPATIBLE' : 'INCOMPATIBLE',
+    readiness: 'REVIEW',
+    readinessReason: 'The registry lists this function. Execution-plan validation must confirm parameters and dependencies.'
+  }));
 }
 
 function ruleId(sliceId: string, table: string, column: string) {
@@ -955,7 +1645,7 @@ function validFieldPath(value: string) {
 }
 
 function endpointKey(sliceId: string, table: string, column: string) {
-  return `${encodeURIComponent(sliceId)}|${encodeURIComponent(table)}|${encodeURIComponent(column)}`;
+  return `${encodeURIComponent(normalize(sliceId))}|${encodeURIComponent(normalize(table))}|${encodeURIComponent(normalize(column))}`;
 }
 
 function decodeEndpoint(value: string) {

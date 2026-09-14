@@ -1,0 +1,1 @@
+{"ui":[{"name":"Landing page has content","path":"/","selector":"body"}],"api":[{"name":"Landing endpoint responds","path":"/","status":200,"jsonFields":[]}]}

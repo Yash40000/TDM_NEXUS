@@ -97,7 +97,7 @@ test('keeps unsupported DataScope output honest and builds a governed HTTPS API 
   await expect(chooser.getByRole('option', { name: /SQL script/ })).toBeVisible();
   await chooser.getByRole('option', { name: /HTTP API/ }).click();
 
-  await expect(page.getByText(/HTTP API output currently supports Synthetic generation/)).toBeVisible();
+  await expect(routeCard.getByText('HTTP API currently requires Synthetic generation', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Build execution plan' })).toBeDisabled();
   await chooseSynthetic(page);
   await routeCard.getByRole('textbox', { name: 'HTTP endpoint URL for Core Banking' }).fill('https://receiver.example.test/v1/test-data?token=raw');
@@ -135,6 +135,66 @@ test('keeps unsupported DataScope output honest and builds a governed HTTPS API 
   await expect(page.getByText('HTTP API')).toBeVisible();
   await expect(page.getByText(/https:\/\/receiver\.example\.test\/v1\/test-data/)).toBeVisible();
 });
+
+for (const output of [
+  { type: 'XLSX', label: 'Excel workbook', fileName: 'subset-customers.xlsx' },
+  { type: 'CSV', label: 'CSV files', fileName: 'subset-customers.csv' },
+  { type: 'JSON', label: 'JSON files', fileName: 'subset-customers.json' },
+  { type: 'SQL_SCRIPT', label: 'SQL script', fileName: 'subset-customers.sql' }
+]) {
+  test(`builds subset-and-mask managed ${output.type} output while retaining file validation`, async ({ page }) => {
+    test.setTimeout(180_000);
+    let planRequest: Record<string, unknown> | null = null;
+    await mockOutputWorkspace(page, { onPlan: (request) => { planRequest = request; } });
+    await openDelivery(page);
+    await page.getByRole('button', { name: /Operation:/ }).click();
+    await page.getByRole('dialog', { name: 'Choose delivery operation' }).getByRole('option', { name: /Subset and mask/ }).click();
+
+    const routeCard = page.locator('.entity-route-card').filter({ hasText: 'Core Banking' });
+    await routeCard.getByRole('button', { name: 'Target type: Database' }).click();
+    await page.getByRole('dialog', { name: 'Choose target type for Core Banking' }).getByRole('option', { name: new RegExp(output.label) }).click();
+    await expect(routeCard.getByRole('button', { name: 'Choose target database' })).toHaveCount(0);
+    await expect(routeCard.getByText('RECEIVER READY', { exact: true })).toBeVisible();
+    const fileName = routeCard.getByRole('textbox', { name: 'Artifact file name for Core Banking' });
+    await fileName.fill('../unsafe-output');
+    await expect(routeCard.getByText('Path traversal is not allowed', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Build execution plan' })).toBeDisabled();
+    await fileName.fill(output.fileName);
+    await expect(routeCard.getByText('RECEIVER READY', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Build execution plan' })).toBeEnabled();
+    await page.getByRole('button', { name: 'Build execution plan' }).click();
+
+    await expect.poll(() => planRequest).not.toBeNull();
+    expect(planRequest).toMatchObject({
+      operationType: 'SUBSET_MASK',
+      applicationTargets: [{
+        systemName: 'Core Banking',
+        targetType: output.type,
+        outputConfiguration: { fileName: output.fileName }
+      }]
+    });
+    await expect(page.getByRole('button', { name: 'Continue to approval' })).toBeVisible();
+  });
+}
+
+for (const operation of ['Extract only \\(passthrough\\)', 'Hybrid by field']) {
+  test(`keeps managed file output blocked for unsupported operation ${operation}`, async ({ page }) => {
+    test.setTimeout(180_000);
+    let submitted = false;
+    await mockOutputWorkspace(page, { onPlan: () => { submitted = true; } });
+    await openDelivery(page);
+    await page.getByRole('button', { name: /Operation:/ }).click();
+    await page.getByRole('dialog', { name: 'Choose delivery operation' }).getByRole('option', { name: new RegExp(operation) }).click();
+    const routeCard = page.locator('.entity-route-card').filter({ hasText: 'Core Banking' });
+    await routeCard.getByRole('button', { name: 'Target type: Database' }).click();
+    await page.getByRole('dialog', { name: 'Choose target type for Core Banking' }).getByRole('option', { name: /CSV files/ }).click();
+
+    await expect(routeCard.getByText('NOT READY', { exact: true })).toBeVisible();
+    await expect(routeCard.getByText('CSV files requires Synthetic generation or Subset and mask', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Build execution plan' })).toBeDisabled();
+    expect(submitted).toBe(false);
+  });
+}
 
 test('restores the legacy SQL receiver alias as a canonical SQL script target', async ({ page }) => {
   test.setTimeout(180_000);
@@ -285,6 +345,16 @@ async function mockOutputWorkspace(page: Page, options: {
       planMode: 'GENERATE'
     });
     if (url.pathname === '/api/discovery/graph/2') return json(route, { nodes: [{ id: 'customers' }], edges: [] });
+    if (url.pathname === '/api/business-entities/13') return json(route, {
+      entity: { id: 13, name: 'Receiver delivery', primaryDatasetId: 501 },
+      members: [{ applicationId: 'core', systemName: 'Core Banking', dataSourceId: 2, schemaName: 'core_src', tableName: 'customers', datasetId: 501 }]
+    });
+    if (url.pathname === '/api/datasets/501/drift') return json(route, {
+      datasetId: 501,
+      baselineRequired: false,
+      blocking: false,
+      baseline: { id: 1501, version: 1, fingerprint: 'fixture-core', reason: 'Accepted test fixture', acceptedBy: 'admin' }
+    });
     if (url.pathname === '/api/business-entities/13/enterprise') return json(route, { executionPlans: options.enterprisePlans || [] });
     if (url.pathname === '/api/datasources') return json(route, [
       { id: 2, version: 1, name: 'core-source', kind: 'POSTGRES', role: 'SOURCE', environment: 'PROD' },

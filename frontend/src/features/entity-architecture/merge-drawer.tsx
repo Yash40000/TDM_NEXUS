@@ -1,12 +1,13 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import { Alert, Button, Divider, Drawer, Group, Select, Stack, Text, TextInput } from '@mantine/core';
+import { Alert, Button, Divider, Drawer, Group, Stack, Text, TextInput } from '@mantine/core';
 import { IconInfoCircle } from '@tabler/icons-react';
 import { useQuery } from '@tanstack/react-query';
 
 import { fetchColumns } from '@/features/synthetic/hooks';
 import { keys } from '@/lib/keys';
+import { ArchitectureSearchChoice } from './architecture-search-choice';
 import type { IdentityAnchor, LoadedApplication } from './types';
 
 export type EntityMergeDraft = {
@@ -43,7 +44,12 @@ export function MergeDrawer({ opened, applications, initialAnchors, saving, onCl
     }));
   }, [applications, initialAnchors, opened]);
 
-  const appOptions = applications.map((application) => ({ value: application.id, label: application.label }));
+  const appOptions = applications.map((application) => ({
+    value: application.id,
+    label: application.label,
+    description: `${application.dataSourceName} · ${application.schema}`,
+    keywords: `${application.dataSourceName} ${application.schema}`
+  }));
   const ready = name.trim().length >= 8 && name.trim().length <= 120 && primarySliceId
     && anchors.length === applications.length && anchors.every((anchor) => anchor.table && anchor.column);
 
@@ -69,14 +75,14 @@ export function MergeDrawer({ opened, applications, initialAnchors, saving, onCl
         />
         <Group grow align="start">
           <TextInput label="Domain" placeholder="Retail Banking" value={domain} onChange={(event) => setDomain(event.currentTarget.value)} />
-          <Select
+          <ArchitectureSearchChoice
             label="Primary application"
             description="Owns the canonical root and business key."
-            data={appOptions}
+            options={appOptions}
             value={primarySliceId}
-            searchable
-            allowDeselect={false}
-            nothingFoundMessage="No applications match your search"
+            modalTitle="Choose primary application"
+            searchPlaceholder="Search applications, databases, or schemas"
+            emptyMessage="No applications match your search."
             onChange={(value) => setPrimarySliceId(value || '')}
           />
         </Group>
@@ -134,9 +140,18 @@ function IdentityAnchorEditor({ application, anchor, primary, onChange }: {
     enabled: Boolean(table),
     queryFn: () => fetchColumns(application.dataSourceId, application.schema, table)
   });
-  const tableOptions = application.tables.map((value) => ({ value, label: value }));
+  const tableOptions = application.tables.map((value) => ({
+    value,
+    label: value,
+    description: `${application.dataSourceName} · ${application.schema}`
+  }));
   const columnOptions = useMemo(
-    () => (columns.data || []).map((column) => ({ value: column.column, label: `${column.column}${column.type ? ` · ${column.type}` : ''}` })),
+    () => (columns.data || []).map((column) => ({
+      value: column.column,
+      label: column.column,
+      description: column.type || undefined,
+      keywords: column.type || undefined
+    })),
     [columns.data]
   );
 
@@ -150,25 +165,25 @@ function IdentityAnchorEditor({ application, anchor, primary, onChange }: {
         {primary ? <Text className="entity-architecture-primary-label">PRIMARY</Text> : null}
       </Group>
       <Group grow align="start">
-        <Select
-          searchable
+        <ArchitectureSearchChoice
           label="Root table"
-          data={tableOptions}
+          options={tableOptions}
           value={table}
-          allowDeselect={false}
-          nothingFoundMessage="No tables match your search"
+          modalTitle={`Choose root table for ${application.label}`}
+          searchPlaceholder="Search architecture tables"
+          emptyMessage="No tables match your search."
           onChange={(value) => onChange({ sliceId: application.id, table: value || '', column: '' })}
         />
-        <Select
-          searchable
+        <ArchitectureSearchChoice
           label="Identity key"
           placeholder={columns.isLoading ? 'Loading columns…' : 'Select key column'}
-          data={columnOptions}
+          options={columnOptions}
           value={anchor?.column || null}
           disabled={!table || columns.isLoading}
-          allowDeselect={false}
+          modalTitle={`Choose identity key for ${application.label}`}
+          searchPlaceholder="Search columns or data types"
+          emptyMessage="No columns match your search."
           onChange={(value) => onChange({ sliceId: application.id, table, column: value || '' })}
-          nothingFoundMessage="No columns match your search"
         />
       </Group>
     </div>

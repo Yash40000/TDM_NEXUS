@@ -1,0 +1,39 @@
+name: Java 21 and 25 compatibility
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'pom.xml'
+      - 'src/**'
+      - '.github/workflows/java-compatibility.yml'
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['21', '25']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: maven
+      - name: Compile and run isolated compatibility regressions
+        shell: pwsh
+        env:
+          MAVEN_OPTS: -Xmx768m
+        run: >-
+          mvn -B -ntp '-DargLine=-Xmx768m'
+          '-Dtest=JavaRuntimeCompatibilityTest,Flow*Test,ApiFlowPermissionTest,AuthControllerLifecycleIntegrationTest,BusinessEntityEnterpriseServiceTest,BusinessEntityExecutionOutputServiceTest,EntityArchitectureServiceTest,RequirementAnalysisServiceTest,RequirementFulfillmentServiceTest,MaskingGeneralizationTest,GeneratorConfigurationTest'
+          verify
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: java-${{ matrix.java }}-test-reports
+          path: target/surefire-reports/
+          retention-days: 14

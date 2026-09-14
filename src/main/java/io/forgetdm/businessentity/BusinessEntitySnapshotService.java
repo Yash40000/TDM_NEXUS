@@ -9,6 +9,7 @@ import io.forgetdm.datasource.DataSourceEntity;
 import io.forgetdm.datasource.DataSourceService;
 import io.forgetdm.security.AccessContext;
 import io.forgetdm.subset.SubsetService;
+import io.forgetdm.virtualization.VirtualDatabaseEntity;
 import io.forgetdm.virtualization.VirtualSnapshotEntity;
 import io.forgetdm.virtualization.VirtualizationService;
 import jakarta.transaction.Transactional;
@@ -141,10 +142,15 @@ public class BusinessEntitySnapshotService {
         return new SnapshotDetail(snapshot, rows);
     }
 
+    // Journal entries must commit independently of a caller's transaction because
+    // restoring external databases cannot be rolled back by the metadata transaction.
+    @Transactional(Transactional.TxType.NOT_SUPPORTED)
     public Map<String, Object> rollback(Long snapshotId, RollbackRequest request) {
         SnapshotDetail detail = detail(snapshotId);
-        boolean dryRun = request == null || !Boolean.FALSE.equals(request.dryRun()) ? true : false;
+        boolean dryRun = request == null || !Boolean.FALSE.equals(request.dryRun());
         List<Map<String, Object>> actions = rollbackActions(detail.members(), request);
+        Map<String, Object> plan = readRollbackPlan(detail.snapshot());
+        List<String> blockers = preflightRollback(detail, actions, plan);
         List<Map<String, Object>> missing = actions.stream()
                 .filter(a -> a.get("virtualSnapshotId") != null && a.get("targetVdbId") == null)
                 .toList();
@@ -155,63 +161,104 @@ public class BusinessEntitySnapshotService {
         out.put("requiredConfirmText", "ROLLBACK " + snapshotId);
         out.put("actions", actions);
         out.put("missingTargets", missing);
+        out.put("restorable", blockers.isEmpty());
+        out.put("blockers", blockers);
+        out.put("restoreScope", "WHOLE_CAPTURED_SCHEMA");
+        out.put("consistency", "MEMBER_SNAPSHOTS_NOT_A_CROSS_DATABASE_BARRIER");
         if (dryRun) return out;
 
         String confirm = request == null ? null : request.confirmText();
         if (!Objects.equals(confirm, "ROLLBACK " + snapshotId)) {
             throw ApiException.bad("Type exactly ROLLBACK " + snapshotId + " to execute rollback.");
         }
-        if (!missing.isEmpty()) {
-            throw ApiException.bad("Rollback target VDB is missing for " + missing.size() + " source snapshot(s).");
-        }
-        // Capture every target's current state before changing any member. This turns the
-        // coordinated rewind into a compensatable operation: if member N fails, members
-        // 1..N-1 can be restored to the exact pre-rewind state instead of leaving a silently
-        // split environment.
+        if (!blockers.isEmpty()) throw ApiException.conflict("Entity restore is not ready: " + String.join(" ", blockers));
+
+        Map<String, Object> attempt = beginAttempt(plan, actions);
         Map<Long, Long> safetySnapshots = new LinkedHashMap<>();
-        for (Map<String, Object> action : actions) {
-            Long vdbId = (Long) action.get("targetVdbId");
-            if (vdbId == null || safetySnapshots.containsKey(vdbId)) continue;
-            VirtualSnapshotEntity safety = virtualization.snapshotVdb(vdbId,
-                    "Before coordinated entity rewind " + snapshotId, false);
-            if (safety == null || safety.getId() == null) {
-                throw ApiException.conflict("Could not capture a safety snapshot for target VDB " + vdbId
-                        + "; no entity member was rewound.");
+        attempt.put("safetySnapshots", safetySnapshots);
+        persistAttempt(detail.snapshot(), plan, attempt, "PREPARING");
+        // All required members have passed read-only preflight. Capture every target
+        // before any destructive restore; these snapshots are retained for recovery.
+        try {
+            for (Map<String, Object> action : actions) {
+                Long vdbId = (Long) action.get("targetVdbId");
+                if (safetySnapshots.containsKey(vdbId)) continue;
+                VirtualSnapshotEntity safety = virtualization.snapshotVdb(vdbId,
+                        "Before coordinated entity restore " + snapshotId, false);
+                if (safety == null || safety.getId() == null || !Objects.equals(safety.getVdbId(), vdbId)) {
+                    throw ApiException.conflict("A target safety snapshot could not be verified.");
+                }
+                safetySnapshots.put(vdbId, safety.getId());
+                action.put("safetySnapshotId", safety.getId());
+                action.put("status", "PREPARED");
+                persistAttempt(detail.snapshot(), plan, attempt, "PREPARING");
             }
-            safetySnapshots.put(vdbId, safety.getId());
+            persistAttempt(detail.snapshot(), plan, attempt, "PREPARED");
+        } catch (RuntimeException failure) {
+            attempt.put("failure", "Safety preparation failed; no member restore was started.");
+            tryPersistAttempt(detail.snapshot(), plan, attempt, "PREPARATION_FAILED");
+            throw ApiException.conflict("Entity restore preparation failed; no member restore was started. "
+                    + "Previously captured safety snapshots are retained in the rollback journal.");
         }
 
         Set<String> executed = new LinkedHashSet<>();
-        List<Long> changedVdbs = new ArrayList<>();
+        List<Map<String, Object>> attempted = new ArrayList<>();
         try {
             for (Map<String, Object> action : actions) {
                 Long vSnapId = (Long) action.get("virtualSnapshotId");
                 Long vdbId = (Long) action.get("targetVdbId");
-                if (vSnapId == null || vdbId == null) continue;
                 String key = vdbId + "|" + vSnapId;
                 if (!executed.add(key)) continue;
-                virtualization.rewind(vdbId, vSnapId);
-                changedVdbs.add(vdbId);
+                action.put("status", "APPLYING");
+                persistAttempt(detail.snapshot(), plan, attempt, "APPLYING");
+                // Include this member BEFORE entering the provider: an exception can
+                // mean it already dropped/loaded tables, not that nothing happened.
+                attempted.add(action);
+                if ("REFRESH".equals(action.get("restoreType"))) virtualization.refresh(vdbId, vSnapId);
+                else virtualization.rewind(vdbId, vSnapId);
+                action.put("status", "COMPLETED");
+                persistAttempt(detail.snapshot(), plan, attempt, "APPLYING");
             }
+            persistAttempt(detail.snapshot(), plan, attempt, "COMPLETED");
         } catch (RuntimeException failure) {
             List<Long> compensationFailed = new ArrayList<>();
-            Collections.reverse(changedVdbs);
-            for (Long vdbId : changedVdbs) {
+            boolean journalFailed = false;
+            for (Map<String, Object> action : actions) {
+                if (!attempted.contains(action)) action.put("status", "NOT_STARTED");
+            }
+            Collections.reverse(attempted);
+            for (Map<String, Object> action : attempted) {
+                Long vdbId = (Long) action.get("targetVdbId");
+                action.put("status", "COMPENSATING");
+                // A journal write failure must not prevent recovery of a target that
+                // may already have been changed. The previous APPLYING intent remains.
+                journalFailed |= !tryPersistAttempt(detail.snapshot(), plan, attempt, "COMPENSATING");
                 try {
                     virtualization.rewind(vdbId, safetySnapshots.get(vdbId));
+                    action.put("status", "COMPENSATED");
                 } catch (RuntimeException compensationFailure) {
                     compensationFailed.add(vdbId);
+                    action.put("status", "RECOVERY_REQUIRED");
                 }
+                journalFailed |= !tryPersistAttempt(detail.snapshot(), plan, attempt, "COMPENSATING");
             }
+            attempt.put("compensationFailedTargets", compensationFailed);
+            attempt.put("failure", "A member restore or its journal update failed.");
+            String recoveryStatus = !compensationFailed.isEmpty() || journalFailed
+                    ? "RECOVERY_REQUIRED" : attempted.isEmpty() ? "NOT_STARTED" : "COMPENSATED";
+            journalFailed |= !tryPersistAttempt(detail.snapshot(), plan, attempt, recoveryStatus);
             audit.log("system", "BUSINESS_ENTITY_ROLLBACK_FAILED",
-                    "snapshot=" + snapshotId + " changed=" + changedVdbs.size()
-                            + " compensationFailed=" + compensationFailed + " error=" + failure.getMessage());
-            if (!compensationFailed.isEmpty()) {
-                throw ApiException.conflict("Entity rewind failed and compensation also failed for target VDB(s) "
-                        + compensationFailed + ". Preserve the safety snapshots and recover those targets before continuing.");
+                    "snapshot=" + snapshotId + " attempted=" + attempted.size()
+                            + " compensationFailed=" + compensationFailed + " journalFailed=" + journalFailed);
+            if (!compensationFailed.isEmpty() || journalFailed) {
+                throw ApiException.conflict("RECOVERY_REQUIRED: Entity restore failed; compensation or recovery journal persistence "
+                        + "could not be confirmed. Failed compensation targets: " + compensationFailed
+                        + ". Preserve safety snapshots " + safetySnapshots + " and have an operator reconcile every attempted target before continuing.");
             }
-            throw ApiException.conflict("Entity rewind failed; all already-changed targets were restored to their pre-rewind state. "
-                    + failure.getMessage());
+            throw ApiException.conflict(attempted.isEmpty()
+                    ? "Entity restore did not start because its mutation intent could not be recorded."
+                    : "Entity restore failed. Safety-snapshot compensation completed for every attempted target, including the failing member. "
+                    + "Verify restored data and constraints before reuse; this is not proof of an atomic cross-database restore.");
         }
         audit.log("system", "BUSINESS_ENTITY_ROLLBACK",
                 "snapshot=" + snapshotId + " actions=" + executed.size()
@@ -219,8 +266,159 @@ public class BusinessEntitySnapshotService {
         out.put("executed", executed.size());
         out.put("safetySnapshots", safetySnapshots);
         out.put("compensated", false);
+        out.put("status", "COMPLETED");
+        out.put("attemptId", attempt.get("attemptId"));
+        out.put("validation", "PROVIDER_COMPLETED; INDEPENDENT_DATA_AND_CONSTRAINT_VERIFICATION_REQUIRED");
         out.put("dryRun", false);
         return out;
+    }
+
+    private List<String> preflightRollback(SnapshotDetail detail, List<Map<String, Object>> actions,
+                                            Map<String, Object> plan) {
+        List<String> blockers = new ArrayList<>();
+        if (!Set.of("AVAILABLE", "AVAILABLE_WITH_WARNINGS").contains(String.valueOf(detail.snapshot().getStatus()))) {
+            blockers.add("The entity snapshot is not available.");
+        }
+        if (detail.members().isEmpty() || detail.members().size() != detail.snapshot().getTotalMembers()) {
+            blockers.add("The snapshot does not contain evidence for every required entity member.");
+        }
+        if (!"PHYSICAL_SNAPSHOT".equals(detail.snapshot().getCaptureMode())) {
+            blockers.add("Evidence-only bookmarks are not restorable; capture a physical snapshot first.");
+        }
+        Object previous = plan.get("lastAttempt");
+        if (previous instanceof Map<?, ?> last && !Set.of("COMPLETED", "COMPENSATED", "PREPARATION_FAILED", "NOT_STARTED")
+                .contains(String.valueOf(last.get("status")))) {
+            blockers.add("A previous restore requires operator reconciliation before another attempt.");
+        }
+        Map<Long, Long> snapshotByTarget = new HashMap<>();
+        for (Map<String, Object> action : actions) {
+            if (action.get("virtualSnapshotId") == null) {
+                blockers.add("Every required member needs a physical snapshot; evidence-only members cannot be skipped.");
+                continue;
+            }
+            if (action.get("targetVdbId") == null) {
+                blockers.add("A rollback target VDB is missing for a required source snapshot.");
+                continue;
+            }
+            Long vdbId = (Long) action.get("targetVdbId");
+            Long snapshotId = (Long) action.get("virtualSnapshotId");
+            Long previousSnapshot = snapshotByTarget.putIfAbsent(vdbId, snapshotId);
+            if (previousSnapshot != null && !previousSnapshot.equals(snapshotId)) {
+                action.put("status", "INCOMPATIBLE");
+                blockers.add("Target VDB " + vdbId + " is mapped to multiple different snapshots.");
+                continue;
+            }
+            try {
+                preflightAction(action);
+            } catch (ApiException failure) {
+                // Do not turn access denial or an unavailable protected object into a
+                // partially executable dry-run. Authorized lookups remain authoritative.
+                if (failure.getStatus().value() != 400) throw failure;
+                action.put("status", "INCOMPATIBLE");
+                action.put("message", failure.getMessage());
+                blockers.add(failure.getMessage());
+            }
+        }
+        return blockers.stream().distinct().toList();
+    }
+
+    private void preflightAction(Map<String, Object> action) {
+        Long sourceId = (Long) action.get("dataSourceId");
+        if (sourceId == null) throw ApiException.bad("A required member has no source connection.");
+        dataSources.get(sourceId);
+        VirtualSnapshotEntity snapshot = virtualization.getSnapshot((Long) action.get("virtualSnapshotId"));
+        VirtualDatabaseEntity vdb = virtualization.getVdb((Long) action.get("targetVdbId"));
+        Long targetSourceId = vdb.getTargetDataSourceId() == null ? vdb.getDataSourceId() : vdb.getTargetDataSourceId();
+        if (targetSourceId == null) throw ApiException.bad("The selected target VDB has no registered connection.");
+        DataSourceEntity target = dataSources.get(targetSourceId);
+        if ("SOURCE".equalsIgnoreCase(target.getRole())) throw ApiException.bad("The selected VDB target is registered as SOURCE only.");
+        if (!"ACTIVE".equals(vdb.getStatus())) throw ApiException.bad("The selected target VDB is not ACTIVE.");
+        if (!Objects.equals(sourceId, snapshot.getSourceId())) throw ApiException.bad("A member's physical snapshot belongs to a different source connection.");
+        String memberSchema = blankToNull((String) action.get("schemaName"));
+        if (memberSchema != null && !Objects.equals(memberSchema, blankToNull(snapshot.getSchemaName()))) {
+            throw ApiException.bad("A member's physical snapshot belongs to a different source schema.");
+        }
+        String provider = snapshot.getProvider();
+        if (!Set.of("POOL", "CONTAINER", "ZFS").contains(String.valueOf(provider)) || !Objects.equals(provider, vdb.getProvider())) {
+            throw ApiException.bad("The snapshot and target VDB must use the same supported restore provider.");
+        }
+        if (snapshot.getTableCount() <= 0) throw ApiException.bad("A required physical snapshot contains no tables.");
+        if ("POOL".equals(provider) ? blankToNull(snapshot.getManifestHash()) == null : blankToNull(snapshot.getImageRef()) == null) {
+            throw ApiException.bad("A required physical snapshot has no restorable provider artifact.");
+        }
+        if ("DSOURCE".equals(snapshot.getSnapshotType())) {
+            VirtualSnapshotEntity origin = sourceOrigin(vdb);
+            if (!Objects.equals(origin.getSourceId(), snapshot.getSourceId())
+                    || !Objects.equals(blankToNull(origin.getSchemaName()), blankToNull(snapshot.getSchemaName()))) {
+                throw ApiException.bad("Refresh requires a snapshot from the target VDB's original source and schema.");
+            }
+            action.put("restoreType", "REFRESH");
+        } else if (Set.of("VDB_SNAPSHOT", "BOOKMARK").contains(String.valueOf(snapshot.getSnapshotType()))
+                && Objects.equals(snapshot.getVdbId(), vdb.getId())
+                && (snapshot.getTimeflowId() == null || Objects.equals(snapshot.getTimeflowId(), vdb.getTimeflowId()))) {
+            action.put("restoreType", "REWIND");
+        } else {
+            throw ApiException.bad("Rewind requires a snapshot or bookmark from the selected VDB's own history.");
+        }
+        action.put("status", "READY");
+    }
+
+    private VirtualSnapshotEntity sourceOrigin(VirtualDatabaseEntity vdb) {
+        Set<Long> seen = new HashSet<>();
+        Long snapshotId = vdb.getSourceSnapshotId();
+        while (snapshotId != null && seen.add(snapshotId) && seen.size() <= 100) {
+            VirtualSnapshotEntity origin = virtualization.getSnapshot(snapshotId);
+            if ("DSOURCE".equals(origin.getSnapshotType())) return origin;
+            if (origin.getVdbId() == null) break;
+            snapshotId = virtualization.getVdb(origin.getVdbId()).getSourceSnapshotId();
+        }
+        throw ApiException.bad("The target VDB's original source lineage cannot be verified.");
+    }
+
+    private Map<String, Object> readRollbackPlan(BusinessEntitySnapshotEntity snapshot) {
+        if (blankToNull(snapshot.getRollbackPlanJson()) == null) return new LinkedHashMap<>();
+        try {
+            Map<String, Object> plan = json.readValue(snapshot.getRollbackPlanJson(), new TypeReference<>() {});
+            if (plan == null) throw new IllegalArgumentException();
+            return plan;
+        } catch (Exception failure) {
+            throw ApiException.conflict("The existing rollback journal cannot be read; operator reconciliation is required.");
+        }
+    }
+
+    private Map<String, Object> beginAttempt(Map<String, Object> plan, List<Map<String, Object>> actions) {
+        Object previous = plan.get("lastAttempt");
+        if (previous != null) {
+            List<Object> history = new ArrayList<>();
+            if (plan.get("previousAttempts") instanceof List<?> old) history.addAll(old);
+            history.add(previous);
+            plan.put("previousAttempts", history);
+        }
+        Map<String, Object> attempt = new LinkedHashMap<>();
+        attempt.put("attemptId", UUID.randomUUID().toString());
+        attempt.put("startedAt", Instant.now().toString());
+        attempt.put("requestedBy", currentUsername());
+        attempt.put("actions", actions);
+        plan.put("lastAttempt", attempt);
+        return attempt;
+    }
+
+    private void persistAttempt(BusinessEntitySnapshotEntity snapshot, Map<String, Object> plan,
+                                Map<String, Object> attempt, String status) {
+        attempt.put("status", status);
+        attempt.put("updatedAt", Instant.now().toString());
+        snapshot.setRollbackPlanJson(writeJson(plan));
+        snapshots.saveAndFlush(snapshot);
+    }
+
+    private boolean tryPersistAttempt(BusinessEntitySnapshotEntity snapshot, Map<String, Object> plan,
+                                     Map<String, Object> attempt, String status) {
+        try {
+            persistAttempt(snapshot, plan, attempt, status);
+            return true;
+        } catch (RuntimeException failure) {
+            return false;
+        }
     }
 
     private Map<String, Long> capturePhysicalSnapshots(BusinessEntityService.BusinessEntityDetail detail,
@@ -275,7 +473,9 @@ public class BusinessEntitySnapshotService {
                 "requiresExplicitConfirm", true,
                 "confirmPattern", "ROLLBACK {snapshotId}",
                 "physicalSnapshots", rows.stream().filter(r -> r.getVirtualSnapshotId() != null).count(),
-                "members", rows.size()));
+                "members", rows.size(),
+                "restorable", !rows.isEmpty() && rows.stream().allMatch(r -> r.getVirtualSnapshotId() != null),
+                "restoreScope", "WHOLE_CAPTURED_SCHEMA"));
     }
 
     private CountEvidence countRows(BusinessEntityMemberEntity member, String criteria) {

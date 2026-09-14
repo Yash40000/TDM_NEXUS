@@ -8,7 +8,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
-/** Honest, side-effect-free representation of what the current execution engines can deliver. */
+/** Deterministic guardrails for approved per-test extraction and generation contracts. */
 @Component
 public class RequirementCapabilityMatrix {
     private static final Set<String> TARGETS = Set.of(
@@ -24,14 +24,14 @@ public class RequirementCapabilityMatrix {
                              boolean criteriaMetadataValidated) {
         List<String> blockers = new ArrayList<>();
         List<RequirementContracts.Finding> findings = new ArrayList<>();
-        String mode = upper(requirement.mode(), "GENERATE");
+        String mode = upper(requirement.mode(), "EXTRACT");
         RequirementContracts.Delivery proposed = requirement.delivery();
         String target = upper(proposed == null ? null : proposed.targetType(), "DATABASE");
 
-        if (!Set.of("GENERATE", "EXTRACT", "HYBRID").contains(mode)) {
+        if (!Set.of("EXTRACT", "GENERATE").contains(mode)) {
             block(blockers, findings, ordinal, "DATA_MODE_UNSUPPORTED",
-                    "The proposed data strategy is not GENERATE, EXTRACT, or HYBRID",
-                    "Choose one supported strategy");
+                    "This test case requires an unsupported data operation: " + mode,
+                    "Choose EXTRACT or GENERATE against published mappings; mixed operations require separate approved test cases");
         }
 
         if ("XML".equals(target) || containsXml(proposed)) {
@@ -44,26 +44,20 @@ public class RequirementCapabilityMatrix {
                     "Choose DATABASE, CSV, XLSX, JSON, SQL_SCRIPT, or HTTP_API");
         }
 
-        if (("EXTRACT".equals(mode) || "HYBRID".equals(mode)) && !"DATABASE".equals(target)) {
-            block(blockers, findings, ordinal, "DATASCOPE_RECEIVER_UNSUPPORTED",
-                    "Extract, subset, mask, and hybrid DataScope output currently supports database receivers only",
-                    "Choose DATABASE or change the strategy to fully governed synthetic generation");
-        }
-
         String destination = text(proposed == null ? null : proposed.destination());
         if (Set.of("CSV", "XLSX", "JSON", "SQL_SCRIPT").contains(target)) {
             if (destination != null && destination.equalsIgnoreCase("Managed ForgeTDM artifact")) {
                 destination = "Managed ForgeTDM artifact";
             } else {
                 block(blockers, findings, ordinal, "FILE_RECEIVER_UNSUPPORTED",
-                        "Phase 1 can describe file output only through the managed ForgeTDM artifact vault",
+                        "Downloadable output is available only through the managed ForgeTDM artifact vault",
                         "Choose the Managed ForgeTDM artifact destination; external buckets and paths are not configured receivers");
             }
         }
         if ("DATABASE".equals(target)) {
             block(blockers, findings, ordinal, "DATABASE_TARGET_UNPINNED",
-                    "A database name in requirement text is not a pinned visible non-production target datasource",
-                    "Select an exact governed target datasource and environment in the future execution-bridge phase");
+                    "Requirement self-service delivers governed downloads rather than writing a database target",
+                    "Choose XLSX, CSV, JSON, or SQL_SCRIPT in the managed artifact vault");
         }
         if ("HTTP_API".equals(target) && !safeHttps(destination)) {
             block(blockers, findings, ordinal, "HTTPS_ENDPOINT_REQUIRED",
@@ -84,10 +78,10 @@ public class RequirementCapabilityMatrix {
         RequirementContracts.Serialization serialization = canonicalSerialization(
                 proposed == null ? null : proposed.serialization(), target, blockers, findings, ordinal);
         String fileName = text(proposed == null ? null : proposed.fileName());
-        if (fileName != null && (fileName.contains("/") || fileName.contains("\\") || fileName.contains(".."))) {
+        if (fileName != null && !safeArtifactName(fileName)) {
             block(blockers, findings, ordinal, "UNSAFE_ARTIFACT_NAME",
-                    "Artifact names cannot contain paths or traversal segments",
-                    "Provide a plain filename; the managed vault chooses the physical path");
+                    "Artifact names must be a bounded plain filename without paths, control characters, or unsafe filesystem/header characters",
+                    "Provide a plain filename such as customer-test-data.xlsx; the managed vault chooses the physical path");
             fileName = null;
         }
 
@@ -96,18 +90,24 @@ public class RequirementCapabilityMatrix {
             block(blockers, findings, ordinal, "ROOT_COUNT_REQUIRED",
                     "An exact positive root business-object count is required",
                     "Specify the number of root records required for this test case");
-        } else if (count > 1_000_000L) {
+        } else if (count > 100_000L) {
             block(blockers, findings, ordinal, "ROOT_COUNT_LIMIT",
-                    "The requested root count exceeds the Phase-1 review limit of 1,000,000",
+                    "The requested root count exceeds the governed extraction limit of 100,000",
                     "Reduce the count or use a separately governed large-volume workflow");
         }
 
         validateCriteria(requirement.criteriaOverlay(), criteriaMetadataValidated,
                 ordinal, blockers, findings);
-        if ("UNMASKED".equalsIgnoreCase(requirement.privacyMode())) {
-            block(blockers, findings, ordinal, "UNMASKED_PII_REQUIRES_EXCEPTION",
-                    "Unmasked source data is never approved by Requirement Studio",
-                    "Use masked, tokenized, or synthetic data, or follow the separate compliance-exception workflow");
+        if ("GENERATE".equals(mode) && requirement.criteriaOverlay() != null
+                && !requirement.criteriaOverlay().criteria().isEmpty()) {
+            block(blockers, findings, ordinal, "GENERATION_CRITERIA_REVIEW_REQUIRED",
+                    "This generation case includes selection criteria that are not compiled into generator constraints",
+                    "Have the publisher encode the required values in reviewed generation mappings; the criteria cannot be discarded or executed as a source filter");
+        }
+        if (!"INHERIT".equalsIgnoreCase(requirement.privacyMode())) {
+            block(blockers, findings, ordinal, "PRIVACY_CONTROL_LOCKED",
+                    "Self-service requesters cannot select masking, generation, or pass-through behavior",
+                    "Inherit the field treatment frozen in the published Entity Architecture");
         }
 
         String canonicalMediaType = mediaType(target);
@@ -193,17 +193,29 @@ public class RequirementCapabilityMatrix {
                         "Criterion " + index + " has more than 100 values",
                         "Use a smaller reviewed value set");
             }
-            int supplied = criterion.values().size() + (text(criterion.value()) == null ? 0 : 1);
+            boolean hasScalar = text(criterion.value()) != null;
+            int listValues = criterion.values().size();
             boolean wrongCardinality = switch (operator) {
-                case "IS_NULL", "IS_NOT_NULL" -> supplied != 0;
-                case "BETWEEN" -> supplied != 2;
-                case "IN", "NOT_IN" -> supplied < 1;
-                default -> OPERATORS.contains(operator) && supplied != 1;
+                case "IS_NULL", "IS_NOT_NULL" -> hasScalar || listValues != 0;
+                case "BETWEEN" -> hasScalar || listValues != 2;
+                case "IN", "NOT_IN" -> hasScalar || listValues < 1;
+                default -> OPERATORS.contains(operator) && (!hasScalar || listValues != 0);
             };
             if (wrongCardinality) {
                 block(blockers, findings, ordinal, "CRITERION_CARDINALITY_INVALID",
                         "Criterion " + index + " has the wrong number of values for " + operator,
                         "Provide the operator's required scalar, list, range, or no-value shape");
+            }
+            if (criterion.negative() && "BETWEEN".equals(operator)) {
+                block(blockers, findings, ordinal, "CRITERION_NEGATION_UNSUPPORTED",
+                        "Criterion " + index + " requests NOT BETWEEN, which the bound criteria compiler does not support",
+                        "Express the approved range as separate LT/GT conditions or remove the negation");
+            }
+            if (Set.of("IN", "NOT_IN").contains(operator)
+                    && criterion.values().stream().anyMatch(value -> value.contains(","))) {
+                block(blockers, findings, ordinal, "CRITERION_LIST_VALUE_AMBIGUOUS",
+                        "Criterion " + index + " contains a comma inside a list value",
+                        "Use values without embedded commas until structured list binding is available");
             }
             if ((criterion.value() != null && criterion.value().length() > 2000)
                     || criterion.values().stream().anyMatch(value -> value.length() > 2000)) {
@@ -216,8 +228,26 @@ public class RequirementCapabilityMatrix {
 
     private static boolean containsXml(RequirementContracts.Delivery delivery) {
         if (delivery == null) return false;
-        return upper(delivery.mediaType(), "").contains("XML")
-                || upper(delivery.fileName(), "").endsWith(".XML");
+        String mediaType = text(delivery.mediaType());
+        if (mediaType != null) {
+            String normalized = mediaType.toLowerCase(Locale.ROOT).split(";", 2)[0].trim();
+            if ("application/xml".equals(normalized) || "text/xml".equals(normalized)
+                    || normalized.endsWith("+xml")) return true;
+        }
+        return upper(delivery.fileName(), "").endsWith(".XML");
+    }
+
+    private static boolean safeArtifactName(String value) {
+        if (value == null || value.isBlank() || value.length() > 240 || !value.equals(value.trim())
+                || value.equals(".") || value.equals("..") || value.contains("..")) {
+            return false;
+        }
+        for (int offset = 0; offset < value.length();) {
+            int codePoint = value.codePointAt(offset);
+            if (Character.isISOControl(codePoint) || "/\\:*?\"<>|".indexOf(codePoint) >= 0) return false;
+            offset += Character.charCount(codePoint);
+        }
+        return true;
     }
 
     /** Syntax-only check. Passing this method never authorizes network access or satisfies SSRF policy. */

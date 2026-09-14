@@ -3,8 +3,28 @@
 A full-stack TDM tool synthesizing the best ideas from K2View (entity-based subsetting,
 in-flight masking), CA TDM / Broadcom (deterministic seedlist masking, Find & Reserve),
 IBM Optim (semantic coherence, compare/validate), GenRocket (intelligent synthetic
-generators) and Delphix (self-service provisioning workflow) — in one Java 17 /
+generators) and Delphix (self-service provisioning workflow) — in one Java 21 / Java 25 /
 Spring Boot 3 application with a PostgreSQL config database and an embedded web console.
+
+## Java runtime and source setup
+
+Use JDK **21 or 25** with Maven 3.6.3+ (3.9 recommended). The compiler retains the
+Java 17 bytecode floor, so building with JDK 25 does not require Java 25 at runtime.
+Spring Boot is 3.5.16. See [Java compatibility](docs/JAVA_COMPATIBILITY.md) for test
+coverage, driver versions and limitations. No preview features or Java 25-only APIs
+are required. The separate Next.js frontend requires Node.js; Java does not replace it.
+
+The source repository contains backend, frontend, migrations, templates, scripts and
+documentation. It deliberately excludes credentials, local databases, `node_modules`,
+compiled binaries and runtime logs. After downloading the source ZIP, run `npm ci` in
+`frontend` and build the backend with `mvn package`; configure your own database and
+secrets using the provided example configuration. Existing saved applications/runs
+live in your metadata database and are not copied by downloading source code.
+
+For a repeatable, key-free **Entity Architecture + API workflow demo**, enable the
+opt-in fixture and use **API Flow Studio → Architecture demo**. The source includes
+its isolated database schema, installer and end-to-end setup script. See
+[portable architecture/API demo setup](docs/enterprise/ARCHITECTURE_API_DEMO.md).
 
 ```
  Discover PII  ->  Review & Approve  ->  Generate Policy  ->  Provision (mask-copy /

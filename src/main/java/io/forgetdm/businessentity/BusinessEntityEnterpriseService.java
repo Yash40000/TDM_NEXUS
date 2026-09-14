@@ -20,6 +20,7 @@ import io.forgetdm.provision.loader.NativeLoadStrategy;
 import io.forgetdm.config.ForgeProps;
 import io.forgetdm.security.AccessContext;
 import io.forgetdm.security.GovernedReferenceGuard;
+import io.forgetdm.subset.SubsetService;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.jdbc.support.KeyHolder;
@@ -40,6 +41,8 @@ import java.util.stream.Collectors;
 @Service
 public class BusinessEntityEnterpriseService {
     private static final long ARCHITECTURE_SHARED_GENERATION_MAX_LOGICAL_ROWS = 500_000L;
+    private static final Set<String> SOURCE_DEPENDENT_SYNTHETIC_GENERATORS = Set.of(
+            "API", "TEMPLATE", "COPY", "LOOKUP", "CASE", "DATE_AFTER");
     private static final SecureRandom GENERATION_RANDOM = new SecureRandom();
 
     private final JdbcTemplate jdbc;
@@ -74,6 +77,7 @@ public class BusinessEntityEnterpriseService {
                                         String targetPrep,
                                         Integer batchSize,
                                         boolean required,
+                                        boolean confirmInPlaceSubsetDelete,
                                         NativeLoadStrategy strategy,
                                         String requestedLoaderStrategy,
                                         Map<String, String> targetTableMappings,
@@ -210,7 +214,20 @@ public class BusinessEntityEnterpriseService {
                                            String loaderStrategy,
                                            Object validationRules,
                                            String targetType,
-                                           Object outputConfiguration) {
+                                           Object outputConfiguration,
+                                           Boolean confirmInPlaceSubsetDelete) {
+        /** Source-compatible constructor retained for the pre-in-place receiver contract. */
+        public ApplicationTargetRequest(Long datasetId, String systemName, Long targetDataSourceId,
+                                        String targetSchema, Long policyId, String loadAction,
+                                        String targetPrep, Integer batchSize, Boolean required,
+                                        Object targetTableMappings, Object targetColumnMappings,
+                                        String loaderStrategy, Object validationRules,
+                                        String targetType, Object outputConfiguration) {
+            this(datasetId, systemName, targetDataSourceId, targetSchema, policyId, loadAction,
+                    targetPrep, batchSize, required, targetTableMappings, targetColumnMappings,
+                    loaderStrategy, validationRules, targetType, outputConfiguration, false);
+        }
+
         /** Source-compatible constructor for the database-only target contract. */
         public ApplicationTargetRequest(Long datasetId, String systemName, Long targetDataSourceId,
                                         String targetSchema, Long policyId, String loadAction,
@@ -219,7 +236,7 @@ public class BusinessEntityEnterpriseService {
                                         String loaderStrategy, Object validationRules) {
             this(datasetId, systemName, targetDataSourceId, targetSchema, policyId, loadAction,
                     targetPrep, batchSize, required, targetTableMappings, targetColumnMappings,
-                    loaderStrategy, validationRules, "DATABASE", Map.of());
+                    loaderStrategy, validationRules, "DATABASE", Map.of(), false);
         }
 
         public ApplicationTargetRequest(Long datasetId, String systemName, Long targetDataSourceId,
@@ -229,7 +246,7 @@ public class BusinessEntityEnterpriseService {
                                         Object validationRules) {
             this(datasetId, systemName, targetDataSourceId, targetSchema, policyId, loadAction,
                     targetPrep, batchSize, required, targetTableMappings, List.of(), loaderStrategy,
-                    validationRules, "DATABASE", Map.of());
+                    validationRules, "DATABASE", Map.of(), false);
         }
 
         public ApplicationTargetRequest(Long datasetId, String systemName, Long targetDataSourceId,
@@ -237,7 +254,7 @@ public class BusinessEntityEnterpriseService {
                                         String targetPrep, Integer batchSize, Boolean required) {
             this(datasetId, systemName, targetDataSourceId, targetSchema, policyId, loadAction,
                     targetPrep, batchSize, required, Map.of(), List.of(), null, Map.of(),
-                    "DATABASE", Map.of());
+                    "DATABASE", Map.of(), false);
         }
     }
     public record ExecutionPlanRequest(String name, String operationType, String sourceEnvironment,
@@ -311,44 +328,70 @@ public class BusinessEntityEnterpriseService {
                        row_goal AS "rowGoal", status, created_by AS "createdBy", updated_at AS "updatedAt"
                   FROM be_lookalike_profiles WHERE entity_id = ? ORDER BY created_at DESC
                 """, entityId));
-        out.put("governanceRequests", rows("""
+        List<Map<String, Object>> visibleGovernanceRequests = new ArrayList<>(rows("""
                 SELECT id, object_type AS "objectType", object_id AS "objectId", action, requested_by AS "requestedBy",
                        reviewer, status, risk_level AS "riskLevel", signed_by AS "signedBy", signed_at AS "signedAt",
                        created_at AS "createdAt", updated_at AS "updatedAt"
                   FROM be_governance_requests WHERE entity_id = ? ORDER BY created_at DESC
                 """, entityId));
-        out.put("executionPlans", rows("""
+        List<Map<String, Object>> visibleExecutionPlans = new ArrayList<>(rows("""
                 SELECT id, name, operation_type AS "operationType", source_environment AS "sourceEnvironment",
                        target_environment AS "targetEnvironment", mode, status, approved_request_id AS "approvedRequestId",
                        plan_json AS "planJson", validation_json AS "validationJson",
                        loader_strategy_json AS "loaderStrategyJson", created_by AS "createdBy", updated_at AS "updatedAt"
                   FROM be_entity_execution_plans WHERE entity_id = ? ORDER BY created_at DESC
                 """, entityId));
-        out.put("operationalPackages", rows("""
+        // Requirement fulfillments have their own request/group ACL. Entity visibility alone must not reveal
+        // frozen request criteria, approval evidence, output contract, or existence of a private fulfillment.
+        Set<Long> privateRequirementPlanIds = visibleExecutionPlans.stream()
+                .filter(plan -> readJsonObject(plan.get("planJson")).get("requirementContract") instanceof Map<?, ?>)
+                .map(plan -> num(plan.get("id")))
+                .filter(Objects::nonNull)
+                .collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
+        visibleExecutionPlans.removeIf(plan -> privateRequirementPlanIds.contains(num(plan.get("id"))));
+        visibleGovernanceRequests.removeIf(request ->
+                "EXECUTION_PLAN".equalsIgnoreCase(String.valueOf(request.get("objectType")))
+                        && privateRequirementPlanIds.contains(num(request.get("objectId"))));
+        out.put("governanceRequests", List.copyOf(visibleGovernanceRequests));
+        out.put("executionPlans", List.copyOf(visibleExecutionPlans));
+        List<Map<String, Object>> visibleOperationalPackages = new ArrayList<>(rows("""
                 SELECT id, execution_plan_id AS "executionPlanId", package_type AS "packageType", name, status,
                        created_by AS "createdBy", updated_at AS "updatedAt"
                   FROM be_operational_packages WHERE entity_id = ? ORDER BY created_at DESC
                 """, entityId));
-        out.put("packageVersions", rows("""
+        Set<Long> privateRequirementPackageIds = visibleOperationalPackages.stream()
+                .filter(row -> privateRequirementPlanIds.contains(num(row.get("executionPlanId"))))
+                .map(row -> num(row.get("id")))
+                .filter(Objects::nonNull)
+                .collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
+        visibleOperationalPackages.removeIf(row -> privateRequirementPackageIds.contains(num(row.get("id"))));
+        out.put("operationalPackages", List.copyOf(visibleOperationalPackages));
+        List<Map<String, Object>> visiblePackageVersions = new ArrayList<>(rows("""
                 SELECT id, package_id AS "packageId", version_number AS "versionNumber", status,
                        artifact_hash AS "artifactHash", retention_until AS "retentionUntil",
                        created_by AS "createdBy", created_at AS "createdAt"
                   FROM be_operational_package_versions WHERE entity_id = ? ORDER BY created_at DESC
                 """, entityId));
-        out.put("packagePromotions", rows("""
+        visiblePackageVersions.removeIf(row -> privateRequirementPackageIds.contains(num(row.get("packageId"))));
+        out.put("packageVersions", List.copyOf(visiblePackageVersions));
+        List<Map<String, Object>> visiblePackagePromotions = new ArrayList<>(rows("""
                 SELECT id, package_id AS "packageId", version_id AS "versionId",
                        from_environment AS "fromEnvironment", to_environment AS "toEnvironment", status,
                        approved_request_id AS "approvedRequestId", promoted_at AS "promotedAt",
                        requested_by AS "requestedBy", created_at AS "createdAt"
                   FROM be_operational_package_promotions WHERE entity_id = ? ORDER BY created_at DESC
                 """, entityId));
-        out.put("executionRuns", rows("""
+        visiblePackagePromotions.removeIf(row -> privateRequirementPackageIds.contains(num(row.get("packageId"))));
+        out.put("packagePromotions", List.copyOf(visiblePackagePromotions));
+        List<Map<String, Object>> visibleExecutionRuns = new ArrayList<>(rows("""
                 SELECT id, execution_plan_id AS "executionPlanId", engine, engine_run_id AS "engineRunId",
                        engine_status AS "engineStatus", status, launch_result_json AS "launchResultJson",
                        loader_strategy_json AS "loaderStrategyJson", created_by AS "createdBy",
                        created_at AS "createdAt", updated_at AS "updatedAt"
                   FROM be_execution_plan_runs WHERE entity_id = ? ORDER BY created_at DESC
                 """, entityId));
+        visibleExecutionRuns.removeIf(row -> privateRequirementPlanIds.contains(num(row.get("executionPlanId"))));
+        out.put("executionRuns", List.copyOf(visibleExecutionRuns));
         out.put("loaderStrategies", loaderStrategies(detail));
         return out;
     }
@@ -545,7 +588,8 @@ public class BusinessEntityEnterpriseService {
         plan.put("architectureVersionNo", architecture.versionNo());
         plan.put("architectureRoot", architecture.root());
         plan.put("relationships", architecture.relationships());
-        plan.put("fieldRules", resolveFieldActions(architecture.fieldRules(), operation));
+        List<Map<String, Object>> resolvedFieldRules = resolveFieldActions(architecture.fieldRules(), operation);
+        plan.put("fieldRules", resolvedFieldRules);
         plan.put("tablePlans", architecture.tablePlans());
         plan.put("mode", planMode);
         plan.put("template", template);
@@ -569,8 +613,9 @@ public class BusinessEntityEnterpriseService {
         }
         plan.put("members", detail.members().stream().map(this::memberPlan).toList());
         List<Map<String, Object>> applicationSlices = isDataScopeOperation(operation)
-                ? applicationSlicePlans(detail, request == null ? List.of() : request.applicationTargets())
+                ? applicationSlicePlans(detail, request == null ? List.of() : request.applicationTargets(), operation)
                 : List.of();
+        validateInPlaceFieldActions(detail, applicationSlices, resolvedFieldRules);
         plan.put("applicationSlices", applicationSlices);
         plan.put("executionOrder", architecture.executionOrder().isEmpty()
                 ? detail.members().stream().map(BusinessEntityMemberEntity::getLogicalRole).toList()
@@ -617,8 +662,114 @@ public class BusinessEntityEnterpriseService {
         return getExecutionPlan(id);
     }
 
+    /**
+     * Attach an immutable, already maker-checker-approved Requirement Studio contract to a newly
+     * built plan. This internal service boundary is deliberately not exposed as a controller route:
+     * callers cannot manufacture approval evidence in an HTTP payload. The exact compiled filter,
+     * per-table criteria, count, output routes, entity version, and fingerprints become part of
+     * plan_json and therefore cannot be replaced at launch.
+     */
+    public Map<String, Object> attachApprovedRequirementContract(
+            Long planId, Map<String, Object> contract,
+            ProvisioningService.ApprovalEvidence approvalEvidence) {
+        if (contract == null || contract.isEmpty()) throw ApiException.bad("Requirement contract is required");
+        if (approvalEvidence == null) throw ApiException.bad("Requirement approval evidence is required");
+        Map<String, Object> stored = getExecutionPlan(planId);
+        String operation = canonicalOperation(String.valueOf(stored.get("operationType")));
+        if (!Set.of("SUBSET_MASK", "SYNTHETIC").contains(operation)) {
+            throw ApiException.conflict("Requirement fulfillment must use governed SUBSET_MASK or SYNTHETIC execution");
+        }
+        String status = upperDefault(String.valueOf(stored.get("status")), "");
+        if (!Set.of("READY_FOR_APPROVAL", "APPROVED").contains(status)) {
+            throw ApiException.conflict("Requirement contract can only be attached before execution launch");
+        }
+        Map<String, Object> plan = new LinkedHashMap<>(readJsonObject(stored.get("planJson")));
+        if (!operation.equals(canonicalOperation(mapText(contract, "operationType")))) {
+            throw ApiException.bad("Requirement contract operation must match the frozen execution plan");
+        }
+        if ("SYNTHETIC".equals(operation) && (blank(mapText(contract, "compiledFilter")) != null
+                || !asMapList(contract.get("tableCriteria")).isEmpty())) {
+            throw ApiException.bad("Generation cannot silently ignore approved extraction criteria");
+        }
+        Long contractEntityId = num(contract.get("entityId"));
+        if (!Objects.equals(contractEntityId, num(stored.get("entityId")))) {
+            throw ApiException.conflict("Requirement contract entity does not match the execution plan");
+        }
+        Long rootRows = num(contract.get("rootRecordCount"));
+        if (rootRows == null || rootRows < 1 || rootRows > SubsetService.MAX_DRIVER_ROWS) {
+            throw ApiException.bad("Requirement root-record count is outside the governed subset limit");
+        }
+        if (!Objects.equals(num(plan.get("maxRows")), rootRows)) {
+            throw ApiException.conflict("Requirement root-record count does not match the frozen execution plan");
+        }
+        String contractFingerprint = required(mapText(contract, "contractFingerprint"),
+                "Requirement contract fingerprint");
+        plan.put("requirementContract", new LinkedHashMap<>(contract));
+        plan.put("requestFilter", blank(mapText(contract, "compiledFilter")));
+        plan.put("requestTableCriteria", contract.getOrDefault("tableCriteria", List.of()));
+        plan.put("requirementContractFingerprint", contractFingerprint);
+        plan.put("approvalEvidence", Map.of(
+                "source", approvalEvidence.source(),
+                "reference", approvalEvidence.reference(),
+                "approvedBy", approvalEvidence.approvedBy(),
+                "basis", approvalEvidence.basis()));
+
+        Map<String, Object> validation = new LinkedHashMap<>(readJsonObject(stored.get("validationJson")));
+        if (!Boolean.TRUE.equals(validation.get("ready"))) {
+            throw ApiException.conflict("Execution plan preflight is not ready; resolve its validation errors before fulfillment");
+        }
+        validation.put("requiresApproval", false);
+        validation.put("requirementApprovalAccepted", true);
+        validation.put("requirementContractFingerprint", contractFingerprint);
+        validation.put("approvalSource", approvalEvidence.source());
+        validation.put("approvalReference", approvalEvidence.reference());
+        validation.put("approvedBy", approvalEvidence.approvedBy());
+        jdbc.update("""
+                UPDATE be_entity_execution_plans
+                   SET status='APPROVED', plan_json=?, validation_json=?, updated_at=?
+                 WHERE id=? AND status IN ('READY_FOR_APPROVAL','APPROVED')
+                """, writeJson(plan), writeJson(validation), ts(Instant.now()), planId);
+        audit.record(currentUsername(), "BUSINESS_ENTITY_REQUIREMENT_CONTRACT_ATTACHED", "GOVERNANCE",
+                "business-entity-execution-plan", String.valueOf(planId), String.valueOf(stored.get("name")),
+                "SUCCESS", "Attached approved Requirement Studio contract",
+                auditMetadata("contractFingerprint", contractFingerprint,
+                        "approvalSource", approvalEvidence.source(),
+                        "approvalReference", approvalEvidence.reference(),
+                        "approvedBy", approvalEvidence.approvedBy()));
+        return getExecutionPlan(planId);
+    }
+
     public Map<String, Object> launchExecutionPlan(Long planId, LaunchRequest request) {
+        return launchExecutionPlanInternal(planId, request, false);
+    }
+
+    /** Internal, unforgeable bridge used only after RequirementFulfillmentService enforces object ownership. */
+    public Map<String, Object> launchApprovedRequirementPlan(Long planId, String contractFingerprint) {
+        Map<String, Object> stored = getExecutionPlan(planId);
+        Map<String, Object> frozen = readJsonObject(stored.get("planJson"));
+        if (!(frozen.get("requirementContract") instanceof Map<?, ?>)) {
+            throw ApiException.conflict("Execution plan is not an approved Requirement Studio fulfillment");
+        }
+        String expected = required(mapText(frozen, "requirementContractFingerprint"),
+                "Requirement contract fingerprint");
+        if (!sameText(expected, required(contractFingerprint, "Requirement contract fingerprint"))) {
+            throw ApiException.conflict("Requirement fulfillment contract fingerprint does not match the execution plan");
+        }
+        return launchExecutionPlanInternal(planId, null, true);
+    }
+
+    private Map<String, Object> launchExecutionPlanInternal(Long planId, LaunchRequest request,
+                                                            boolean trustedRequirementLaunch) {
         Map<String, Object> plan = getExecutionPlan(planId);
+        Map<String, Object> frozenPlan = readJsonObject(plan.get("planJson"));
+        boolean requirementPlan = frozenPlan.get("requirementContract") instanceof Map<?, ?>;
+        if (requirementPlan && !trustedRequirementLaunch) {
+            throw ApiException.forbidden("Requirement Studio execution plans can only be launched from their "
+                    + "owned fulfillment after its immutable contract is revalidated");
+        }
+        if (trustedRequirementLaunch && request != null) {
+            throw ApiException.conflict("Approved requirement launches do not accept runtime overrides");
+        }
         if (executionPlanIsTemplate(plan)) {
             throw ApiException.conflict("Saved job templates cannot be launched. Load the saved job and build a new execution plan first.");
         }
@@ -837,11 +988,14 @@ public class BusinessEntityEnterpriseService {
     }
 
     public Map<String, Object> executionPlan(Long planId) {
-        return getExecutionPlan(planId);
+        Map<String, Object> plan = getExecutionPlan(planId);
+        rejectGenericRequirementPlanAccess(plan);
+        return plan;
     }
 
     public Map<String, Object> executionLogs(Long planId, BusinessEntityExecutionLogService.Filter filter) {
         Map<String, Object> plan = getExecutionPlan(planId); // authorization must precede every log query
+        rejectGenericRequirementPlanAccess(plan);
         Map<String, Object> out = executionLogs == null
                 ? new LinkedHashMap<>()
                 : new LinkedHashMap<>(executionLogs.list(planId, filter));
@@ -869,14 +1023,31 @@ public class BusinessEntityEnterpriseService {
     }
 
     public Map<String, Object> executionArtifacts(Long planId) {
-        getExecutionPlan(planId); // authorize the plan/entity before reading artifact metadata
+        Map<String, Object> plan = getExecutionPlan(planId); // authorize the plan/entity before reading artifact metadata
+        rejectGenericRequirementPlanAccess(plan);
         BusinessEntityExecutionOutputService outputs = executionOutputService;
         if (outputs == null) throw ApiException.conflict("Entity Architecture output receivers are unavailable");
         return outputs.list(planId);
     }
 
     public BusinessEntityExecutionOutputService.Download downloadExecutionArtifact(Long planId, Long artifactId) {
-        getExecutionPlan(planId); // an opaque artifact id must never bypass plan/entity tenancy
+        Map<String, Object> plan = getExecutionPlan(planId); // an opaque artifact id must never bypass plan/entity tenancy
+        rejectGenericRequirementPlanAccess(plan);
+        BusinessEntityExecutionOutputService outputs = executionOutputService;
+        if (outputs == null) throw ApiException.conflict("Entity Architecture output receivers are unavailable");
+        return outputs.download(planId, artifactId);
+    }
+
+    public Map<String, Object> requirementExecutionArtifacts(Long planId, String contractFingerprint) {
+        requireRequirementPlan(planId, contractFingerprint);
+        BusinessEntityExecutionOutputService outputs = executionOutputService;
+        if (outputs == null) throw ApiException.conflict("Entity Architecture output receivers are unavailable");
+        return outputs.list(planId);
+    }
+
+    public BusinessEntityExecutionOutputService.Download downloadRequirementExecutionArtifact(
+            Long planId, Long artifactId, String contractFingerprint) {
+        requireRequirementPlan(planId, contractFingerprint);
         BusinessEntityExecutionOutputService outputs = executionOutputService;
         if (outputs == null) throw ApiException.conflict("Entity Architecture output receivers are unavailable");
         return outputs.download(planId, artifactId);
@@ -884,6 +1055,15 @@ public class BusinessEntityEnterpriseService {
 
     public Map<String, Object> executionStatus(Long planId) {
         Map<String, Object> plan = getExecutionPlan(planId);
+        rejectGenericRequirementPlanAccess(plan);
+        return executionStatusInternal(planId, plan);
+    }
+
+    public Map<String, Object> requirementExecutionStatus(Long planId, String contractFingerprint) {
+        return executionStatusInternal(planId, requireRequirementPlan(planId, contractFingerprint));
+    }
+
+    private Map<String, Object> executionStatusInternal(Long planId, Map<String, Object> plan) {
         Map<String, Object> frozenPlan = readJsonObject(plan.get("planJson"));
         List<Map<String, Object>> evidence = rows("""
                 SELECT id, engine, engine_run_id AS "engineRunId", engine_status AS "engineStatus",
@@ -1586,6 +1766,7 @@ public class BusinessEntityEnterpriseService {
         Long planId = request == null ? null : request.executionPlanId();
         if (planId == null) throw ApiException.bad("executionPlanId is required");
         Map<String, Object> plan = getExecutionPlan(planId);
+        rejectGenericRequirementPlanAccess(plan);
         if (!Objects.equals(num(plan.get("entityId")), entityId)) {
             throw ApiException.bad("Execution plan does not belong to this Business Entity.");
         }
@@ -1758,9 +1939,10 @@ public class BusinessEntityEnterpriseService {
     }
 
     private Map<String, Object> launchDataScopePlan(BusinessEntityService.BusinessEntityDetail detail,
-                                                    Map<String, Object> plan,
-                                                    LaunchRequest request) {
-        List<DataScopeFanOutSlice> slices = dataScopeFanOutPlan(detail, request, true);
+                                                     Map<String, Object> plan,
+                                                     LaunchRequest request) {
+        List<DataScopeFanOutSlice> slices = dataScopeFanOutPlan(
+                detail, request, true, canonicalOperation(String.valueOf(plan.get("operationType"))));
         authorizeDataScopeSlices(slices, request);
         List<Long> mainframeDatasetIds = attachedDatasetIds(detail).stream()
                 .filter(id -> {
@@ -1880,15 +2062,32 @@ public class BusinessEntityEnterpriseService {
         DataSetDefinitionEntity def = slice.dataset();
         DataSourceEntity target = slice.target();
         NativeLoadStrategy strategy = slice.strategy();
+        Map<String, Object> frozenPlan = readJsonObject(plan.get("planJson"));
+        boolean requirementFulfillment = frozenPlan.get("requirementContract") instanceof Map<?, ?>;
+        boolean requirementRootSlice = requirementFulfillment
+                && sliceContainsArchitectureRoot(slice, frozenPlan.get("architectureRoot"));
         Map<String, Object> spec = new LinkedHashMap<>();
         spec.put("driverTable", blankToDefault(def.getDriverTable(), detail.entity().getRootTable()));
-        spec.put("filter", blankToDefault(request == null ? null : request.filter(), def.getDriverFilter()));
+        String requestFilter = request == null ? null : request.filter();
+        spec.put("filter", requirementFulfillment
+                ? andFilters(def.getDriverFilter(), requirementRootSlice ? requestFilter : null)
+                : blankToDefault(requestFilter, def.getDriverFilter()));
         spec.put("maxDriverRows", request == null || request.maxRows() == null ? 0 : Math.max(0, request.maxRows()));
+        if (requirementRootSlice) spec.put("requireExactRootRows", true);
+        if (requirementFulfillment) spec.put("requireCompleteTraversal", true);
+        spec.put("requirementRootSlice", requirementRootSlice);
         spec.put("sourceSchema", def.getSchemaName());
         spec.put("targetSchema", slice.targetSchema());
         spec.put("maskingSeed", blankToDefault(request == null ? null : request.maskingSeed(),
                 request == null || request.seed() == null ? null : String.valueOf(request.seed())));
         spec.put("loadAction", slice.loadAction());
+        if ("IN_PLACE".equals(slice.loadAction())) {
+            if (!slice.confirmInPlaceSubsetDelete()) {
+                throw ApiException.conflict("The approved in-place route is missing its explicit destructive "
+                        + "subset confirmation. Build and approve a new execution plan.");
+            }
+            spec.put("confirmInPlaceSubsetDelete", true);
+        }
         String dataScopePrep = slice.targetPrep();
         if ("TRUNCATE_CASCADE".equals(dataScopePrep)) dataScopePrep = "TRUNCATE";
         spec.put("targetPrep", dataScopePrep);
@@ -1903,7 +2102,6 @@ public class BusinessEntityEnterpriseService {
         spec.put("applicationSliceCount", sliceCount);
         spec.put("required", slice.required());
         spec.put("applicationSliceMembers", slice.members().stream().map(this::memberPlan).toList());
-        Map<String, Object> frozenPlan = readJsonObject(plan.get("planJson"));
         String operationType = canonicalOperation(String.valueOf(plan.get("operationType")));
         spec.put("operationType", operationType);
         spec.put("provisioningMode", frozenPlan.getOrDefault("provisioningMode", provisioningMode(operationType)));
@@ -1914,7 +2112,18 @@ public class BusinessEntityEnterpriseService {
         spec.put("relationships", frozenPlan.getOrDefault("relationships", List.of()));
         spec.put("fieldRules", rulesForSlice(frozenPlan.get("fieldRules"), slice));
         spec.put("tablePlans", rulesForSlice(frozenPlan.get("tablePlans"), slice));
-        spec.put("tableCriteria", compiledTableCriteria(slice));
+        List<Map<String, Object>> tableCriteria = new ArrayList<>(compiledTableCriteria(slice));
+        if (requirementFulfillment) {
+            for (Map<String, Object> criterion : asMapList(frozenPlan.get("requestTableCriteria"))) {
+                Long datasetId = num(criterion.get("datasetId"));
+                if (datasetId != null && !Objects.equals(datasetId, def.getId())) continue;
+                Map<String, Object> approvedCriterion = new LinkedHashMap<>(criterion);
+                // This origin comes from the frozen approved contract, not a caller-supplied label.
+                approvedCriterion.put("source", "APPROVED_REQUIREMENT");
+                tableCriteria.add(approvedCriterion);
+            }
+        }
+        spec.put("tableCriteria", mergeTableCriteria(tableCriteria));
         spec.put("targetTableMappings", slice.targetTableMappings());
         spec.put("targetColumnMappings", slice.targetColumnMappings());
         spec.put("validationRules", slice.validationRules());
@@ -1926,6 +2135,10 @@ public class BusinessEntityEnterpriseService {
         spec.put("loaderStrategy", resolvedLoaderStrategy(slice.requestedLoaderStrategy(), strategy));
         spec.put("effectiveLoaderStrategy", resolvedLoaderStrategy(slice.requestedLoaderStrategy(), strategy));
         spec.put("nativeLoader", loaders.asMap(strategy));
+        if (!"DATABASE".equals(slice.targetType())) {
+            spec.put("outputTargetType", slice.targetType());
+            spec.put("outputConfiguration", slice.outputConfiguration());
+        }
 
         ProvisionJobEntity job = new ProvisionJobEntity();
         String suffix = sliceCount > 1 ? " / " + slice.label() + " (" + sliceNo + "/" + sliceCount + ")" : "";
@@ -1940,7 +2153,11 @@ public class BusinessEntityEnterpriseService {
         job.setDatasetId(def.getId());
         job.setSpecJson(writeJson(spec));
 
-        ProvisionJobEntity submitted = provisioning.submit(job);
+        ProvisioningService.ApprovalEvidence frozenApproval = requirementFulfillment
+                ? approvalEvidence(frozenPlan.get("approvalEvidence")) : null;
+        ProvisionJobEntity submitted = frozenApproval == null
+                ? provisioning.submit(job)
+                : provisioning.submitWithApprovalEvidence(job, frozenApproval);
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("engine", engineName);
         result.put("runId", submitted.getId());
@@ -1953,7 +2170,8 @@ public class BusinessEntityEnterpriseService {
         result.put("slice", slicePlan(slice));
         result.put("sourceDataSourceId", def.getDataSourceId());
         result.put("targetDataSourceId", slice.targetDataSourceId());
-        result.put("targetDataSourceName", target.getName());
+        result.put("targetDataSourceName", target == null ? slice.targetType() + " artifact" : target.getName());
+        result.put("targetType", slice.targetType());
         result.put("loaderStrategy", loaders.asMap(strategy));
         recordExecutionRun(detail.entity().getId(), num(plan.get("id")), "DATASCOPE",
                 submitted.getId() == null ? null : String.valueOf(submitted.getId()), submitted.getStatus(),
@@ -2645,7 +2863,8 @@ public class BusinessEntityEnterpriseService {
 
     private List<DataScopeFanOutSlice> dataScopeFanOutPlan(BusinessEntityService.BusinessEntityDetail detail,
                                                            LaunchRequest request,
-                                                           boolean requireTarget) {
+                                                           boolean requireTarget,
+                                                           String operation) {
         Map<Long, List<BusinessEntityMemberEntity>> byDataset = new LinkedHashMap<>();
         Long primaryDatasetId = detail.entity().getPrimaryDatasetId();
         for (BusinessEntityMemberEntity member : detail.members()) {
@@ -2681,20 +2900,23 @@ public class BusinessEntityEnterpriseService {
             ApplicationTargetRequest route = findApplicationTarget(requestedTargets, datasetId, label);
             BusinessEntityExecutionOutputService.ValidatedTarget targetContract = validatedTargetContract(route);
             String targetType = targetContract.targetType();
+            String requestedLoadAction = upperDefault(
+                    route == null ? (request == null ? null : request.loadAction()) : route.loadAction(), "REPLACE");
+            if ("IN_PLACE".equals(requestedLoadAction) && !"DATABASE".equals(targetType)) {
+                throw ApiException.bad("In-place masking requires a DATABASE receiver for application '" + label + "'.");
+            }
             if (!"DATABASE".equals(targetType)) {
-                if (requireTarget) {
-                    throw ApiException.bad("DataScope subset/mask operations do not yet support " + targetType + " output. "
-                            + "Choose DATABASE, or use Synthetic generation for file/API output.");
-                }
                 NativeLoadStrategy strategy = loaders.strategyFor(null);
                 slices.add(new DataScopeFanOutSlice(
                         "dataset-" + datasetId + "-output-" + targetType.toLowerCase(Locale.ROOT),
                         label, def, null, null, null,
                         firstNonNull(route == null ? null : route.policyId(), def.getPolicyId()),
                         "INSERT", "NONE",
-                        route == null ? null : route.batchSize(),
-                        route == null || !Boolean.FALSE.equals(route.required()), strategy,
-                        route == null ? null : blank(route.loaderStrategy()),
+                         route == null ? null : route.batchSize(),
+                         route == null || !Boolean.FALSE.equals(route.required()),
+                         false,
+                         strategy,
+                         route == null ? null : blank(route.loaderStrategy()),
                         normalizeTargetTableMappings(route == null ? null : route.targetTableMappings()),
                         normalizeTargetColumnMappings(route == null ? null : route.targetColumnMappings()),
                         normalizeValidationRules(route == null ? null : route.validationRules()),
@@ -2706,6 +2928,10 @@ public class BusinessEntityEnterpriseService {
                     firstNonNull(legacyTargetId, def.getTargetDataSourceId()));
             boolean required = route == null || !Boolean.FALSE.equals(route.required());
             if (targetId == null) {
+                if ("IN_PLACE".equals(requestedLoadAction)) {
+                    throw ApiException.bad("In-place masking requires application '" + label
+                            + "' to select its source data source as the target.");
+                }
                 if (!requireTarget) {
                     NativeLoadStrategy strategy = loaders.strategyFor(null);
                     slices.add(new DataScopeFanOutSlice(
@@ -2720,6 +2946,7 @@ public class BusinessEntityEnterpriseService {
                             upperDefault(route == null ? null : route.targetPrep(), "DELETE"),
                              route == null ? null : route.batchSize(),
                              required,
+                             false,
                              strategy,
                              route == null ? null : blank(route.loaderStrategy()),
                              normalizeTargetTableMappings(route == null ? null : route.targetTableMappings()),
@@ -2732,11 +2959,31 @@ public class BusinessEntityEnterpriseService {
                 if (!required) continue;
                 throw ApiException.bad("Choose a target data source, or configure target DB on DataScope blueprint '" + def.getName() + "'.");
             }
+            String targetSchema = route == null
+                    ? blankToDefault(request == null ? null : request.targetSchema(), def.getTargetSchemaName())
+                    : blankToDefault(route.targetSchema(), def.getTargetSchemaName());
+            String loadAction = requestedLoadAction;
+            String targetPrep = upperDefault(
+                    route == null ? (request == null ? null : request.targetPrep()) : route.targetPrep(), "DELETE");
+            Map<String, String> targetTableMappings = normalizeTargetTableMappings(
+                    route == null ? null : route.targetTableMappings());
+            boolean confirmInPlaceSubsetDelete = route != null
+                    && Boolean.TRUE.equals(route.confirmInPlaceSubsetDelete());
+            boolean inPlace = "IN_PLACE".equals(loadAction);
+            if (inPlace) {
+                validateInPlaceApplicationRoute(operation, label, def, targetId, targetSchema, targetPrep,
+                        targetTableMappings, confirmInPlaceSubsetDelete);
+            }
+
             DataSourceEntity target = dataSources.findById(targetId)
                     .orElseThrow(() -> ApiException.notFound("Target data source " + targetId + " not found"));
             references.dataSource(targetId);
             String targetRole = safe(target.getRole()).toUpperCase(Locale.ROOT);
-            if (!Set.of("TARGET", "BOTH").contains(targetRole)) {
+            if (inPlace && !"BOTH".equals(targetRole)) {
+                throw ApiException.bad("In-place masking reads and writes data source '" + target.getName()
+                        + "', so its role must be BOTH (current role=" + targetRole + ").");
+            }
+            if (!inPlace && !Set.of("TARGET", "BOTH").contains(targetRole)) {
                 throw ApiException.bad("Data source '" + target.getName() + "' is not target-capable. Change its role to TARGET or BOTH.");
              }
              NativeLoadStrategy strategy = loaders.strategyFor(target);
@@ -2750,22 +2997,21 @@ public class BusinessEntityEnterpriseService {
                     def,
                     targetId,
                     target,
-                    route == null ? blankToDefault(request == null ? null : request.targetSchema(), def.getTargetSchemaName())
-                            : blankToDefault(route.targetSchema(), def.getTargetSchemaName()),
+                    targetSchema,
                     firstNonNull(route == null ? null : route.policyId(),
                             firstNonNull(request == null ? null : request.policyId(), def.getPolicyId())),
-                    upperDefault(route == null ? (request == null ? null : request.loadAction()) : route.loadAction(), "REPLACE"),
-                    upperDefault(route == null ? (request == null ? null : request.targetPrep()) : route.targetPrep(), "DELETE"),
+                    loadAction,
+                    targetPrep,
                      route == null ? null : route.batchSize(),
                      required,
+                     confirmInPlaceSubsetDelete,
                      strategy,
                      route == null ? null : blank(route.loaderStrategy()),
-                     normalizeTargetTableMappings(route == null ? null : route.targetTableMappings()),
-                     validatedTargetColumnMappings(def, targetId,
-                             route == null ? blankToDefault(request == null ? null : request.targetSchema(), def.getTargetSchemaName())
-                                     : blankToDefault(route.targetSchema(), def.getTargetSchemaName()),
-                             normalizeTargetTableMappings(route == null ? null : route.targetTableMappings()),
-                             entry.getValue(), route == null ? null : route.targetColumnMappings()),
+                     targetTableMappings,
+                     inPlace
+                             ? normalizeTargetColumnMappings(route == null ? null : route.targetColumnMappings())
+                             : validatedTargetColumnMappings(def, targetId, targetSchema, targetTableMappings,
+                                     entry.getValue(), route == null ? null : route.targetColumnMappings()),
                      normalizeValidationRules(route == null ? null : route.validationRules()),
                      "DATABASE", Map.of(),
                      List.copyOf(entry.getValue())));
@@ -2773,12 +3019,94 @@ public class BusinessEntityEnterpriseService {
         return slices;
     }
 
+    private void validateInPlaceApplicationRoute(String operation,
+                                                 String label,
+                                                 DataSetDefinitionEntity source,
+                                                 Long targetDataSourceId,
+                                                 String targetSchema,
+                                                 String targetPrep,
+                                                 Map<String, String> targetTableMappings,
+                                                 boolean confirmInPlaceSubsetDelete) {
+        if (!"SUBSET_MASK".equals(canonicalOperation(operation))) {
+            throw ApiException.bad("In-place masking is supported only for the Subset and mask operation; "
+                    + "application '" + label + "' uses " + canonicalOperation(operation) + ".");
+        }
+        if (!Objects.equals(source.getDataSourceId(), targetDataSourceId)) {
+            throw ApiException.bad("In-place masking requires application '" + label
+                    + "' to use the same data source connection for source and target.");
+        }
+        String sourceSchema = blank(source.getSchemaName());
+        if (sourceSchema == null || blank(targetSchema) == null || !sameText(sourceSchema, targetSchema)) {
+            throw ApiException.bad("In-place masking requires application '" + label
+                    + "' to use the same source and target schema (source=" + safe(sourceSchema)
+                    + ", target=" + safe(targetSchema) + ").");
+        }
+        if (!"NONE".equals(upperDefault(targetPrep, "DELETE"))) {
+            throw ApiException.bad("In-place masking must use target preparation NONE for application '"
+                    + label + "'. Truncate/delete preparation is not allowed on the source schema.");
+        }
+        List<String> renamedTables = targetTableMappings.entrySet().stream()
+                .filter(entry -> !sameText(entry.getKey(), entry.getValue()))
+                .map(entry -> entry.getKey() + " -> " + entry.getValue())
+                .toList();
+        if (!renamedTables.isEmpty()) {
+            throw ApiException.bad("In-place masking cannot rename or redirect physical tables for application '"
+                    + label + "'. Use identity table mappings only: " + String.join(", ", renamedTables) + ".");
+        }
+        if (!confirmInPlaceSubsetDelete) {
+            throw ApiException.bad("Confirm the destructive in-place subset action for application '" + label
+                    + "'. Entity Architecture applies a record limit/criteria and will permanently delete "
+                    + "non-matching rows before masking the selected source rows.");
+        }
+    }
+
+    private void validateInPlaceFieldActions(BusinessEntityService.BusinessEntityDetail detail,
+                                             List<Map<String, Object>> applicationSlices,
+                                             List<Map<String, Object>> fieldRules) {
+        Set<Long> inPlaceDatasets = applicationSlices.stream()
+                .filter(slice -> "IN_PLACE".equalsIgnoreCase(mapText(slice, "loadAction")))
+                .map(slice -> num(slice.get("datasetId")))
+                .filter(Objects::nonNull)
+                .collect(Collectors.toCollection(LinkedHashSet::new));
+        if (inPlaceDatasets.isEmpty() || fieldRules == null || fieldRules.isEmpty()) return;
+
+        Long primaryDatasetId = detail.entity().getPrimaryDatasetId();
+        Set<String> inPlaceTables = new LinkedHashSet<>();
+        Set<String> inPlaceApplications = new LinkedHashSet<>();
+        for (BusinessEntityMemberEntity member : detail.members()) {
+            Long datasetId = firstNonNull(member.getDatasetId(), primaryDatasetId);
+            if (!inPlaceDatasets.contains(datasetId)) continue;
+            String table = blank(member.getTableName());
+            if (table != null) inPlaceTables.add(table.toLowerCase(Locale.ROOT));
+            String applicationId = blank(member.getApplicationId());
+            if (applicationId != null) inPlaceApplications.add(applicationId.toLowerCase(Locale.ROOT));
+        }
+
+        List<String> generatedFields = fieldRules.stream()
+                .filter(rule -> "GENERATE".equalsIgnoreCase(mapText(rule, "executionAction")))
+                .filter(rule -> {
+                    String table = blank(mapText(rule, "table"));
+                    if (table == null || !inPlaceTables.contains(table.toLowerCase(Locale.ROOT))) return false;
+                    String sliceId = blank(mapText(rule, "sliceId"));
+                    return sliceId == null || inPlaceApplications.isEmpty()
+                            || inPlaceApplications.contains(sliceId.toLowerCase(Locale.ROOT));
+                })
+                .map(rule -> safe(mapText(rule, "table")) + "." + safe(mapText(rule, "column")))
+                .toList();
+        if (!generatedFields.isEmpty()) {
+            throw ApiException.bad("In-place masking cannot execute GENERATE field actions because it updates "
+                    + "existing source rows only. Change these fields to MASK, LOOKUP, SUPPRESS, or PASSTHROUGH, "
+                    + "or choose a separate target: " + String.join(", ", generatedFields) + ".");
+        }
+    }
+
     private List<Map<String, Object>> applicationSlicePlans(BusinessEntityService.BusinessEntityDetail detail,
-                                                             List<ApplicationTargetRequest> applicationTargets) {
+                                                             List<ApplicationTargetRequest> applicationTargets,
+                                                             String operation) {
         List<Map<String, Object>> out = new ArrayList<>();
         LaunchRequest planRequest = new LaunchRequest(null, null, null, null, null, null,
                 null, null, null, null, null, null, applicationTargets);
-        out.addAll(dataScopeFanOutPlan(detail, planRequest, false).stream().map(this::slicePlan).toList());
+        out.addAll(dataScopeFanOutPlan(detail, planRequest, false, operation).stream().map(this::slicePlan).toList());
         for (Long datasetId : attachedDatasetIds(detail)) {
             List<DataScopeMainframeAssetEntity> rows = mainframeAssets.enabled(datasetId);
             if (rows == null) continue;
@@ -2859,7 +3187,7 @@ public class BusinessEntityEnterpriseService {
         for (DataScopeFanOutSlice slice : slices) {
             DataSetDefinitionEntity dataset = slice.dataset();
             references.dataSource(dataset.getDataSourceId());
-            references.dataSource(slice.targetDataSourceId());
+            if (slice.targetDataSourceId() != null) references.dataSource(slice.targetDataSourceId());
             references.policy(slice.policyId());
         }
     }
@@ -2897,6 +3225,7 @@ public class BusinessEntityEnterpriseService {
         row.put("targetPrep", slice.targetPrep());
         row.put("batchSize", slice.batchSize());
         row.put("required", slice.required());
+        row.put("confirmInPlaceSubsetDelete", slice.confirmInPlaceSubsetDelete());
         row.put("requestedLoaderStrategy", blankToDefault(slice.requestedLoaderStrategy(), "AUTO"));
         row.put("effectiveLoaderStrategy", resolvedLoaderStrategy(slice.requestedLoaderStrategy(), slice.strategy()));
         row.put("targetTableMappings", slice.targetTableMappings());
@@ -3113,6 +3442,80 @@ public class BusinessEntityEnterpriseService {
         return List.copyOf(out);
     }
 
+    private static boolean sliceContainsArchitectureRoot(DataScopeFanOutSlice slice, Object rawRoot) {
+        if (!(rawRoot instanceof Map<?, ?> root)) return false;
+        String rootSlice = root.get("sliceId") == null ? null : blank(String.valueOf(root.get("sliceId")));
+        String rootTable = root.get("table") == null ? null : blank(String.valueOf(root.get("table")));
+        if (rootSlice == null || rootTable == null) return false;
+        return slice.members().stream().anyMatch(member -> member.getApplicationId() != null
+                && member.getApplicationId().equalsIgnoreCase(rootSlice)
+                && member.getTableName() != null && member.getTableName().equalsIgnoreCase(rootTable));
+    }
+
+    /** AND-merge independently validated Entity Architecture and requester criteria per table. */
+    private static List<Map<String, Object>> mergeTableCriteria(List<Map<String, Object>> criteria) {
+        Map<String, Map<String, Object>> merged = new LinkedHashMap<>();
+        Map<String, Set<String>> origins = new LinkedHashMap<>();
+        for (Map<String, Object> criterion : criteria == null ? List.<Map<String, Object>>of() : criteria) {
+            String table = blank(mapText(criterion, "table"));
+            String filter = blank(mapText(criterion, "filter"));
+            if (table == null || filter == null) continue;
+            // This method is invoked for one already dataset-filtered application slice. Keying only by
+            // table ensures the pinned Architecture filter and approved requester overlay are ANDed rather
+            // than emitted as two competing directives with different metadata decoration.
+            String key = table.toLowerCase(Locale.ROOT);
+            Map<String, Object> row = merged.computeIfAbsent(key, ignored -> {
+                Map<String, Object> value = new LinkedHashMap<>();
+                value.put("table", table);
+                return value;
+            });
+            // The architecture row often arrives first without application/dataset decoration.
+            // Keep later contract metadata without replacing the first table name or its filter.
+            criterion.forEach((field, value) -> {
+                if (!Set.of("table", "filter", "source").contains(field) && value != null) row.putIfAbsent(field, value);
+            });
+            Set<String> sources = origins.computeIfAbsent(key, ignored -> new LinkedHashSet<>());
+            String source = blank(mapText(criterion, "source"));
+            if ("ENTITY_ARCHITECTURE_AND_APPROVED_REQUIREMENT".equals(source)) {
+                sources.add("ENTITY_ARCHITECTURE_VALIDATED");
+                sources.add("APPROVED_REQUIREMENT");
+            } else if (source != null) sources.add(source);
+            row.put("filter", andFilters(mapText(row, "filter"), filter));
+        }
+        merged.forEach((key, row) -> {
+            Set<String> sources = origins.get(key);
+            if (sources.equals(Set.of("ENTITY_ARCHITECTURE_VALIDATED", "APPROVED_REQUIREMENT"))) {
+                row.put("source", "ENTITY_ARCHITECTURE_AND_APPROVED_REQUIREMENT");
+            } else if (sources.size() == 1) {
+                row.put("source", sources.iterator().next());
+            } else if (!sources.isEmpty()) {
+                row.put("source", "MULTIPLE_CRITERIA_SOURCES");
+                row.put("sources", List.copyOf(sources));
+            }
+        });
+        return List.copyOf(merged.values());
+    }
+
+    private static String andFilters(String left, String right) {
+        String first = blank(left);
+        String second = blank(right);
+        if (first == null) return second;
+        if (second == null) return first;
+        if (sameText(first, second)) return first;
+        return "(" + first + ") AND (" + second + ")";
+    }
+
+    private static ProvisioningService.ApprovalEvidence approvalEvidence(Object raw) {
+        if (!(raw instanceof Map<?, ?> map)) return null;
+        Object source = map.get("source");
+        Object reference = map.get("reference");
+        Object approvedBy = map.get("approvedBy");
+        Object basis = map.get("basis");
+        if (source == null || reference == null || approvedBy == null || basis == null) return null;
+        return new ProvisioningService.ApprovalEvidence(
+                String.valueOf(source), String.valueOf(reference), String.valueOf(approvedBy), String.valueOf(basis));
+    }
+
     private Map<String, Object> fanOutLoaderEvidence(List<DataScopeFanOutSlice> slices,
                                                      List<Map<String, Object>> childRuns) {
         Map<String, Object> evidence = new LinkedHashMap<>();
@@ -3237,12 +3640,20 @@ public class BusinessEntityEnterpriseService {
                 long nonDatabase = applicationSlices.stream().filter(slice ->
                         !"DATABASE".equalsIgnoreCase(blankToDefault(mapText(slice, "targetType"), "DATABASE"))
                                 && !"MAINFRAME".equals(slice.get("engine"))).count();
-                boolean outputSupported = nonDatabase == 0 || "SYNTHETIC".equals(canonicalOperation(operation));
+                long unsupportedDataScopeOutputs = applicationSlices.stream().filter(slice -> {
+                    String type = upperDefault(mapText(slice, "targetType"), "DATABASE");
+                    return !Set.of("DATABASE", "MAINFRAME", "XLSX", "CSV", "JSON", "SQL_SCRIPT").contains(type);
+                }).count();
+                String canonical = canonicalOperation(operation);
+                boolean outputSupported = nonDatabase == 0 || "SYNTHETIC".equals(canonical)
+                        || ("SUBSET_MASK".equals(canonical) && unsupportedDataScopeOutputs == 0);
                 checks.add(preflight("OUTPUT_RECEIVER_READINESS", outputSupported ? "PASSED" : "FAILED",
                         outputSupported
                                 ? (nonDatabase == 0 ? "All application routes use database receivers."
-                                : nonDatabase + " file/API receiver(s) are validated for shared synthetic generation.")
-                                : "File and HTTP API receivers currently support Synthetic generation only; choose DATABASE for DataScope subset/mask."));
+                                : nonDatabase + " managed output receiver(s) are validated for "
+                                + ("SUBSET_MASK".equals(canonical) ? "governed DataScope extraction." : "shared synthetic generation."))
+                                : "DataScope extraction supports only DATABASE, XLSX, CSV, JSON, or SQL_SCRIPT; "
+                                + "HTTP API delivery remains unavailable for this operation."));
 
                 if ("SYNTHETIC".equals(canonicalOperation(operation))) {
                     checks.add(preflight("SCHEMA_BASELINE", "NOT_APPLICABLE",
@@ -3294,19 +3705,21 @@ public class BusinessEntityEnterpriseService {
         }
         if ("SYNTHETIC".equals(canonicalOperation(operation))) {
             List<Map<String, Object>> resolvedRules = resolveFieldActions(architecture.fieldRules(), operation);
+            List<String> missingRelationshipMappings = missingSyntheticRelationshipScalarMappings(
+                    architecture.relationships(), resolvedRules);
             List<String> invalidGenerators = resolvedRules.stream()
                     .filter(rule -> "GENERATE".equalsIgnoreCase(String.valueOf(rule.get("executionAction"))))
-                    .filter(rule -> {
-                        String generator = rule.get("generator") == null ? null : blank(String.valueOf(rule.get("generator")));
-                        return generator == null || Set.of("API", "TEMPLATE", "COPY", "LOOKUP", "CASE", "DATE_AFTER")
-                                .contains(generator.toUpperCase(Locale.ROOT));
-                    })
+                    .filter(rule -> !hasCopySafeSyntheticGenerator(rule))
                     .map(rule -> String.valueOf(rule.get("table")) + "." + String.valueOf(rule.get("column")))
                     .toList();
-            boolean mappingReady = architecture.configured() && !resolvedRules.isEmpty() && invalidGenerators.isEmpty();
+            boolean mappingReady = architecture.configured() && !resolvedRules.isEmpty()
+                    && missingRelationshipMappings.isEmpty() && invalidGenerators.isEmpty();
             String message;
             if (!architecture.configured()) {
                 message = "Synthetic generation requires a published Entity Architecture mapping.";
+            } else if (!missingRelationshipMappings.isEmpty()) {
+                message = "Configure scalar generation mappings in Field intelligence for every active relationship "
+                        + "endpoint: " + String.join(", ", missingRelationshipMappings) + ".";
             } else if (resolvedRules.isEmpty()) {
                 message = "Configure explicit generators for the Entity Architecture fields before synthetic generation.";
             } else if (!invalidGenerators.isEmpty()) {
@@ -3331,6 +3744,64 @@ public class BusinessEntityEnterpriseService {
                     : "At most " + maxRows + " eligible driver record(s) will seed each application DataScope."));
         }
         return List.copyOf(checks);
+    }
+
+    private static List<String> missingSyntheticRelationshipScalarMappings(
+            List<Map<String, Object>> relationships,
+            List<Map<String, Object>> fieldRules) {
+        Set<String> scalarMappings = Optional.ofNullable(fieldRules).orElse(List.of()).stream()
+                .filter(rule -> blank(mapText(rule, "fieldPath")) == null)
+                .filter(BusinessEntityEnterpriseService::hasCopySafeSyntheticGenerator)
+                .map(BusinessEntityEnterpriseService::syntheticScalarMappingKey)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        Map<String, String> activeEndpoints = new LinkedHashMap<>();
+        for (Map<String, Object> relationship : Optional.ofNullable(relationships).orElse(List.of())) {
+            if (!activeArchitectureRelationship(relationship)) continue;
+            String kind = upperDefault(mapText(relationship, "kind"), "PARENT_CHILD");
+            if (!Set.of("PARENT_CHILD", "SAME_AS").contains(kind)) continue;
+            addSyntheticRelationshipEndpoint(activeEndpoints,
+                    mapText(relationship, "parentSliceId"), mapText(relationship, "parentTable"),
+                    mapText(relationship, "parentColumn"));
+            addSyntheticRelationshipEndpoint(activeEndpoints,
+                    mapText(relationship, "childSliceId"), mapText(relationship, "childTable"),
+                    mapText(relationship, "childColumn"));
+        }
+        return activeEndpoints.entrySet().stream()
+                .filter(entry -> !scalarMappings.contains(entry.getKey()))
+                .map(Map.Entry::getValue)
+                .toList();
+    }
+
+    private static boolean hasCopySafeSyntheticGenerator(Map<String, Object> fieldRule) {
+        if (!"GENERATE".equalsIgnoreCase(mapText(fieldRule, "executionAction"))) return false;
+        String generator = blank(mapText(fieldRule, "generator"));
+        return generator != null
+                && !SOURCE_DEPENDENT_SYNTHETIC_GENERATORS.contains(generator.toUpperCase(Locale.ROOT));
+    }
+
+    private static void addSyntheticRelationshipEndpoint(Map<String, String> endpoints,
+                                                         String sliceId,
+                                                         String table,
+                                                         String column) {
+        String key = syntheticScalarMappingKey(sliceId, table, column);
+        if (key == null) return;
+        endpoints.putIfAbsent(key, sliceId.trim() + "." + table.trim() + "." + column.trim());
+    }
+
+    private static String syntheticScalarMappingKey(Map<String, Object> fieldRule) {
+        return syntheticScalarMappingKey(mapText(fieldRule, "sliceId"), mapText(fieldRule, "table"),
+                mapText(fieldRule, "column"));
+    }
+
+    private static String syntheticScalarMappingKey(String sliceId, String table, String column) {
+        String normalizedSlice = blank(sliceId);
+        String normalizedTable = blank(table);
+        String normalizedColumn = blank(column);
+        if (normalizedSlice == null || normalizedTable == null || normalizedColumn == null) return null;
+        return normalizedSlice.toLowerCase(Locale.ROOT) + "\u001f"
+                + normalizedTable.toLowerCase(Locale.ROOT) + "\u001f"
+                + normalizedColumn.toLowerCase(Locale.ROOT);
     }
 
     private ArchitectureExecutionContext architectureExecutionContext(
@@ -3781,6 +4252,27 @@ public class BusinessEntityEnterpriseService {
         return row;
     }
 
+    private Map<String, Object> requireRequirementPlan(Long planId, String contractFingerprint) {
+        Map<String, Object> plan = getExecutionPlan(planId);
+        Map<String, Object> frozen = readJsonObject(plan.get("planJson"));
+        if (!(frozen.get("requirementContract") instanceof Map<?, ?>)) {
+            throw ApiException.conflict("Execution plan is not a Requirement Studio fulfillment");
+        }
+        String expected = required(mapText(frozen, "requirementContractFingerprint"),
+                "Requirement contract fingerprint");
+        if (!sameText(expected, required(contractFingerprint, "Requirement contract fingerprint"))) {
+            throw ApiException.forbidden("Requirement fulfillment does not own this execution plan");
+        }
+        return plan;
+    }
+
+    private void rejectGenericRequirementPlanAccess(Map<String, Object> plan) {
+        if (readJsonObject(plan.get("planJson")).get("requirementContract") instanceof Map<?, ?>) {
+            throw ApiException.forbidden("Requirement Studio execution details and artifacts are private to the "
+                    + "authorized fulfillment route");
+        }
+    }
+
     private static boolean executionPlanIsTemplate(Map<String, Object> plan) {
         if (plan == null) return false;
         return "TEMPLATE".equalsIgnoreCase(String.valueOf(plan.get("mode")))
@@ -3792,6 +4284,7 @@ public class BusinessEntityEnterpriseService {
         Long planId = num(request.get("objectId"));
         if (planId == null) throw ApiException.bad("Governance request is missing its execution plan reference.");
         Map<String, Object> plan = getExecutionPlan(planId);
+        rejectGenericRequirementPlanAccess(plan);
         if (executionPlanIsTemplate(plan)) {
             throw ApiException.conflict("Saved job templates cannot be approved or rejected. "
                     + "Load the saved job and build a new execution plan first.");
@@ -3862,6 +4355,8 @@ public class BusinessEntityEnterpriseService {
                 : request;
 
         JsonNode frozenPlan = readJson(plan.get("planJson"), "execution plan");
+        boolean requirementFulfillment = frozenPlan.path("requirementContract").isObject();
+        String frozenFilter = text(frozenPlan, "requestFilter", null);
         JsonNode slices = frozenPlan.path("applicationSlices");
         Integer frozenMaxRows = frozenPlan.path("maxRows").canConvertToInt()
                 ? frozenPlan.path("maxRows").intValue() : null;
@@ -3891,7 +4386,8 @@ public class BusinessEntityEnterpriseService {
                                 ? json.convertValue(slice.get("validationRules"), Object.class) : List.of(),
                         text(slice, "targetType", "DATABASE"),
                         slice.hasNonNull("outputConfiguration")
-                                ? json.convertValue(slice.get("outputConfiguration"), Object.class) : Map.of()));
+                                ? json.convertValue(slice.get("outputConfiguration"), Object.class) : Map.of(),
+                        slice.path("confirmInPlaceSubsetDelete").asBoolean(false)));
             }
         }
         if (frozenRoutes.isEmpty() && frozenMaxRows == null) return supplied;
@@ -3903,11 +4399,17 @@ public class BusinessEntityEnterpriseService {
             throw ApiException.conflict("The root-record limit is frozen in the approved execution plan. "
                     + "Build and approve a new plan to change it.");
         }
+        if (requirementFulfillment && blank(supplied.filter()) != null
+                && !sameText(supplied.filter(), frozenFilter)) {
+            throw ApiException.conflict("The requirement criteria are frozen in the approved execution plan. "
+                    + "Create and approve a new requirement revision to change them.");
+        }
         return new LaunchRequest(
                 supplied.targetDataSourceId(), supplied.targetSchema(), supplied.policyId(), supplied.maskingSeed(),
                 supplied.loadAction(), supplied.targetPrep(), frozenMaxRows == null ? supplied.maxRows() : frozenMaxRows,
                 supplied.rowCount(), supplied.seed(), supplied.executionMode(), supplied.lookalikeProfileId(),
-                supplied.filter(), frozenRoutes.isEmpty() ? supplied.applicationTargets() : frozenRoutes);
+                requirementFulfillment ? frozenFilter : supplied.filter(),
+                frozenRoutes.isEmpty() ? supplied.applicationTargets() : frozenRoutes);
     }
 
     private void assertNoApplicationRouteOverride(List<ApplicationTargetRequest> suppliedRoutes,
@@ -3944,6 +4446,9 @@ public class BusinessEntityEnterpriseService {
         if (supplied.batchSize() != null && !Objects.equals(supplied.batchSize(), frozen.batchSize())) return true;
         if (supplied.required() != null
                 && !Objects.equals(supplied.required(), !Boolean.FALSE.equals(frozen.required()))) return true;
+        if (supplied.confirmInPlaceSubsetDelete() != null
+                && !Objects.equals(supplied.confirmInPlaceSubsetDelete(),
+                Boolean.TRUE.equals(frozen.confirmInPlaceSubsetDelete()))) return true;
         if (supplied.targetTableMappings() != null
                 && !normalizeTargetTableMappings(supplied.targetTableMappings()).isEmpty()
                 && !canonicalTargetMappings(supplied.targetTableMappings())
@@ -4284,6 +4789,7 @@ public class BusinessEntityEnterpriseService {
             case "EXECUTION_PLAN" -> {
                 Map<String, Object> plan = getExecutionPlan(objectId);
                 assertArtifactEntity(plan, entityId, "Execution plan");
+                rejectGenericRequirementPlanAccess(plan);
                 if (executionPlanIsTemplate(plan)) {
                     throw ApiException.conflict("Saved job templates cannot be submitted for governance approval. "
                             + "Load the saved job and build a new execution plan first.");

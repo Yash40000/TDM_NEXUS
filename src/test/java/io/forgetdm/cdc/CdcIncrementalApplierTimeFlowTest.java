@@ -10,6 +10,8 @@ import java.sql.ResultSet;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.mockito.Mockito.*;
 
 class CdcIncrementalApplierTimeFlowTest {
 
@@ -47,6 +49,17 @@ class CdcIncrementalApplierTimeFlowTest {
                 assertEquals("ACTIVE", rows.getString(3));
                 assertEquals(false, rows.next());
             }
+        }
+    }
+
+    @Test
+    void keylessOrUnsupportedEventsBlockWholeBatchBeforeTargetMutation() {
+        for (CdcChangeEntity invalid : List.of(change(2, "U", "{}", "{\"name\":\"changed\"}"),
+                change(2, "D", "{\"id\":null}", "{}"), change(2, "TRUNCATE", "{\"id\":\"1\"}", "{}"))) {
+            Connection target = mock(Connection.class);
+            assertThrows(io.forgetdm.common.ApiException.class, () -> new CdcIncrementalApplier(new ObjectMapper())
+                    .apply(target, SqlDialect.H2, List.of(change(1, "I", "{\"id\":\"1\"}", "{\"name\":\"new\"}"), invalid)));
+            verifyNoInteractions(target);
         }
     }
 

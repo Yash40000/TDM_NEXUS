@@ -1,0 +1,70 @@
+/* Shared API / agent workbench surfaces. Never use translucent modal content. */
+.flow-node-browser .mantine-Modal-content,
+.flow-node-browser .mantine-Modal-header { background: var(--mantine-color-body); }
+.flow-node-browser .api-flow-palette { padding: 0; border: 0; }
+.flow-node-browser .api-flow-palette > .mantine-TextInput-root { max-width: none; }
+.flow-node-browser .api-flow-palette > .mantine-Stack-root { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.flow-node-browser .api-flow-palette-node { padding: 16px; min-height: 82px; width: 100%; }
+.flow-node-browser .api-flow-palette-node strong { font-size: 13px; }
+.flow-node-browser .api-flow-palette-node small { display: block; font-size: 11px; }
+.flow-node-browser .api-flow-palette-context { display: flex; flex-wrap: wrap; align-items: center; margin-top: 16px; padding-top: 14px; }
+.flow-node-browser .api-flow-palette-context > .mantine-Text-root { width: 100%; }
+.flow-node-browser .api-flow-palette-help { display: none; }
+.api-flow-builder-toolbar { padding: 10px 16px; }
+.api-flow-builder-toolbar > div:first-child > .mantine-Text-root { display: none; }
+.api-flow-canvas-caption { padding-block: 6px; }
+.api-flow-visual-page.is-expanded .api-flow-canvas-stage { height: calc(100dvh - 270px); min-height: 420px; }
+.api-flow-visual-page .api-flow-main-tabs > .mantine-Tabs-list .mantine-Tabs-tab { padding-block: 11px; }
+.api-flow-canvas-stage { background: var(--forge-soft-panel, #f6f8fc); }
+.flow-wide-inspector .mantine-Drawer-body { padding: 0; }
+.flow-inspector-layout { display: grid; grid-template-columns: minmax(200px, 1fr) minmax(480px, 2fr) minmax(200px, 1fr); align-items: start; }
+.flow-inspector-parameters { min-width: 0; padding: 20px; background: var(--mantine-color-body); }
+.flow-inspector-data { min-width: 0; padding: 20px 16px; position: sticky; top: 80px; max-height: calc(100dvh - 100px); overflow: auto; }
+.flow-inspector-data:first-child { border-right: 1px solid var(--mantine-color-default-border); }
+.flow-inspector-data:last-child { border-left: 1px solid var(--mantine-color-default-border); }
+.flow-inspector-data h3 { margin: 0 0 10px; }
+.flow-inspector-layout.is-data-tab { display: block; max-width: 900px; margin: auto; }
+@media (max-width: 1199px) {
+  .flow-inspector-layout { display: block; }
+  .flow-inspector-data { display: none; }
+  .flow-inspector-parameters { max-width: 760px; margin: auto; }
+}
+@media (max-width: 540px) {
+  .flow-node-browser .api-flow-palette > .mantine-Stack-root { grid-template-columns: minmax(0, 1fr); }
+  .flow-inspector-parameters { padding: 14px; }
+}
+.flow-live-chat { padding: 20px; border-top: 1px solid var(--mantine-color-default-border); background: var(--mantine-color-body); }
+.flow-chat-columns { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(240px, 1fr); gap: 24px; margin-top: 18px; }
+.flow-chat-transcript { max-height: 340px; min-height: 100px; overflow: auto; margin-bottom: 16px; }
+.flow-chat-turn { padding: 14px; border-radius: 10px; background: var(--mantine-color-default-hover); margin-bottom: 12px; }
+.flow-chat-values { margin: 0; }.flow-chat-values > div { margin: 5px 0; }.flow-chat-values dt { font-size: 11px; color: var(--mantine-color-dimmed); }.flow-chat-values dd { margin: 0; }
+.flow-chat-trace { max-height: 440px; overflow: auto; border-left: 1px solid var(--mantine-color-default-border); padding-left: 20px; }
+.flow-chat-trace-event { display: block; width: calc(100% - 18px); border: 1px solid var(--mantine-color-default-border); background: var(--mantine-color-body); color: inherit; text-align: left; padding: 10px; border-radius: 8px; margin-bottom: 8px; cursor: pointer; }
+@media (max-width: 800px) { .flow-chat-columns { grid-template-columns: 1fr; }.flow-chat-trace { border-left: 0; padding-left: 0; } }
+.api-flow-graph-node { border-top-width: 1px; border-radius: 18px; box-shadow: 0 2px 6px #243b6209; }
+.api-flow-graph-node header { min-height: 76px; gap: 12px; }
+.api-flow-graph-node-icon { width: 46px; height: 46px; background: transparent; }
+.api-flow-graph-node-icon svg { width: 34px; height: 34px; stroke-width: 1.6; }
+.api-flow-graph-node header strong { white-space: normal; line-height: 1.25; }
+.api-flow-graph-node.is-start { border-radius: 40px 16px 16px 40px; }
+.api-flow-graph-node.is-ai_agent { border-radius: 12px; }
+.api-flow-graph-node.is-ai_agent.is-capability { border-radius: 48px; }
+.api-flow-graph-node.is-condition .api-flow-graph-node-icon { border: 1px solid var(--node-tone); border-radius: 7px; transform: rotate(45deg); width: 38px; height: 38px; }
+.api-flow-graph-node.is-condition .api-flow-graph-node-icon svg { transform: rotate(-45deg); width: 26px; height: 26px; }
+.api-flow-graph-node.has-passed { border-color: #159d81; }.api-flow-graph-node.has-passed .api-flow-graph-node-icon { color: #159d81; }
+.api-flow-graph-node:is(.is-model,.is-memory) { width: 160px; margin-left: 32px; min-height: 160px; background: transparent; border: 0; box-shadow: none; }
+.api-flow-graph-node:is(.is-model,.is-memory) header { display: flex; flex-direction: column; padding-top: 0; text-align: center; gap: 10px; }
+.api-flow-graph-node:is(.is-model,.is-memory) .api-flow-graph-node-icon { width: 90px; height: 90px; border: 2px solid var(--node-tone); border-radius: 50%; background: var(--mantine-color-body); }
+.api-flow-graph-node:is(.is-model,.is-memory) .api-flow-graph-node-icon svg { width: 38px; height: 38px; }
+.api-flow-graph-node:is(.is-model,.is-memory) .api-flow-node-configure { position: absolute; right: 0; top: 4px; }
+.api-flow-graph-node:is(.is-model,.is-memory) .api-flow-graph-node-description { justify-content: center; font-size: 11px; }
+.api-flow-graph-node:is(.is-model,.is-memory) footer { justify-content: center; border-top: 0; padding: 0; }
+.api-flow-graph-node:is(.is-model,.is-memory).has-passed .api-flow-graph-node-icon { border-color: #159d81; }
+.api-flow-graph-node:is(.is-model,.is-memory).is-executing .api-flow-graph-node-icon { border-color: #4782ec; box-shadow: 0 0 0 4px #4782ec19; }
+/* Failures must win over past success, selection and circular capability styling. */
+.api-flow-builder .api-flow-graph-node.has-failure { --node-tone: #dc4141; border: 2px solid #dc4141; background: light-dark(#fff2f2, #341e22); box-shadow: 0 0 0 3px #dc414122; }
+.api-flow-builder .api-flow-graph-node.has-failure .api-flow-graph-node-icon,
+.api-flow-builder .api-flow-graph-node.has-failure footer { color: light-dark(#bd2929, #ff9696); }
+.api-flow-builder .api-flow-graph-node:is(.is-model,.is-memory).has-failure { border: 0; background: transparent; box-shadow: none; }
+.api-flow-builder .api-flow-graph-node:is(.is-model,.is-memory).has-failure .api-flow-graph-node-icon { border-color: #dc4141; background: light-dark(#fff2f2, #341e22); box-shadow: 0 0 0 3px #dc414133; }
+.api-flow-canvas-legend .is-failed { background: #dc4141; }

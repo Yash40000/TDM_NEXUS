@@ -10,6 +10,7 @@ import { fetchColumns } from '@/features/synthetic/hooks';
 import { apiPost } from '@/lib/api';
 import { keys } from '@/lib/keys';
 import type { DataColumn } from '@/lib/types';
+import { ArchitectureSearchChoice } from './architecture-search-choice';
 import type { ColumnSelectionCriterion, EntityTablePlan, LoadedApplication, SelectionOperator } from './types';
 
 type Props = {
@@ -63,7 +64,9 @@ export function TablePlanningWorkspace({ opened, application, table, plan, readO
   const columns = (columnsQuery.data || []) as DataColumn[];
   const columnOptions = useMemo(() => columns.map((column) => ({
     value: column.column,
-    label: `${column.column}  ·  ${columnType(column)}`
+    label: column.column,
+    description: columnType(column),
+    keywords: columnType(column)
   })), [columns]);
   const dirty = Boolean(draft && plan && JSON.stringify(draft) !== JSON.stringify(plan));
 
@@ -144,8 +147,8 @@ export function TablePlanningWorkspace({ opened, application, table, plan, readO
             <Table verticalSpacing="sm" highlightOnHover>
               <Table.Thead><Table.Tr><Table.Th>Column</Table.Th><Table.Th>Operator</Table.Th><Table.Th>Value</Table.Th><Table.Th>Second value</Table.Th><Table.Th w={54}></Table.Th></Table.Tr></Table.Thead>
               <Table.Tbody>
-                {(draft?.criteria || []).map((criterion) => <Table.Tr key={criterion.id}>
-                  <Table.Td><Select searchable allowDeselect={false} nothingFoundMessage="No columns match your search" data={columnOptions} value={criterion.column || null} disabled={readOnly} placeholder="Choose column" onChange={(value) => {
+                {(draft?.criteria || []).map((criterion, criterionIndex) => <Table.Tr key={criterion.id}>
+                  <Table.Td><ArchitectureSearchChoice label={`Criterion ${criterionIndex + 1} column`} hideLabel options={columnOptions} value={criterion.column || null} disabled={readOnly} placeholder="Choose column" modalTitle={`Choose column for criterion ${criterionIndex + 1}`} searchPlaceholder="Search columns or data types" emptyMessage="No columns match your search." onChange={(value) => {
                     const column = columns.find((candidate) => candidate.column === value);
                     const allowed = operatorOptionsFor(column);
                     updateCriterion(criterion.id, {

@@ -7,6 +7,8 @@ import io.forgetdm.datasource.DataSourceEntity;
 import io.forgetdm.datasource.DataSourceRepository;
 import io.forgetdm.datasource.DataSourceService;
 import io.forgetdm.datasource.SqlDialect;
+import io.forgetdm.security.AccessContext;
+import io.forgetdm.security.AccessPrincipal;
 import org.springframework.stereotype.Service;
 
 import java.nio.file.Files;
@@ -16,6 +18,8 @@ import java.sql.DriverManager;
 import java.sql.Statement;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /**
@@ -50,6 +54,9 @@ public class VirtualizationService {
     private final TargetEnvironmentRepository environments;
     private final VirtOps ops;
     private final Path root;
+    // Same lifetime as VirtOps; these authorization bindings are not a durable operation journal.
+    private final Map<String, OperationScope> operationScopes = new ConcurrentHashMap<>();
+    private record OperationScope(Long userId, Set<Long> sourceIds, Set<Long> snapshotIds, Set<Long> vdbIds) {}
 
     public VirtualizationService(VirtualSnapshotRepository snapshots, VirtualDatabaseRepository vdbs,
                                  TimeFlowRepository timeflows, DataSourceRepository dataSourceRepo,
@@ -76,23 +83,29 @@ public class VirtualizationService {
     // ------------------------------------------------------------- listings
 
     public List<VirtualSnapshotEntity> listSnapshots() {
-        List<VirtualSnapshotEntity> out = snapshots.findAll();
+        List<VirtualSnapshotEntity> out = new ArrayList<>(snapshots.findAll().stream().filter(this::canSeeSnapshot).toList());
         out.sort(Comparator.comparing(VirtualSnapshotEntity::getCreatedAt).reversed());
         return out;
     }
 
     public List<VirtualDatabaseEntity> listVdbs() {
-        List<VirtualDatabaseEntity> out = vdbs.findAll();
+        List<VirtualDatabaseEntity> out = new ArrayList<>(vdbs.findAll().stream().filter(this::canSeeVdb).toList());
         out.sort(Comparator.comparing(VirtualDatabaseEntity::getCreatedAt).reversed());
         return out;
     }
 
     public List<TimeFlowEntity> listTimeflows() {
-        return timeflows.findAllByOrderByIdDesc();
+        return timeflows.findAllByOrderByIdDesc().stream().filter(this::canSeeTimeflow).toList();
     }
 
     /** Storage-pool economics: physical (dedup+gzip) vs logical bytes across all snapshots. */
     public Map<String, Object> poolStats() {
+        if (!unrestrictedContext()) {
+            List<VirtualSnapshotEntity> visible = listSnapshots();
+            return Map.of("scope", "VISIBLE_OBJECTS", "logicalBytes", visible.stream().mapToLong(VirtualSnapshotEntity::getLogicalBytes).sum(),
+                    "snapshots", visible.size(), "timeflows", listTimeflows().size(), "vdbs", listVdbs().size(),
+                    "physicalMetricsScope", "ADMIN_ONLY");
+        }
         ChunkStore.PoolStats fs = pool.stats();
         long logical = snapshots.findAll().stream().mapToLong(VirtualSnapshotEntity::getLogicalBytes).sum();
         Map<String, Object> out = new LinkedHashMap<>();
@@ -110,16 +123,16 @@ public class VirtualizationService {
     }
 
     public Map<String, Object> dockerStatus() {
-        return containerProvider.dockerStatus();
+        return providerCall("Docker status", () -> safeOperationView(containerProvider.dockerStatus()));
     }
 
     public Map<String, Object> zfsStatus() {
-        return zfsProvider.status();
+        return providerCall("ZFS status", () -> safeOperationView(zfsProvider.status()));
     }
 
     /** Pre-flight the ZFS engine over SSH (zfs/docker/nfs probes) before capturing a snapshot. */
     public Map<String, Object> engineTest() {
-        return zfsProvider.engineTest();
+        return providerCall("Engine test", () -> safeOperationView(zfsProvider.engineTest()));
     }
 
     // ------------------------------------------------ async ops with live progress
@@ -129,7 +142,7 @@ public class VirtualizationService {
         DataSourceEntity ds = dataSources.get(dataSourceId);   // validate now so a bad id fails fast (in the request)
         String prov = provider == null || provider.isBlank() ? "POOL" : provider.trim().toUpperCase(java.util.Locale.ROOT);
         String label = "Snapshot " + ds.getName() + " · " + prov;
-        String opId = ops.run("SNAPSHOT", label,
+        String opId = submitOperation("SNAPSHOT", label, Set.of(dataSourceId), Set.of(), Set.of(),
                 () -> Map.of("snapshotId", snapshotDataSource(dataSourceId, schemaName, name, note, provider).getId()));
         return Map.of("opId", opId, "kind", "SNAPSHOT", "label", label);
     }
@@ -137,8 +150,10 @@ public class VirtualizationService {
     /** Kick off a VDB provision in the background; returns an opId to poll for live progress. */
     public Map<String, Object> startProvision(Long snapshotId, String name, Long targetDataSourceId,
                                               String pointInTime, Long environmentId) {
+        getSnapshot(snapshotId);
+        if (targetDataSourceId != null) dataSources.get(targetDataSourceId);
         String label = "Provision VDB " + (name == null ? "" : name.trim());
-        String opId = ops.run("PROVISION", label,
+        String opId = submitOperation("PROVISION", label, targetDataSourceId == null ? Set.of() : Set.of(targetDataSourceId), Set.of(snapshotId), Set.of(),
                 () -> Map.of("vdbId", provision(snapshotId, name, targetDataSourceId, pointInTime, environmentId).getId()));
         return Map.of("opId", opId, "kind", "PROVISION", "label", label);
     }
@@ -146,16 +161,18 @@ public class VirtualizationService {
     /** Kick off a VDB refresh in the background; returns an opId to poll for live progress. */
     public Map<String, Object> startRefresh(Long vdbId, Long snapshotId) {
         VirtualDatabaseEntity vdb = getVdb(vdbId);   // validate now so a bad id fails fast (in the request)
+        getSnapshot(snapshotId);
         String label = "Refresh VDB " + vdb.getName();
-        String opId = ops.run("REFRESH", label, () -> Map.of("vdbId", refresh(vdbId, snapshotId).getId()));
+        String opId = submitOperation("REFRESH", label, Set.of(), Set.of(snapshotId), Set.of(vdbId), () -> Map.of("vdbId", refresh(vdbId, snapshotId).getId()));
         return Map.of("opId", opId, "kind", "REFRESH", "label", label);
     }
 
     /** Kick off a VDB rewind in the background; returns an opId to poll for live progress. */
     public Map<String, Object> startRewind(Long vdbId, Long snapshotId) {
         VirtualDatabaseEntity vdb = getVdb(vdbId);
+        getSnapshot(snapshotId);
         String label = "Rewind VDB " + vdb.getName();
-        String opId = ops.run("REWIND", label, () -> Map.of("vdbId", rewind(vdbId, snapshotId).getId()));
+        String opId = submitOperation("REWIND", label, Set.of(), Set.of(snapshotId), Set.of(vdbId), () -> Map.of("vdbId", rewind(vdbId, snapshotId).getId()));
         return Map.of("opId", opId, "kind", "REWIND", "label", label);
     }
 
@@ -164,20 +181,25 @@ public class VirtualizationService {
         VirtualDatabaseEntity vdb = getVdb(vdbId);
         String label = (bookmark ? "Bookmark " : "Snapshot ") + vdb.getName();
         String kind = bookmark ? "BOOKMARK" : "VDB_SNAPSHOT";
-        String opId = ops.run(kind, label, () -> Map.of("snapshotId", snapshotVdb(vdbId, name, bookmark).getId()));
+        String opId = submitOperation(kind, label, Set.of(), Set.of(), Set.of(vdbId), () -> Map.of("snapshotId", snapshotVdb(vdbId, name, bookmark).getId()));
         return Map.of("opId", opId, "kind", kind, "label", label);
     }
 
     public Map<String, Object> operation(String id) {
+        assertOperationVisible(id);
         Map<String, Object> v = ops.view(id);
         if (v == null) throw ApiException.notFound("Operation " + id + " not found");
-        return v;
+        return safeOperationView(v);
     }
 
-    public List<Map<String, Object>> operations() { return ops.recent(); }
+    public List<Map<String, Object>> operations() {
+        return ops.recent().stream().filter(view -> canSeeOperation(String.valueOf(view.get("id"))))
+                .map(VirtualizationService::safeOperationView).toList();
+    }
 
     /** Cancel a running snapshot/provision op (kills the engine container + interrupts the worker). */
     public Map<String, Object> cancelOperation(String id) {
+        operation(id); // Authorize before invoking provider cancellation hooks or interrupting a worker.
         if (!ops.cancel(id)) throw ApiException.bad("Operation is not running (already finished, or unknown id).");
         Map<String, Object> view = operation(id);
         audit.record(currentActor(), "VIRT_OPERATION_CANCEL_REQUESTED", "VIRTUALIZATION", "virtual-operation",
@@ -215,10 +237,10 @@ public class VirtualizationService {
         DataSourceEntity ds = dataSources.get(dataSourceId);
         ops.stage("Capturing from " + ds.getName());   // no-op unless running inside an async op
         if ("CONTAINER".equalsIgnoreCase(provider)) {
-            return containerProvider.snapshotDataSource(ds, name, note);
+            return providerCall("Snapshot", () -> containerProvider.snapshotDataSource(ds, name, note));
         }
         if ("ZFS".equalsIgnoreCase(provider)) {
-            return zfsProvider.snapshotDataSource(ds, schemaName, name, note);
+            return providerCall("Snapshot", () -> zfsProvider.snapshotDataSource(ds, schemaName, name, note));
         }
         try (Connection c = connections.open(ds)) {
             String schema = DataSourceService.normalizeSchema(c, schemaName);
@@ -238,19 +260,19 @@ public class VirtualizationService {
             audit.log("system", "VIRT_DSOURCE_SNAPSHOT", "snapshot=" + saved.getId() + " source=" + ds.getName()
                     + " newChunks=" + r.newChunkCount() + "/" + r.chunkCount());
             return saved;
-        } catch (ApiException e) { throw e; }
-        catch (Exception e) { throw ApiException.bad("Snapshot failed: " + e.getMessage()); }
+        } catch (ApiException e) { throw new ApiException(e.getStatus(), safeMessage(e.getMessage())); }
+        catch (Exception e) { throw safeFailure("Snapshot", e); }
     }
 
     public VirtualSnapshotEntity snapshotVdb(Long vdbId, String name, boolean bookmark) {
         VirtualDatabaseEntity vdb = getVdb(vdbId);
         if ("CONTAINER".equals(vdb.getProvider())) {
-            return containerProvider.snapshotVdb(vdb,
-                    requireName(name, bookmark ? "Bookmark name" : "Snapshot name"), bookmark);
+            String cleanName = requireName(name, bookmark ? "Bookmark name" : "Snapshot name");
+            return providerCall("VDB snapshot", () -> containerProvider.snapshotVdb(vdb, cleanName, bookmark));
         }
         if ("ZFS".equals(vdb.getProvider())) {
-            return zfsProvider.snapshotVdb(vdb,
-                    requireName(name, bookmark ? "Bookmark name" : "Snapshot name"), bookmark);
+            String cleanName = requireName(name, bookmark ? "Bookmark name" : "Snapshot name");
+            return providerCall("VDB snapshot", () -> zfsProvider.snapshotVdb(vdb, cleanName, bookmark));
         }
         DataSourceEntity ds = dataSources.get(vdb.getDataSourceId());
         try (Connection c = connections.open(ds)) {
@@ -278,8 +300,8 @@ public class VirtualizationService {
                     "vdb=" + vdb.getName() + " snapshot=" + saved.getId()
                     + " newChunks=" + r.newChunkCount() + "/" + r.chunkCount());
             return saved;
-        } catch (ApiException e) { throw e; }
-        catch (Exception e) { throw ApiException.bad("VDB snapshot failed: " + e.getMessage()); }
+        } catch (ApiException e) { throw new ApiException(e.getStatus(), safeMessage(e.getMessage())); }
+        catch (Exception e) { throw safeFailure("VDB snapshot", e); }
     }
 
     private void applyIngest(VirtualSnapshotEntity e, TimeFlowEngine.IngestResult r) {
@@ -314,6 +336,7 @@ public class VirtualizationService {
     public VirtualDatabaseEntity provision(Long snapshotId, String name, Long targetDataSourceId,
                                            String pointInTime, Long environmentId) {
         VirtualSnapshotEntity snapshot = getSnapshot(snapshotId);
+        if (targetDataSourceId != null) dataSources.get(targetDataSourceId);
         String cleanName = requireName(name, "VDB name");
         if (vdbs.findByName(cleanName).isPresent()) throw ApiException.bad("VDB '" + cleanName + "' already exists");
         if (snapshot.getTableCount() <= 0) {
@@ -321,14 +344,14 @@ public class VirtualizationService {
                     + "source schema (DB2 names are commonly uppercase, for example OMD1) before provisioning a VDB.");
         }
         if ("ZFS".equals(snapshot.getProvider())) {
-            return zfsProvider.provision(snapshot, cleanName, pointInTime, environmentId); // block-level thin clone
+            return providerCall("Provision VDB", () -> zfsProvider.provision(snapshot, cleanName, pointInTime, environmentId)); // block-level thin clone
         }
         if (pointInTime != null && !pointInTime.isBlank())
             throw ApiException.bad("Point-in-time provisioning requires a ZFS snapshot with LogSync enabled.");
         if (environmentId != null)
             throw ApiException.bad("Target environments are supported for ZFS snapshots.");
         if ("CONTAINER".equals(snapshot.getProvider())) {
-            return containerProvider.provision(snapshot, cleanName); // thin clone, target selection n/a
+            return providerCall("Provision VDB", () -> containerProvider.provision(snapshot, cleanName)); // thin clone, target selection n/a
         }
         requireTimeflowSnapshot(snapshot);
 
@@ -398,8 +421,8 @@ public class VirtualizationService {
             audit.log("system", "VIRT_VDB_PROVISIONED", "vdb=" + cleanName + " snapshot=" + snapshot.getId()
                     + " target=" + saved.getTargetKind());
             return saved;
-        } catch (ApiException e) { throw e; }
-        catch (Exception e) { throw ApiException.bad("Provision VDB failed: " + e.getMessage()); }
+        } catch (ApiException e) { throw new ApiException(e.getStatus(), safeMessage(e.getMessage())); }
+        catch (Exception e) { throw safeFailure("Provision VDB", e); }
     }
 
     public VirtualDatabaseEntity refresh(Long vdbId, Long snapshotId) {
@@ -424,25 +447,37 @@ public class VirtualizationService {
 
     private void restoreIntoExisting(VirtualDatabaseEntity vdb, VirtualSnapshotEntity snapshot, String action) {
         if ("CONTAINER".equals(vdb.getProvider())) {
-            containerProvider.restore(vdb, snapshot, action);
+            try { containerProvider.restore(vdb, snapshot, action); }
+            catch (RuntimeException exception) { throw restoreFailure(vdb, exception); }
             return;
         }
         if ("ZFS".equals(vdb.getProvider())) {
-            zfsProvider.restore(vdb, snapshot, action);
+            try { zfsProvider.restore(vdb, snapshot, action); }
+            catch (RuntimeException exception) { throw restoreFailure(vdb, exception); }
             return;
         }
         requireTimeflowSnapshot(snapshot);
+        boolean applying = false;
         try {
             SnapshotManifest manifest = engine.loadManifest(snapshot.getManifestHash());
+            engine.validateRestore(manifest);
+            Long previousId = vdb.getCurrentSnapshotId() == null ? vdb.getSourceSnapshotId() : vdb.getCurrentSnapshotId();
+            SnapshotManifest previous = null;
+            if (previousId != null) {
+                VirtualSnapshotEntity previousSnapshot = getSnapshot(previousId);
+                requireTimeflowSnapshot(previousSnapshot);
+                previous = engine.loadManifest(previousSnapshot.getManifestHash());
+            }
             if (!"H2".equalsIgnoreCase(vdb.getTargetKind()) && vdb.getTargetDataSourceId() != null) {
                 DataSourceEntity target = dataSources.get(vdb.getTargetDataSourceId());
                 try (Connection c = connections.open(target)) {
-                    dropKnownTables(c, vdb, manifest);
-                    engine.materialize(c, SqlDialect.of(target), manifest);
+                    applying = true;
+                    engine.materialize(c, SqlDialect.of(target), manifest, previous);
                     vdb.setSchemaName(DataSourceService.normalizeSchema(c, manifest.schemaName()));
                 }
             } else {
                 DataSourceEntity ds = dataSources.get(vdb.getDataSourceId());
+                applying = true;
                 shutdown(ds);
                 Path base = Path.of(vdb.getStoragePath());
                 deleteH2Files(base);
@@ -452,22 +487,15 @@ public class VirtualizationService {
                 }
             }
             vdb.setCurrentSnapshotId(snapshot.getId());
+            vdb.setStatus("ACTIVE");
             vdb.setUpdatedAt(Instant.now());
             vdbs.save(vdb);
             audit.log("system", action, "vdb=" + vdb.getName() + " snapshot=" + snapshot.getId());
-        } catch (ApiException e) { throw e; }
-        catch (Exception e) { throw ApiException.bad("VDB restore failed: " + e.getMessage()); }
-    }
-
-    /** Drop tables from both the VDB's current state and the manifest being restored. */
-    private void dropKnownTables(Connection c, VirtualDatabaseEntity vdb, SnapshotManifest restoring) {
-        if (vdb.getCurrentSnapshotId() != null) {
-            VirtualSnapshotEntity current = snapshots.findById(vdb.getCurrentSnapshotId()).orElse(null);
-            if (current != null && current.getManifestHash() != null) {
-                engine.dropTables(c, engine.loadManifest(current.getManifestHash()));
-            }
+        } catch (Exception e) {
+            if (applying) throw restoreFailure(vdb, e);
+            if (e instanceof ApiException api) throw new ApiException(api.getStatus(), safeMessage(api.getMessage()));
+            throw safeFailure("VDB restore preflight", e);
         }
-        engine.dropTables(c, restoring);
     }
 
     private void requireTimeflowSnapshot(VirtualSnapshotEntity snapshot) {
@@ -479,12 +507,166 @@ public class VirtualizationService {
 
     // ---------------------------------------------------------------- utils
 
-    private VirtualSnapshotEntity getSnapshot(Long id) {
-        return snapshots.findById(id).orElseThrow(() -> ApiException.notFound("Snapshot " + id + " not found"));
+    public VirtualSnapshotEntity getSnapshot(Long id) {
+        VirtualSnapshotEntity snapshot = snapshots.findById(id).orElseThrow(() -> ApiException.notFound("Snapshot " + id + " not found"));
+        if (!canSeeSnapshot(snapshot)) throw ApiException.notFound("Snapshot " + id + " not found");
+        return snapshot;
     }
 
-    private VirtualDatabaseEntity getVdb(Long id) {
-        return vdbs.findById(id).orElseThrow(() -> ApiException.notFound("VDB " + id + " not found"));
+    public VirtualDatabaseEntity getVdb(Long id) {
+        VirtualDatabaseEntity vdb = vdbs.findById(id).orElseThrow(() -> ApiException.notFound("VDB " + id + " not found"));
+        if (!canSeeVdb(vdb)) throw ApiException.notFound("VDB " + id + " not found");
+        return vdb;
+    }
+
+    private boolean canSeeSnapshot(VirtualSnapshotEntity snapshot) {
+        return visible(() -> assertSnapshotVisible(snapshot, new HashSet<>()));
+    }
+
+    private boolean canSeeVdb(VirtualDatabaseEntity vdb) {
+        return visible(() -> assertVdbVisible(vdb, new HashSet<>()));
+    }
+
+    private boolean canSeeTimeflow(TimeFlowEntity flow) {
+        if (unrestrictedContext()) return true;
+        return visible(() -> {
+            if ("VDB".equals(flow.getContainerType()) && flow.getVdbId() != null) {
+                getVdb(flow.getVdbId());
+            } else if ("DSOURCE".equals(flow.getContainerType()) && flow.getSourceId() != null) {
+                dataSources.get(flow.getSourceId());
+            } else throw ApiException.notFound("Timeflow not found");
+            if (flow.getParentSnapshotId() != null) getSnapshot(flow.getParentSnapshotId());
+        });
+    }
+
+    private void assertSnapshotVisible(VirtualSnapshotEntity snapshot, Set<String> visited) {
+        if (unrestrictedContext()) return;
+        if (snapshot == null || !visited.add("snapshot:" + snapshot.getId()) || snapshot.getSourceId() == null)
+            throw ApiException.notFound("Snapshot not found");
+        dataSources.get(snapshot.getSourceId());
+        if (snapshot.getVdbId() != null) {
+            VirtualDatabaseEntity owner = vdbs.findById(snapshot.getVdbId()).orElseThrow(() -> ApiException.notFound("Snapshot not found"));
+            assertVdbVisible(owner, visited);
+        }
+    }
+
+    private void assertVdbVisible(VirtualDatabaseEntity vdb, Set<String> visited) {
+        if (unrestrictedContext()) return;
+        if (vdb == null || !visited.add("vdb:" + vdb.getId()) || vdb.getDataSourceId() == null || vdb.getSourceSnapshotId() == null)
+            throw ApiException.notFound("VDB not found");
+        dataSources.get(vdb.getDataSourceId());
+        if (vdb.getTargetDataSourceId() != null) dataSources.get(vdb.getTargetDataSourceId());
+        VirtualSnapshotEntity origin = snapshots.findById(vdb.getSourceSnapshotId()).orElseThrow(() -> ApiException.notFound("VDB not found"));
+        assertSnapshotVisible(origin, visited);
+        if (vdb.getCurrentSnapshotId() != null && !Objects.equals(vdb.getCurrentSnapshotId(), vdb.getSourceSnapshotId())) {
+            VirtualSnapshotEntity current = snapshots.findById(vdb.getCurrentSnapshotId()).orElseThrow(() -> ApiException.notFound("VDB not found"));
+            if (current.getSourceId() == null) throw ApiException.notFound("VDB not found");
+            dataSources.get(current.getSourceId());
+            // Own-VDB bookmarks necessarily point back to this VDB; do not follow that benign cycle.
+            if (current.getVdbId() != null && !Objects.equals(current.getVdbId(), vdb.getId())) assertSnapshotVisible(current, visited);
+        }
+    }
+
+    private static boolean unrestrictedContext() {
+        return AccessContext.current().map(AccessPrincipal::isAdmin).orElse(true);
+    }
+
+    private static boolean visible(Runnable check) {
+        try { check.run(); return true; }
+        catch (ApiException exception) {
+            if (exception.getStatus().value() == 403 || exception.getStatus().value() == 404) return false;
+            throw exception;
+        }
+    }
+
+    /** Authorized shared submission boundary for virtualization and CDC TimeFlow operations. */
+    public String submitOperation(String kind, String label, Set<Long> sourceIds, Set<Long> snapshotIds, Set<Long> vdbIds, Supplier<Object> work) {
+        AccessPrincipal caller = AccessContext.current().orElse(null);
+        OperationScope scope = new OperationScope(caller == null ? null : caller.userId(), Set.copyOf(sourceIds), Set.copyOf(snapshotIds), Set.copyOf(vdbIds));
+        assertScopeResources(scope);
+        String id = ops.run(kind, safeMessage(label), () -> AccessContext.callAs(caller, null, () -> {
+            // Recheck current resource ownership at execution, not just at queue submission.
+            assertScopeResources(scope);
+            try { return work.get(); }
+            catch (RuntimeException exception) {
+                throw ApiException.bad("Virtualization operation failed. Provider details were withheld to protect connection credentials.");
+            }
+        }));
+        operationScopes.put(id, scope);
+        Set<String> retained = ops.recent().stream().map(view -> String.valueOf(view.get("id"))).collect(Collectors.toSet());
+        if (!retained.isEmpty()) operationScopes.keySet().removeIf(existing -> !retained.contains(existing));
+        return id;
+    }
+
+    private void assertScopeResources(OperationScope scope) {
+        scope.sourceIds().forEach(dataSources::get);
+        scope.snapshotIds().forEach(this::getSnapshot);
+        scope.vdbIds().forEach(this::getVdb);
+    }
+
+    private void assertOperationVisible(String id) {
+        if (unrestrictedContext()) return;
+        OperationScope scope = operationScopes.get(id);
+        Long caller = AccessContext.current().map(AccessPrincipal::userId).orElse(null);
+        if (scope == null || scope.userId() == null || !Objects.equals(scope.userId(), caller)
+                || !visible(() -> assertScopeResources(scope))) throw ApiException.notFound("Operation " + id + " not found");
+    }
+
+    private boolean canSeeOperation(String id) {
+        return visible(() -> assertOperationVisible(id));
+    }
+
+    private static Map<String, Object> safeOperationView(Map<String, Object> view) {
+        Map<String, Object> safe = new LinkedHashMap<>();
+        view.forEach((key, value) -> {
+            if (key.toLowerCase(Locale.ROOT).matches(".*(password|passwd|secret|token|jdbcurl).*")) return;
+            safe.put(key, "error".equals(key)
+                    ? "Virtualization operation failed. Sensitive provider details are withheld. Review the authorized operation stages."
+                    : safeOutput(value));
+        });
+        return safe;
+    }
+
+    private static Object safeOutput(Object value) {
+        if (value instanceof String text) return safeMessage(text);
+        if (value instanceof Map<?, ?> map) {
+            Map<String, Object> safe = new LinkedHashMap<>();
+            map.forEach((key, item) -> {
+                String name = String.valueOf(key);
+                if (!name.toLowerCase(Locale.ROOT).matches(".*(password|passwd|secret|token|jdbcurl).*")) safe.put(name, safeOutput(item));
+            });
+            return safe;
+        }
+        if (value instanceof Collection<?> values) return values.stream().map(VirtualizationService::safeOutput).toList();
+        return value;
+    }
+
+    private static String safeMessage(String value) {
+        if (value == null) return null;
+        String lower = value.toLowerCase(Locale.ROOT);
+        if (lower.contains("jdbc:") || lower.matches("(?s).*(password|passwd|pwd|secret|token)\\s*[:=].*")
+                || lower.matches("(?s).*://[^/\\s]+:[^/\\s]+@.*")) return "Sensitive connection details withheld";
+        return value;
+    }
+
+    private static ApiException safeFailure(String action, Exception exception) {
+        return new ApiException(exception instanceof ApiException api ? api.getStatus() : org.springframework.http.HttpStatus.BAD_REQUEST,
+                action + " failed. Connection/provider details were withheld to protect credentials.");
+    }
+
+    private static <T> T providerCall(String action, Supplier<T> work) {
+        try { return work.get(); }
+        catch (RuntimeException exception) { throw safeFailure(action, exception); }
+    }
+
+    private ApiException restoreFailure(VirtualDatabaseEntity vdb, Exception exception) {
+        vdb.setStatus("RECOVERY_REQUIRED");
+        vdb.setUpdatedAt(Instant.now());
+        try { vdbs.save(vdb); }
+        catch (RuntimeException persistenceFailure) {
+            return ApiException.bad("VDB restore failed and recovery status could not be persisted. Do not use this VDB until an operator reconciles its state.");
+        }
+        return ApiException.bad("VDB restore failed; recovery requires operator review. Connection/provider details were withheld to protect credentials.");
     }
 
     private void shutdown(DataSourceEntity ds) {
@@ -543,15 +725,25 @@ public class VirtualizationService {
      */
     public void deleteVdb(Long vdbId) {
         VirtualDatabaseEntity vdb = getVdb(vdbId);
+        Set<Long> ownedHistory = snapshots.findAll().stream()
+                .filter(snapshot -> vdbId.equals(snapshot.getVdbId())
+                        || (vdb.getTargetDataSourceId() == null && vdb.getDataSourceId() != null
+                        && vdb.getDataSourceId().equals(snapshot.getSourceId())))
+                .map(VirtualSnapshotEntity::getId).collect(Collectors.toSet());
+        ownedHistory.forEach(this::assertNoRecoveryReferences);
+        if (vdbs.findAll().stream().anyMatch(other -> !Objects.equals(other.getId(), vdbId)
+                && (ownedHistory.contains(other.getSourceSnapshotId()) || ownedHistory.contains(other.getCurrentSnapshotId())))) {
+            throw ApiException.conflict("VDB history is required by another virtual database and cannot be deleted.");
+        }
         if ("ZFS".equals(vdb.getProvider())) {
-            zfsProvider.deleteVdb(vdb);
+            providerCall("Delete VDB", () -> { zfsProvider.deleteVdb(vdb); return null; });
         } else if ("CONTAINER".equals(vdb.getProvider())) {
             // Collect Docker image refs from all snapshots on this VDB's timeflow
             List<String> imageRefs = snapshots.findAll().stream()
                     .filter(s -> vdbId.equals(s.getVdbId()) && s.getImageRef() != null)
                     .map(VirtualSnapshotEntity::getImageRef)
                     .collect(Collectors.toList());
-            containerProvider.deleteVdb(vdb, imageRefs);
+            providerCall("Delete VDB", () -> { containerProvider.deleteVdb(vdb, imageRefs); return null; });
         } else {
             // POOL — drop H2 file or target schema, remove the registered data source
             try {
@@ -583,7 +775,7 @@ public class VirtualizationService {
                     }
                 }
             } catch (Exception e) {
-                throw ApiException.bad("Delete VDB failed: " + e.getMessage());
+                throw safeFailure("Delete VDB", e);
             }
         }
         // Remove timeflow if this VDB was the only user
@@ -605,6 +797,7 @@ public class VirtualizationService {
      */
     public void deleteSnapshot(Long snapshotId) {
         VirtualSnapshotEntity snapshot = getSnapshot(snapshotId);
+        assertNoRecoveryReferences(snapshotId);
         // Safety: refuse if any VDB is at this snapshot
         List<String> blocking = vdbs.findAll().stream()
                 .filter(v -> snapshotId.equals(v.getSourceSnapshotId())
@@ -612,16 +805,27 @@ public class VirtualizationService {
                 .map(VirtualDatabaseEntity::getName)
                 .collect(Collectors.toList());
         if (!blocking.isEmpty())
-            throw ApiException.bad("Snapshot is in use by VDB(s): " + String.join(", ", blocking));
+            throw ApiException.bad("Snapshot is in use by one or more VDBs and cannot be deleted.");
 
         if ("ZFS".equals(snapshot.getProvider())) {
-            zfsProvider.deleteSnapshot(snapshot);
+            providerCall("Delete snapshot", () -> { zfsProvider.deleteSnapshot(snapshot); return null; });
         } else if ("CONTAINER".equals(snapshot.getProvider())) {
-            containerProvider.deleteSnapshot(snapshot);
+            providerCall("Delete snapshot", () -> { containerProvider.deleteSnapshot(snapshot); return null; });
         }
         // POOL: chunks are shared — just remove the manifest record
         snapshots.delete(snapshot);
         audit.log("system", "VIRT_SNAPSHOT_DELETED", "snapshot=" + snapshotId + " provider=" + snapshot.getProvider());
+    }
+
+    private void assertNoRecoveryReferences(Long snapshotId) {
+        // Retention expiry does not authorize severing an immutable bookmark's manifest.
+        // Keep all governed references intact until the owning lifecycle explicitly releases them.
+        if (snapshots.countEntitySnapshotReferences(snapshotId) > 0) {
+            throw ApiException.conflict("Snapshot is referenced by a governed entity bookmark or recovery record and cannot be deleted.");
+        }
+        if (snapshots.countCdcSnapshotReferences(snapshotId) > 0) {
+            throw ApiException.conflict("Snapshot is required by derived CDC recovery points and cannot be deleted.");
+        }
     }
 
     private SnapshotManifest loadManifestSafe(Long snapshotId) {
@@ -635,17 +839,17 @@ public class VirtualizationService {
 
     public Map<String, Object> enableLogSync(Long dataSourceId) {
         DataSourceEntity ds = dataSources.get(dataSourceId);
-        return zfsProvider.enableLogSync(ds);
+        return providerCall("Enable LogSync", () -> safeOperationView(zfsProvider.enableLogSync(ds)));
     }
 
     public Map<String, Object> disableLogSync(Long dataSourceId) {
         DataSourceEntity ds = dataSources.get(dataSourceId);
-        return zfsProvider.disableLogSync(ds);
+        return providerCall("Disable LogSync", () -> safeOperationView(zfsProvider.disableLogSync(ds)));
     }
 
     public Map<String, Object> getLogSyncStatus(Long dataSourceId) {
         DataSourceEntity ds = dataSources.get(dataSourceId);
-        return zfsProvider.logSyncStatus(ds);
+        return providerCall("LogSync status", () -> safeOperationView(zfsProvider.logSyncStatus(ds)));
     }
 
     // ----------------------------------------------- target environments CRUD
@@ -681,7 +885,7 @@ public class VirtualizationService {
                 .map(VirtualDatabaseEntity::getName)
                 .collect(Collectors.toList());
         if (!inUse.isEmpty())
-            throw ApiException.bad("Environment is in use by VDB(s): " + String.join(", ", inUse));
+            throw ApiException.bad("Environment is in use by one or more VDBs and cannot be deleted.");
         environments.delete(env);
         audit.log("system", "VIRT_ENV_DELETED", "env=" + env.getName());
     }

@@ -1,0 +1,197 @@
+'use client';
+
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Alert, Badge, Button, Checkbox, Group, Loader, Modal, Text, TextInput } from '@mantine/core';
+import { IconAlertCircle, IconCheck, IconSearch } from '@tabler/icons-react';
+import { useMutation, useQuery } from '@tanstack/react-query';
+
+import { apiFetch, apiPost } from '@/lib/api';
+import './field-rule-browser.css';
+
+export type FieldRuleCatalogItem = {
+  id: string;
+  kind: 'MASK' | 'GENERATE';
+  name: string;
+  label: string;
+  category?: string;
+  description?: string;
+  parameters: { key: string; label: string; required?: boolean; placeholder?: string }[];
+  compatibleTypes?: string[];
+  compatibility: 'COMPATIBLE' | 'INCOMPATIBLE' | 'REVIEW';
+  compatibilityReason?: string;
+  readiness: 'AVAILABLE' | 'CONTEXT_REQUIRED' | 'REVIEW';
+  readinessReason?: string;
+  dependencies?: string[];
+  example?: string;
+};
+
+type Props = {
+  kind: 'MASK' | 'GENERATE';
+  column: string;
+  dataType: string;
+  value: string | null;
+  param1?: string | null;
+  param2?: string | null;
+  fallbackItems: FieldRuleCatalogItem[];
+  registryPending?: boolean;
+  registryError?: boolean;
+  restrictedTo?: string[];
+  contextNote?: string;
+  disabled?: boolean;
+  onApply: (selection: { name: string | null; param1: string | null; param2: string | null }) => void;
+};
+
+export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2, fallbackItems, registryPending, registryError, restrictedTo, contextNote, disabled, onApply }: Props) {
+  const label = kind === 'MASK' ? 'Masking function' : 'Generator';
+  const title = `Choose ${label.toLowerCase()} for ${column}`;
+  const [opened, setOpened] = useState(false);
+  const [search, setSearch] = useState('');
+  const [category, setCategory] = useState('All');
+  const [compatibleOnly, setCompatibleOnly] = useState(true);
+  const [candidate, setCandidate] = useState<string | null>(null);
+  const [parameters, setParameters] = useState({ param1: '', param2: '' });
+  const detailRef = useRef<HTMLElement>(null);
+  const samplesRef = useRef<HTMLDivElement>(null);
+  const preview = useMutation({
+    mutationFn: (request: { kind: string; name: string; param1: string; param2: string; dataType: string; count: number }) => apiPost<{
+      status: 'PREVIEWED' | 'CONTEXT_REQUIRED' | 'REVIEW' | 'INCOMPATIBLE';
+      message: string;
+      samples: { input: string | null; output: string | null }[];
+      warnings: string[];
+    }>('/api/entity-architectures/rule-catalog/preview', request)
+  });
+  const catalog = useQuery({
+    queryKey: ['entity-architecture', 'rule-catalog', kind, dataType],
+    enabled: opened,
+    staleTime: 60_000,
+    retry: false,
+    queryFn: async () => {
+      const result = await apiFetch<{ items: FieldRuleCatalogItem[] }>(`/api/entity-architectures/rule-catalog?kind=${kind}&dataType=${encodeURIComponent(dataType)}&compatibleOnly=false`);
+      if (!result || !Array.isArray(result.items)) throw new Error('Rule metadata is unavailable.');
+      return result.items;
+    }
+  });
+  const items = useMemo(() => {
+    const unique = new Map<string, FieldRuleCatalogItem>();
+    for (const item of catalog.data ?? fallbackItems) {
+      if (item.name && (!restrictedTo || restrictedTo.includes(item.name))) unique.set(item.name, item);
+    }
+    return [...unique.values()].sort((a, b) => a.label.localeCompare(b.label));
+  }, [catalog.data, fallbackItems, restrictedTo]);
+  const categories = [...new Set(items.map((item) => item.category || 'Other'))].sort();
+  const filtered = items.filter((item) => {
+    const haystack = `${item.label} ${item.name} ${item.category || ''} ${item.description || ''} ${item.example || ''} ${item.parameters.map((parameter) => parameter.label).join(' ')}`.toLowerCase();
+    return (category === 'All' || category === (item.category || 'Other'))
+      && (!compatibleOnly || item.compatibility !== 'INCOMPATIBLE')
+      && search.toLowerCase().trim().split(/\s+/).filter(Boolean).every((word) => haystack.includes(word));
+  });
+  const selected = items.find((item) => item.name === candidate);
+  const stored = items.find((item) => item.name === value);
+  const supportedParameters = selected?.parameters.filter((parameter) => parameter.key === 'param1' || parameter.key === 'param2') || [];
+  const missingRequired = selected?.parameters.some((parameter) => parameter.required && !String(parameters[parameter.key as keyof typeof parameters] || '').trim());
+  const unsupportedRequired = selected?.parameters.filter((parameter) => parameter.required && parameter.key !== 'param1' && parameter.key !== 'param2') || [];
+  const unavailable = Boolean(value && !stored && !catalog.isPending && !registryPending);
+  const loading = catalog.isPending && opened;
+  const previewCurrent = preview.variables?.name === candidate && preview.variables.param1 === parameters.param1 && preview.variables.param2 === parameters.param2;
+  useEffect(() => {
+    if (!previewCurrent || (!preview.data && !preview.error) || !detailRef.current || !samplesRef.current) return;
+    const panel = detailRef.current;
+    const top = samplesRef.current.getBoundingClientRect().top - panel.getBoundingClientRect().top + panel.scrollTop;
+    panel.scrollTo({ top: Math.max(0, top - 8) });
+  }, [previewCurrent, preview.data, preview.error]);
+
+  function inspect(name: string) {
+    preview.reset();
+    setCandidate(name);
+    setParameters(name === value ? { param1: param1 || '', param2: param2 || '' } : { param1: '', param2: '' });
+  }
+
+  return <div className="field-rule-choice">
+    <Text component="span" size="sm" fw={500}>{label}</Text>
+    <Button
+      variant="default"
+      fullWidth
+      disabled={disabled}
+      className="field-rule-choice-trigger"
+      rightSection={<IconSearch size={16} />}
+      aria-label={`${label}: ${value || `Choose ${label.toLowerCase()}`}`}
+      onClick={() => {
+        setSearch('');
+        setCategory('All');
+        setCompatibleOnly(true);
+        setCandidate(value);
+        setParameters({ param1: param1 || '', param2: param2 || '' });
+        preview.reset();
+        setOpened(true);
+      }}
+    ><span>{stored?.label || value || `Browse ${label.toLowerCase()} library`}</span></Button>
+    {value ? <Text size="xs" c="dimmed" className="field-rule-choice-summary">{[param1, param2].filter(Boolean).length ? 'Parameters configured · open to review or change' : 'Open to review compatibility and parameters'}</Text> : null}
+
+    <Modal opened={opened} onClose={() => setOpened(false)} title={title} size="min(1060px, 96vw)" centered closeButtonProps={{ 'aria-label': `Close ${title}` }} classNames={{ body: 'field-rule-browser-body' }}>
+      <div className="field-rule-browser">
+        <div className="field-rule-browser-context">
+          <div><Text fw={700}>{column}</Text><Text size="xs" c="dimmed">{dataType || 'Data type unavailable'}</Text></div>
+          <Text size="xs" c="dimmed">Inspect a rule, configure it, then apply to this draft.</Text>
+        </div>
+        {contextNote ? <Alert color="blue" py="xs">{contextNote}</Alert> : null}
+        {catalog.isError ? <Alert color="yellow" title="Detailed rule catalogue unavailable" icon={<IconAlertCircle size={16} />}>
+          {registryError ? 'The rule registry also failed to load. Existing mappings are preserved; retry before choosing a rule.' : 'Showing names and available metadata from the rule registry. Compatibility and dependencies still need plan validation.'}
+          <Button size="compact-xs" variant="subtle" onClick={() => void catalog.refetch()}>Retry catalogue</Button>
+        </Alert> : null}
+        {unavailable ? <Alert color="red" title="Current rule is not available for this field">{value} is not in this field&apos;s available catalogue. Your saved mapping is unchanged. Choose an available replacement or clear it explicitly.</Alert> : null}
+        <div className="field-rule-browser-search">
+          <TextInput leftSection={<IconSearch size={17} />} aria-label={`Search ${label.toLowerCase()} library`} placeholder="Search name, purpose, category or parameter" value={search} onChange={(event) => setSearch(event.currentTarget.value)} autoFocus />
+          <Checkbox label="Hide incompatible types" checked={compatibleOnly} onChange={(event) => setCompatibleOnly(event.currentTarget.checked)} />
+        </div>
+        <Group gap={6} className="field-rule-browser-categories" role="group" aria-label="Rule categories">
+          {['All', ...categories].map((name) => <Button key={name} size="compact-xs" variant={category === name ? 'filled' : 'default'} aria-pressed={category === name} onClick={() => setCategory(name)}>{name}</Button>)}
+        </Group>
+        <div className="field-rule-browser-panels">
+          <section className="field-rule-browser-results" aria-label="Matching rules" aria-busy={loading}>
+            <Text size="xs" c="dimmed" px="xs" py={6}>{filtered.length} matching {kind === 'MASK' ? 'functions' : 'generators'}</Text>
+            {loading ? <div className="field-rule-browser-empty"><Loader size="sm" /><Text size="sm">Loading rule catalogue...</Text></div> : filtered.map((item) => <button type="button" key={item.id} aria-label={`Inspect ${item.label}`} aria-pressed={candidate === item.name} className={`field-rule-browser-result${candidate === item.name ? ' is-selected' : ''}`} onClick={() => inspect(item.name)}>
+              <span><b>{item.label}</b><small>{item.description || item.name}</small></span>
+              {value === item.name ? <Badge size="xs" variant="light">Current</Badge> : item.compatibility === 'INCOMPATIBLE' ? <Badge size="xs" color="red">Type mismatch</Badge> : null}
+            </button>)}
+            {!loading && !filtered.length ? <div className="field-rule-browser-empty"><IconSearch size={24} /><Text fw={600}>No matching rules</Text><Text size="sm" c="dimmed">Try a different search or category. Existing mappings are unchanged.</Text><Button variant="subtle" size="xs" onClick={() => { setSearch(''); setCategory('All'); }}>Clear search and category</Button></div> : null}
+          </section>
+          <section ref={detailRef} className="field-rule-browser-detail" aria-label="Rule details">
+            {selected && !loading ? <>
+              <Group justify="space-between" align="flex-start"><div><Text fw={750} size="lg">{selected.label}</Text><Text size="xs" c="dimmed">{selected.name} · {selected.category || 'Other'}</Text></div><Badge color={selected.compatibility === 'COMPATIBLE' ? 'green' : selected.compatibility === 'INCOMPATIBLE' ? 'red' : 'yellow'}>{selected.compatibility === 'COMPATIBLE' ? 'Type compatible' : selected.compatibility === 'INCOMPATIBLE' ? 'Type mismatch' : 'Review type'}</Badge></Group>
+              <Text size="sm">{selected.description || 'No description supplied by the registry.'}</Text>
+              <Alert color={selected.compatibility === 'INCOMPATIBLE' ? 'red' : selected.readiness === 'AVAILABLE' ? 'blue' : 'yellow'} py="xs" title={selected.readiness === 'AVAILABLE' ? 'Available in runtime' : selected.readiness === 'CONTEXT_REQUIRED' ? 'Additional configuration required' : 'Review before execution'}>
+                {selected.compatibility === 'INCOMPATIBLE' ? selected.compatibilityReason || `This rule is not compatible with ${dataType}.` : selected.readinessReason || 'Execution-plan validation checks parameters, target constraints and linked-field dependencies.'}
+              </Alert>
+              {selected.dependencies?.length ? <div><Text size="xs" fw={700}>Dependencies</Text>{selected.dependencies.map((dependency) => <Text key={dependency} size="sm">{dependency}</Text>)}</div> : null}
+              {selected.example ? <div className="field-rule-browser-example"><Text size="xs" c="dimmed">Illustrative example · not a preview</Text><Text size="sm">{selected.example}</Text></div> : null}
+              <div className="field-rule-browser-parameters"><Text fw={700} size="sm">Parameters</Text>
+                {supportedParameters.map((parameter) => <TextInput key={parameter.key} label={parameter.label} required={parameter.required} description={parameter.required ? 'Required' : 'Optional'} placeholder={parameter.placeholder || ''} value={parameters[parameter.key as keyof typeof parameters]} onChange={(event) => { const next = event.currentTarget.value; setParameters((current) => ({ ...current, [parameter.key]: next })); }} />)}
+                {!supportedParameters.length ? <Text size="sm" c="dimmed">No configurable parameters are listed for this rule.</Text> : null}
+                {missingRequired ? <Text size="xs" c="red">Complete the required parameters before applying.</Text> : null}
+                {unsupportedRequired.length ? <Text size="xs" c="red">This rule requires configuration not supported in this field editor: {unsupportedRequired.map((parameter) => parameter.label).join(', ')}. Configure it through its governed design instead.</Text> : null}
+              </div>
+              <div ref={samplesRef} className="field-rule-browser-samples">
+                <Group justify="space-between"><Text fw={700} size="sm">Test the rule</Text><Button size="xs" variant="light" disabled={selected.compatibility === 'INCOMPATIBLE' || Boolean(missingRequired)} loading={preview.isPending && previewCurrent} onClick={() => preview.mutate({ kind, name: selected.name, ...parameters, dataType, count: 3 })}>Try with sample data</Button></Group>
+                <Text size="xs" c="dimmed">Uses fabricated values only. No source database reads, hosted AI, or saved data changes.</Text>
+                {previewCurrent && preview.isError ? <Alert color="yellow" py="xs">Preview is unavailable. Your mapping has not changed. {preview.error instanceof Error ? preview.error.message : 'Try again later.'}</Alert> : null}
+                {previewCurrent && preview.data ? <div aria-live="polite">
+                  <Text size="sm" fw={600}>{preview.data.message}</Text>
+                  {preview.data.status === 'PREVIEWED' && preview.data.samples.length ? <div className="field-rule-browser-sample-values">{preview.data.samples.map((sample, index) => <div key={index}>{sample.input !== null ? <><span>{sample.input}</span><span aria-hidden="true">→</span></> : null}<code>{sample.output === null ? 'NULL' : sample.output}</code></div>)}</div> : null}
+                  {preview.data.warnings.map((warning) => <Text key={warning} size="xs" c="yellow.8">{warning}</Text>)}
+                </div> : null}
+              </div>
+            </> : <div className="field-rule-browser-empty"><IconSearch size={28} /><Text fw={600}>Choose a rule to inspect</Text><Text size="sm" c="dimmed">See its purpose, type compatibility, dependencies and parameters here before changing the field.</Text></div>}
+          </section>
+        </div>
+        <footer className="field-rule-browser-footer">
+          <Button variant="subtle" color="red" disabled={!value} onClick={() => { onApply({ name: null, param1: null, param2: null }); setOpened(false); }}>Clear selection</Button>
+          <Group gap="xs"><Button variant="default" onClick={() => setOpened(false)}>Cancel</Button><Button leftSection={<IconCheck size={15} />} disabled={!selected || loading || selected.compatibility === 'INCOMPATIBLE' || Boolean(missingRequired)} onClick={() => {
+            if (!selected) return;
+            onApply({ name: selected.name, param1: parameters.param1 || null, param2: parameters.param2 || null });
+            setOpened(false);
+          }}>Apply {label.toLowerCase()}</Button></Group>
+        </footer>
+      </div>
+    </Modal>
+  </div>;
+}

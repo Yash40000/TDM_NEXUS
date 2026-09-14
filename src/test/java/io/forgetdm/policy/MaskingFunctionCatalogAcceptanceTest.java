@@ -131,6 +131,8 @@ class MaskingFunctionCatalogAcceptanceTest {
         add(cases, MaskFunction.REDACT_KEEP_LAST4, "99887766", null, null);
         add(cases, MaskFunction.NUMERIC_NOISE, "924.41", "PERCENT:10", "0:1000");
         add(cases, MaskFunction.MIN_MAX, "924.41", "10", "20");
+        add(cases, MaskFunction.NUMERIC_BUCKET, "924.41", "100", "0");
+        add(cases, MaskFunction.DATE_GENERALIZE, "2026-09-09", "MONTH", "yyyy-MM-dd");
         add(cases, MaskFunction.BANK_ACCOUNT, "0012-3456-7890", "KEEP_LAST4", null);
         add(cases, MaskFunction.IBAN, "GB82 WEST 1234 5698 7654 32", "PRESERVE_COUNTRY", "PRESERVE_FORMAT");
         add(cases, MaskFunction.SWIFT_BIC, "BOFAUS3NXXX", "PRESERVE_COUNTRY", null);
@@ -193,6 +195,8 @@ class MaskingFunctionCatalogAcceptanceTest {
         invalidRule(cases, MaskFunction.REDACT, "TOO-LONG", "FULL");
         invalidRule(cases, MaskFunction.NUMERIC_NOISE, "PERCENT:ten", null);
         invalidRule(cases, MaskFunction.MIN_MAX, "20", "10");
+        invalidRule(cases, MaskFunction.NUMERIC_BUCKET, "0", "0");
+        invalidRule(cases, MaskFunction.DATE_GENERALIZE, "QUARTER", "yyyy-MM-dd");
         invalidRule(cases, MaskFunction.BANK_ACCOUNT, "BOGUS", null);
         invalidRule(cases, MaskFunction.IBAN, "BOGUS", null);
         invalidRule(cases, MaskFunction.SWIFT_BIC, "BOGUS", null);

@@ -8,6 +8,7 @@ import org.springframework.stereotype.Service;
 
 import java.net.URI;
 import java.util.*;
+import java.util.regex.Pattern;
 
 /**
  * Orchestrates the TDM assistant: builds a grounded system prompt, runs an OpenAI-style tool loop
@@ -17,6 +18,16 @@ import java.util.*;
  */
 @Service
 public class AiAssistantService {
+
+    private static final Pattern SECRET_ASSIGNMENT = Pattern.compile(
+            "(?i)\\b(?:api[_ -]?key|client[_ -]?secret|password|passwd|access[_ -]?token|authorization)" +
+                    "\\s*[:=]\\s*[\\\"']?[^\\s,;\\\"']{8,}");
+    private static final Pattern EMAIL_VALUE = Pattern.compile(
+            "(?i)(?<![a-z0-9._%+-])[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}(?![a-z0-9._%+-])");
+    private static final Pattern SSN_VALUE = Pattern.compile("(?<!\\d)\\d{3}-\\d{2}-\\d{4}(?!\\d)");
+    private static final Pattern CARD_VALUE = Pattern.compile("(?<!\\d)(?:\\d[ -]?){12,18}\\d(?!\\d)");
+    private static final Pattern HIGH_ENTROPY_VALUE = Pattern.compile(
+            "(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/=_-]{32,}(?![A-Za-z0-9+/=_-])");
 
     private final AiProperties props;
     private final LlmClient llm;
@@ -54,6 +65,142 @@ public class AiAssistantService {
         out.put("default", props.resolveDefaultId(eff));
         return out;
     }
+
+    /** Safe, secret-free catalog for Requirement Studio's explicit AI choice. */
+    public RequirementAiCatalog requirementAiOptions() {
+        List<RequirementAiOption> options = new ArrayList<>();
+        options.add(new RequirementAiOption("deterministic", "Deterministic compiler", "DETERMINISTIC",
+                null, true, false, false,
+                "No model is called and requirement content stays inside ForgeTDM"));
+        Set<String> hostedAllowlist = normalizedRequirementHostedAllowlist();
+        boolean hostedEnabled = props.getRequirements().isHostedEnabled();
+        for (Map.Entry<String, AiProperties.Provider> entry : props.effectiveProviders().entrySet()) {
+            String id = entry.getKey();
+            AiProperties.Provider provider = entry.getValue();
+            if (provider == null || !provider.configured()) continue;
+            if (provider.isLocal()) {
+                if (!literalPrivateEndpoint(provider.getBaseUrl())) continue;
+                options.add(new RequirementAiOption(id, provider.getLabel(), "LOCAL", provider.getModel(),
+                        true, false, false,
+                        "Configured local/private model; availability is checked when analysis starts"));
+                continue;
+            }
+            if (!hostedAllowlist.contains(normalizeProviderId(id)) || !hostedEndpointAllowed(provider.getBaseUrl())
+                    || !hostedModelAllowed(id, provider.getModel())) continue;
+            options.add(new RequirementAiOption(id, provider.getLabel(), "HOSTED", provider.getModel(),
+                    hostedEnabled, true, true, hostedEnabled
+                    ? "Requirement content is sent to the configured hosted provider only after explicit consent"
+                    : "Hosted Requirement Studio AI is disabled by the server administrator"));
+        }
+        return new RequirementAiCatalog(hostedEnabled, List.copyOf(options));
+    }
+
+    /**
+     * Resolve an exact Requirement Studio choice. Blank or "deterministic" is deliberately no-model;
+     * every model-backed choice must name both the exact configured provider and exact configured model.
+     */
+    public Optional<RequirementModelSelection> requirementModelSelection(
+            String providerId, String requestedModel, boolean hostedEgressApproved, String sourceType) {
+        String exactId = providerId == null ? "" : providerId.trim();
+        String exactModel = requestedModel == null ? "" : requestedModel.trim();
+        if (exactId.isBlank() || "deterministic".equalsIgnoreCase(exactId)) {
+            if (!exactModel.isBlank())
+                throw ApiException.bad("A model cannot be supplied when deterministic analysis is selected");
+            if (hostedEgressApproved)
+                throw ApiException.bad("Hosted AI consent is only valid when an eligible hosted provider is selected");
+            return Optional.empty();
+        }
+
+        AiProperties.Provider provider = props.effectiveProviders().get(exactId);
+        if (provider == null)
+            throw ApiException.bad("Requirement AI provider '" + exactId + "' is not configured or allowed");
+        if (!provider.configured())
+            throw ApiException.bad("Requirement AI provider '" + exactId + "' is missing its base URL, model, or API key");
+        if (exactModel.isBlank() || provider.getModel() == null || !exactModel.equals(provider.getModel()))
+            throw ApiException.bad("Requirement AI model must exactly match the configured model for provider '" + exactId + "'");
+
+        if (provider.isLocal()) {
+            if (!literalPrivateEndpoint(provider.getBaseUrl()))
+                throw ApiException.bad("A provider marked local must use a literal loopback, RFC1918, or ULA endpoint");
+            LlmClient.ModelRuntime runtime = llm.runtime(provider);
+            if (!runtime.reachable() || runtime.autoSelected() || !exactModel.equals(runtime.model()))
+                throw ApiException.bad("The exact configured local Requirement AI model is unavailable; no other provider was used");
+            return Optional.of(new RequirementModelSelection(exactId, exactModel, "LOCAL", false));
+        }
+
+        if (!props.getRequirements().isHostedEnabled())
+            throw ApiException.bad("Hosted Requirement Studio AI is disabled by the server administrator");
+        if (!normalizedRequirementHostedAllowlist().contains(normalizeProviderId(exactId)))
+            throw ApiException.bad("Hosted Requirement AI provider '" + exactId + "' is not allowlisted");
+        if (!hostedEndpointAllowed(provider.getBaseUrl()))
+            throw ApiException.bad("Hosted Requirement AI endpoint origin is not present in the server allowlist");
+        if (!hostedModelAllowed(exactId, exactModel))
+            throw ApiException.bad("Hosted Requirement AI provider/model pair is not present in the server allowlist");
+        if (!"MANUAL".equalsIgnoreCase(sourceType))
+            throw ApiException.bad("Hosted Requirement AI is allowed only for manually entered requirement snapshots");
+        if (!hostedEgressApproved)
+            throw ApiException.bad("Explicit hosted AI data-egress consent is required for this analysis");
+        return Optional.of(new RequirementModelSelection(exactId, exactModel, "HOSTED", true));
+    }
+
+    /** Fail closed before hosted egress when obvious secret/PII/high-entropy values are present. */
+    public void assertHostedRequirementContentSafe(String title, String content) {
+        String candidate = String.valueOf(title) + "\n" + String.valueOf(content);
+        if (SECRET_ASSIGNMENT.matcher(candidate).find() || EMAIL_VALUE.matcher(candidate).find()
+                || SSN_VALUE.matcher(candidate).find() || CARD_VALUE.matcher(candidate).find()
+                || containsHighEntropyValue(candidate)) {
+            throw ApiException.bad("Hosted Requirement AI blocked apparent secret, PII, or high-entropy data; " +
+                    "redact values or use deterministic/local analysis");
+        }
+    }
+
+    public boolean isRequirementHostedProvider(String providerId) {
+        if (providerId == null || providerId.isBlank() || "deterministic".equalsIgnoreCase(providerId)) return false;
+        AiProperties.Provider provider = props.effectiveProviders().get(providerId.trim());
+        return provider != null && !provider.isLocal();
+    }
+
+    /** Strict-schema completion for a selection already admitted through the Requirement Studio policy. */
+    public String completeStructuredRequirement(String system, String user, String providerId,
+                                                String requestedModel, boolean hostedEgressApproved,
+                                                String sourceType, JsonNode schema) {
+        return completeStructuredRequirementWithDiagnostics(system, user, providerId, requestedModel,
+                hostedEgressApproved, sourceType, schema).content();
+    }
+
+    /** Requirement-only completion with sanitized provider diagnostics for durable stage evidence. */
+    public StructuredRequirementCompletion completeStructuredRequirementWithDiagnostics(
+            String system, String user, String providerId, String requestedModel,
+            boolean hostedEgressApproved, String sourceType, JsonNode schema) {
+        RequirementModelSelection selection = requirementModelSelection(providerId, requestedModel,
+                hostedEgressApproved, sourceType).orElseThrow(() ->
+                ApiException.bad("A model-backed Requirement AI option must be selected"));
+        if ("HOSTED".equals(selection.mode())) assertHostedRequirementContentSafe("", user);
+        AiProperties.Provider provider = props.effectiveProviders().get(selection.providerId());
+        List<Object> messages = new ArrayList<>();
+        messages.add(Map.of("role", "system", "content", system));
+        messages.add(Map.of("role", "user", "content", user));
+        if ("HOSTED".equals(selection.mode())
+                && "groq".equalsIgnoreCase(selection.providerId())
+                && selection.modelName().toLowerCase(Locale.ROOT).startsWith("openai/gpt-oss-")) {
+            LlmClient.StructuredCompletion completion = llm.groqStructuredCompletion(
+                    provider, selection.modelName(), messages, schema);
+            return new StructuredRequirementCompletion(completion.content(), completion.diagnostic());
+        }
+        JsonNode msg = llm.chat(provider, selection.modelName(), messages, null, schema);
+        return new StructuredRequirementCompletion(msg.path("content").asText(""),
+                new LlmClient.CompletionDiagnostic("COMPLETED", null, null,
+                        null, null, null));
+    }
+
+    public record RequirementAiOption(String id, String label, String mode, String model,
+                                      boolean selectable, boolean consentRequired,
+                                      boolean sendsRequirementContentOffPlatform, String detail) {}
+    public record RequirementAiCatalog(boolean hostedEgressEnabled, List<RequirementAiOption> options) {}
+    public record StructuredRequirementCompletion(String content,
+                                                  LlmClient.CompletionDiagnostic diagnostic) {}
+    public record RequirementModelSelection(String providerId, String modelName, String mode,
+                                            boolean hostedEgressApproved) {}
 
     private AiProperties.Provider resolveProvider(String id) {
         Map<String, AiProperties.Provider> eff = props.effectiveProviders();
@@ -147,6 +294,63 @@ public class AiAssistantService {
             return a == 10 || a == 127 || (a == 172 && b >= 16 && b <= 31)
                     || (a == 192 && b == 168);
         } catch (Exception ignored) { return false; }
+    }
+
+    private Set<String> normalizedRequirementHostedAllowlist() {
+        Set<String> result = new LinkedHashSet<>();
+        for (String value : props.getRequirements().getHostedProviderAllowlist()) {
+            String normalized = normalizeProviderId(value);
+            if (!normalized.isBlank()) result.add(normalized);
+        }
+        return Set.copyOf(result);
+    }
+
+    private Set<String> normalizedRequirementHostedOriginAllowlist() {
+        Set<String> result = new LinkedHashSet<>();
+        for (String value : props.getRequirements().getHostedOriginAllowlist()) {
+            String origin = configuredOrigin(value, true);
+            if (origin != null) result.add(origin);
+        }
+        return Set.copyOf(result);
+    }
+
+    private boolean hostedModelAllowed(String providerId, String model) {
+        if (model == null || model.isBlank()) return false;
+        String requested = normalizeProviderId(providerId) + ":" + model.trim();
+        return props.getRequirements().getHostedModelAllowlist().stream()
+                .filter(Objects::nonNull).map(String::trim).anyMatch(requested::equals);
+    }
+
+    private static String normalizeProviderId(String value) {
+        return value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private boolean hostedEndpointAllowed(String rawUrl) {
+        String origin = configuredOrigin(rawUrl, false);
+        return origin != null && normalizedRequirementHostedOriginAllowlist().contains(origin);
+    }
+
+    private static String configuredOrigin(String rawUrl, boolean requireOriginOnly) {
+        try {
+            URI uri = URI.create(rawUrl);
+            if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null
+                    || uri.getUserInfo() != null || uri.getQuery() != null || uri.getFragment() != null) return null;
+            String path = uri.getPath();
+            if (requireOriginOnly && path != null && !path.isBlank() && !"/".equals(path)) return null;
+            int port = uri.getPort();
+            return "https://" + uri.getHost().toLowerCase(Locale.ROOT) + (port < 0 || port == 443 ? "" : ":" + port);
+        } catch (Exception ignored) { return null; }
+    }
+
+    private static boolean containsHighEntropyValue(String value) {
+        var matcher = HIGH_ENTROPY_VALUE.matcher(value);
+        while (matcher.find()) {
+            String token = matcher.group();
+            boolean letter = token.chars().anyMatch(Character::isLetter);
+            boolean digit = token.chars().anyMatch(Character::isDigit);
+            if (letter && digit) return true;
+        }
+        return false;
     }
 
     /** Whether any AI provider is configured (the agent needs one). */

@@ -15,7 +15,6 @@ import {
   Select,
   SimpleGrid,
   Stack,
-  Switch,
   Table,
   Text,
   TextInput,
@@ -50,7 +49,7 @@ import {
   useCdcPreflight,
   useCdcStatus
 } from './hooks';
-import type { CdcAnchor, CdcChange, VirtOperation } from './types';
+import type { CdcAnchor, CdcApplyResult, CdcChange, VirtOperation } from './types';
 
 const OP_LABEL: Record<string, { label: string; color: string }> = {
   I: { label: 'INSERT', color: 'teal' },
@@ -82,7 +81,7 @@ export function CdcPage() {
   const [schema, setSchema] = useState('');
   const [controlSchema, setControlSchema] = useState('ASN');
   const [targetId, setTargetId] = useState<string | null>(null);
-  const [purge, setPurge] = useState(true);
+  const [applyOutcome, setApplyOutcome] = useState<{ sourceId: number; result: CdcApplyResult } | null>(null);
   const [asOfChangeId, setAsOfChangeId] = useState<number | string>('');
   const [operationId, setOperationId] = useState<string | null>(null);
 
@@ -400,13 +399,6 @@ export function CdcPage() {
                       hideControls
                     />
                   </Tooltip>
-                  <Switch
-                    label="purge"
-                    checked={purge && asOfChangeId === ''}
-                    disabled={asOfChangeId !== ''}
-                    onChange={(e) => setPurge(e.currentTarget.checked)}
-                    size="xs"
-                  />
                   <Button
                     size="xs"
                     leftSection={<IconPlayerPlay size={15} />}
@@ -419,14 +411,12 @@ export function CdcPage() {
                         () =>
                           mutations.apply.mutateAsync({
                             targetDataSourceId: Number(targetId),
-                            purge: through ? false : purge,
+                            purge: false,
                             throughChangeId: through
                           }),
                         (r) => {
-                          const a = r as {
-                            applied: boolean; upserts?: number; deletes?: number;
-                            changesReplayed?: number; reason?: string; pointInTime?: boolean;
-                          };
+                          const a = r as CdcApplyResult;
+                          if (selectedId != null) setApplyOutcome({ sourceId: selectedId, result: a });
                           if (!a.applied) return a.reason ?? 'Nothing to apply';
                           const base = `${a.upserts ?? 0} upsert(s), ${a.deletes ?? 0} delete(s)`;
                           return a.pointInTime
@@ -440,6 +430,11 @@ export function CdcPage() {
                   </Button>
                 </Group>
               </Group>
+              <Alert color="blue" title="Shared CDC history retained" mt="sm">
+                {applyOutcome?.sourceId === selectedId && applyOutcome.result.purgeDeferredReason
+                  ? applyOutcome.result.purgeDeferredReason
+                  : 'Applying changes does not delete buffered history. Dependency-aware cleanup for bookmarks and target checkpoints is not available yet.'}
+              </Alert>
             </Paper>
           )}
 

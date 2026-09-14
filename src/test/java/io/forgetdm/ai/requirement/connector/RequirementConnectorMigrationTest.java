@@ -28,7 +28,8 @@ class RequirementConnectorMigrationTest {
         jdbc.update("insert into forge_groups(id) values (10)");
         ResourceDatabasePopulator migrations = new ResourceDatabasePopulator(
                 new ClassPathResource("db/migration/V99__agent_requirement_studio.sql"),
-                new ClassPathResource("db/migration/V100__agent_requirement_connectors.sql"));
+                new ClassPathResource("db/migration/V100__agent_requirement_connectors.sql"),
+                new ClassPathResource("db/migration/V101__requirement_hosted_ai_evidence.sql"));
         migrations.execute(source);
 
         Set<String> tables = Set.copyOf(jdbc.queryForList(

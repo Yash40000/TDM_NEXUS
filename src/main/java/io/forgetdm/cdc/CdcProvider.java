@@ -78,8 +78,10 @@ public interface CdcProvider {
 
     /**
      * Read pending changes from the log starting at {@code capture.confirmedLsn}, up to
-     * {@code maxChanges} rows or {@code budgetMillis}, then confirm/flush the new LSN so
-     * the server can advance the slot. Only rows actually altered are returned — no rescan.
+     * {@code maxChanges} rows or {@code budgetMillis}. The returned position is a candidate
+     * complete-transaction boundary, not an acknowledgement. The caller must durably commit
+     * the buffer and checkpoint before calling {@link PollResult#acknowledge()}, and must
+     * close the result on every path. Only rows actually altered are returned — no rescan.
      */
     PollResult poll(DataSourceEntity ds, CdcCaptureEntity capture, int maxChanges, long budgetMillis);
 
@@ -98,9 +100,53 @@ public interface CdcProvider {
         public String schema;
         public String table;
         public String op;               // I | U | D
+        /** Stable identity within a capture epoch, supplied only by qualified providers. */
+        public String eventKey;
         public Map<String, String> pk = new LinkedHashMap<>();
+        public Map<String, String> oldKey = new LinkedHashMap<>();
         public Map<String, String> values = new LinkedHashMap<>();
     }
 
-    record PollResult(List<DecodedChange> changes, String confirmedLsn, boolean reachedEnd) {}
+    final class PollResult implements AutoCloseable {
+        private final List<DecodedChange> changes;
+        private final String confirmedLsn;
+        private final boolean reachedEnd;
+        private final Runnable acknowledgement;
+        private final Runnable release;
+        private boolean acknowledged;
+        private boolean closed;
+
+        /** Compatibility for providers without a server-side acknowledgement resource. */
+        public PollResult(List<DecodedChange> changes, String confirmedLsn, boolean reachedEnd) {
+            this(changes, confirmedLsn, reachedEnd, () -> { }, () -> { });
+        }
+
+        public PollResult(List<DecodedChange> changes, String confirmedLsn, boolean reachedEnd,
+                          Runnable acknowledgement, Runnable release) {
+            this.changes = List.copyOf(changes);
+            this.confirmedLsn = confirmedLsn;
+            this.reachedEnd = reachedEnd;
+            this.acknowledgement = java.util.Objects.requireNonNull(acknowledgement);
+            this.release = java.util.Objects.requireNonNull(release);
+        }
+
+        public List<DecodedChange> changes() { return changes; }
+        public String confirmedLsn() { return confirmedLsn; }
+        public boolean reachedEnd() { return reachedEnd; }
+
+        /** Invoke only after the corresponding application transaction has committed. */
+        public synchronized void acknowledge() {
+            if (closed) throw new IllegalStateException("CDC poll result is already closed");
+            if (acknowledged) return;
+            acknowledgement.run();
+            acknowledged = true;
+        }
+
+        /** Closing never acknowledges; a failed application commit leaves source history retained. */
+        @Override public synchronized void close() {
+            if (closed) return;
+            closed = true;
+            release.run();
+        }
+    }
 }

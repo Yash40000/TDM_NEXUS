@@ -57,6 +57,10 @@ export interface CdcApplyResult {
   skippedNoPk?: number;
   tables?: number;
   purgedFromBuffer?: number;
+  purgeDeferred?: boolean;
+  purgeDeferredReason?: string;
+  pointInTime?: boolean;
+  changesReplayed?: number;
   targetDataSourceId?: number;
 }
 

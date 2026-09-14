@@ -1,0 +1,111 @@
+.entity-operation-shell .entity-operation-reuse {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.entity-operation-reuse .entity-plan-guardrails {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  align-items: end;
+}
+
+.entity-operation-reuse .entity-plan-guardrails > svg {
+  display: none;
+}
+
+.entity-operation-reuse .entity-saved-job-choice {
+  width: 100%;
+  min-width: 0;
+}
+
+.entity-operation-volume {
+  display: grid;
+  grid-template-columns: minmax(230px, 1fr) minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+}
+
+.entity-operation-volume .mantine-NumberInput-wrapper {
+  max-width: 260px;
+}
+
+.entity-operation-generation {
+  min-width: 0;
+}
+
+.entity-operation-baselines {
+  padding: 9px 12px;
+  border: 1px solid var(--mantine-color-default-border);
+  border-radius: 6px;
+}
+
+.entity-operation-baselines > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+}
+
+.entity-operation-baselines > summary::after {
+  content: '+';
+  margin-left: auto;
+}
+
+.entity-operation-baselines[open] > summary::after {
+  content: '−';
+}
+
+.entity-operation-baselines[open] > summary {
+  margin-bottom: 12px;
+}
+
+.entity-operation-targets-stage > .entity-operation-stage-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
+  padding: 12px 0;
+  background: var(--mantine-color-body);
+  box-shadow: 0 -6px 12px -10px rgb(0 0 0 / 25%);
+}
+
+.entity-operation-build-status {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+}
+
+.entity-operation-build-status summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--mantine-color-orange-text);
+}
+
+.entity-operation-build-status ul {
+  max-height: 160px;
+  overflow-y: auto;
+  margin: 8px 0 0;
+  padding-left: 20px;
+}
+
+.entity-operation-build-status li + li {
+  margin-top: 5px;
+}
+
+@media (max-width: 760px) {
+  .entity-operation-shell .entity-operation-reuse,
+  .entity-operation-volume {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .entity-operation-targets-stage > .entity-operation-stage-actions {
+    flex-wrap: wrap;
+  }
+
+  .entity-operation-build-status {
+    flex-basis: 100%;
+  }
+}
