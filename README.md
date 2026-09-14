@@ -21,10 +21,81 @@ compiled binaries and runtime logs. After downloading the source ZIP, run `npm c
 secrets using the provided example configuration. Existing saved applications/runs
 live in your metadata database and are not copied by downloading source code.
 
-For a repeatable, key-free **Entity Architecture + API workflow demo**, enable the
-opt-in fixture and use **API Flow Studio → Architecture demo**. The source includes
-its isolated database schema, installer and end-to-end setup script. See
-[portable architecture/API demo setup](docs/enterprise/ARCHITECTURE_API_DEMO.md).
+## Downloaded the ZIP but cannot see saved architectures or flows?
+
+**The source ZIP is not a database backup.** Entity Architecture definitions, saved
+API/agent flows, edits, approvals and run history are stored in the ForgeTDM metadata
+database. Downloading or building this repository does not copy another installation's
+saved workspace, and the bundled demos are **not installed automatically**.
+
+The repository includes portable demo templates, a fictional banking schema and
+authenticated installers. Use the steps below to recreate these examples on a new
+machine after completing normal backend/frontend and metadata-database setup.
+
+### Install the bundled demos on a fresh installation
+
+1. In the PowerShell window used to start the **backend**, set:
+
+   ```powershell
+   $env:FORGETDM_ARCHITECTURE_API_DEMO_ENABLED = "true"
+   ```
+
+   Then start the backend from that same window using your normal startup command.
+   If it was already running, restart it with this flag. Setting the variable in a
+   frontend or separate terminal does not change an already-running backend. For
+   containers/services, set the variable in the backend container/service environment.
+
+2. Start the frontend and sign in as an **administrator**. Use these installation
+   buttons in the studio header:
+
+   | Page and button | Saved examples created |
+   |---|---|
+   | API Flow Studio → **Architecture demo** | Published customer/account/card architecture, its fictional source connection, an API onboarding flow and a failed-card mining flow |
+   | Agent Studio → **Agent architecture demo** | Architecture-discovery coordinator agent plus reusable failed/active-card extraction flows; reuses or installs the architecture/API demo |
+   | Agent Studio → **Performance demo** | Published six-agent performance smoke-test workflow, including the bounded planner/reviewer loop |
+
+3. Browse the resulting architecture under **Entity Architecture → Open entity
+   application**. Open the API and agent examples through each studio's **Saved flows**.
+   Install and browse with the same administrator account: demo definitions are owned
+   by the installer, and the demo architecture is private by default.
+
+**Command-line alternative:** from the extracted project root, with the backend
+running and Python 3 installed, run:
+
+```powershell
+python scripts/demo/setup-architecture-api-demo.py --username admin --agent
+```
+
+The script prompts for your ForgeTDM administrator password without displaying it.
+Replace `admin` with your administrator username if different. The default backend
+URL is `http://localhost:8088`; use `--url https://your-forgetdm-host` for a remote
+installation. This command installs the architecture/API and architecture-agent
+examples; install the performance example separately with **Performance demo**.
+
+Installation saves/publishes demo definitions but does **not** launch data or AI runs.
+No AI key is required to install them. To execute an agent, configure its model and
+provide the required session key in **Run / Test**. Reinstalling preserves existing
+edited demos instead of resetting them. The API setup script's optional `--run` flag
+explicitly approves, executes and verifies the two fictional API examples; omit it
+when you only want to install definitions.
+
+### Bundled examples versus your exact saved workspace
+
+These installers recreate the shipped examples, **not every architecture or flow
+created on the original machine**. Exact saved versions, custom Retail Banking
+architectures, mappings and prior runs require a separately planned metadata-database
+migration or sanitized export/import. External PostgreSQL/Oracle application schemas,
+business records, local demo database files and connection secrets are not in the ZIP.
+Treat database backups as sensitive; do not commit them or API keys to GitHub.
+
+For troubleshooting, check that the backend received the flag, you are signed in as
+the installer administrator, and the frontend points to the intended backend/metadata
+database. Demo IDs are allocated locally; do not reuse old machine-specific URLs.
+An empty Saved flows list on a new database is not proof that source files are missing.
+
+Detailed guides: [Architecture/API setup](docs/enterprise/ARCHITECTURE_API_DEMO.md),
+[Architecture-discovery agent](docs/enterprise/ARCHITECTURE_AGENT_DEMO.md), and
+[Performance agents and limits](docs/enterprise/PERFORMANCE_AGENT_DEMO.md).
 
 ```
  Discover PII  ->  Review & Approve  ->  Generate Policy  ->  Provision (mask-copy /
