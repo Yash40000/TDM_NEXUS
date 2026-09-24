@@ -579,7 +579,7 @@ function synShowRunConfirm(job, summary = null) {
     <div class="modal-head">
       <div>
         <h3>Run saved synthetic job?</h3>
-        <p class="sub tight">Review the plan before ForgeTDM changes data or generates files.</p>
+        <p class="sub tight">Review the plan before Scenara changes data or generates files.</p>
       </div>
       <button type="button" class="small ghost" data-syn-saved-action="close-run-confirm">X</button>
     </div>
@@ -736,7 +736,7 @@ function synSavedJobFlowHtml(job, summary = null) {
     ${synPlanWarnings(summary)}
     <div class="syn-run-english">
       <b>Plain English</b>
-      <p>This will run the saved synthetic design exactly as stored. ${receiver === 'DB' ? `ForgeTDM will ${prepText}, then ${loadText} using ${writeMode}.` : `ForgeTDM will ${loadText}.`} You can watch progress in the Run History tab and cancel while it is active.</p>
+      <p>This will run the saved synthetic design exactly as stored. ${receiver === 'DB' ? `Scenara will ${prepText}, then ${loadText} using ${writeMode}.` : `Scenara will ${loadText}.`} You can watch progress in the Run History tab and cancel while it is active.</p>
     </div>`;
 }
 
@@ -891,7 +891,7 @@ function synSavedJobPowerShellScript(job) {
   const rows = synFormatRows(job.plannedRows || 0);
   const tables = job.tableCount || 0;
   const lines = [
-    '# ForgeTDM saved synthetic job runner',
+    '# Scenara saved synthetic job runner',
     '# Saved job: ' + jobName,
     '# Plan: ' + rows + ' rows across ' + tables + ' table(s)',
     ...synScriptTargetComments(job),
@@ -920,9 +920,9 @@ function synSavedJobPowerShellScript(job) {
     'if (![string]::IsNullOrWhiteSpace($Token)) {',
     '  $Headers["Authorization"] = "Bearer $Token"',
     '} else {',
-    '  if ([string]::IsNullOrWhiteSpace($Username)) { $Username = Read-Host "ForgeTDM username" }',
+    '  if ([string]::IsNullOrWhiteSpace($Username)) { $Username = Read-Host "Scenara username" }',
     '  if ([string]::IsNullOrWhiteSpace($Password)) {',
-    '    $SecurePassword = Read-Host "ForgeTDM password" -AsSecureString',
+    '    $SecurePassword = Read-Host "Scenara password" -AsSecureString',
     '    $Bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($SecurePassword)',
     '    try { $Password = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($Bstr) }',
     '    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($Bstr) }',
@@ -932,10 +932,10 @@ function synSavedJobPowerShellScript(job) {
     '}',
     '',
     '$EncodedJobId = [System.Uri]::EscapeDataString($JobId)',
-    'Write-Host "Launching ForgeTDM saved job $JobName ($JobId)"',
+    'Write-Host "Launching Scenara saved job $JobName ($JobId)"',
     '$Run = Invoke-RestMethod -Uri "$BaseUrl/api/synthetic/saved-jobs/$EncodedJobId/run" -Method Post -ContentType "application/json" -Body "{}" -WebSession $Session -Headers $Headers',
     '$RunId = [string]$Run.id',
-    'if ([string]::IsNullOrWhiteSpace($RunId)) { throw "ForgeTDM did not return a synthetic run id." }',
+    'if ([string]::IsNullOrWhiteSpace($RunId)) { throw "Scenara did not return a synthetic run id." }',
     '$EncodedRunId = [System.Uri]::EscapeDataString($RunId)',
     'Write-Host "Synthetic run id: $RunId"',
     '',
@@ -950,11 +950,11 @@ function synSavedJobPowerShellScript(job) {
     'if ([string]$Status.status -eq "FAILED") {',
     '  $FailureMessage = $Status.error',
     '  if ([string]::IsNullOrWhiteSpace($FailureMessage)) { $FailureMessage = $Status.message }',
-    '  Write-Error ("ForgeTDM job failed: " + $FailureMessage)',
+    '  Write-Error ("Scenara job failed: " + $FailureMessage)',
     '  exit 1',
     '}',
     'if (@("CANCELLED","CANCELED") -contains [string]$Status.status) {',
-    '  Write-Error "ForgeTDM job was cancelled."',
+    '  Write-Error "Scenara job was cancelled."',
     '  exit 2',
     '}',
     '',
@@ -970,7 +970,7 @@ function synSavedJobPowerShellScript(job) {
     '  }',
     '}',
     '',
-    'Write-Host "ForgeTDM saved job completed successfully."',
+    'Write-Host "Scenara saved job completed successfully."',
     'exit 0'
   ];
   return lines.join('\r\n') + '\r\n';
@@ -984,7 +984,7 @@ function synSavedJobBashScript(job) {
   const tables = job.tableCount || 0;
   const lines = [
     '#!/usr/bin/env bash',
-    '# ForgeTDM saved synthetic job runner',
+    '# Scenara saved synthetic job runner',
     '# Saved job: ' + jobName,
     '# Plan: ' + rows + ' rows across ' + tables + ' table(s)',
     ...synScriptTargetComments(job),
@@ -1016,8 +1016,8 @@ function synSavedJobBashScript(job) {
     'if [[ -n "$TOKEN" ]]; then',
     '  AUTH_ARGS=(-H "Authorization: Bearer $TOKEN")',
     'else',
-    '  if [[ -z "$USER_NAME" ]]; then read -r -p "ForgeTDM username: " USER_NAME; fi',
-    '  if [[ -z "$PASSWORD" ]]; then read -r -s -p "ForgeTDM password: " PASSWORD; echo; fi',
+    '  if [[ -z "$USER_NAME" ]]; then read -r -p "Scenara username: " USER_NAME; fi',
+    '  if [[ -z "$PASSWORD" ]]; then read -r -s -p "Scenara password: " PASSWORD; echo; fi',
     '  export USER_NAME PASSWORD',
     '  LOGIN_BODY="$(python3 - <<\'PY\'',
     'import json, os',
@@ -1033,7 +1033,7 @@ function synSavedJobBashScript(job) {
     'PY',
     ')"',
     '',
-    'echo "Launching ForgeTDM saved job $JOB_NAME ($JOB_ID)"',
+    'echo "Launching Scenara saved job $JOB_NAME ($JOB_ID)"',
     'curl -fsS -b "$COOKIE_JAR" "${AUTH_ARGS[@]}" -H "Content-Type: application/json" -X POST -d \'{}\' "$BASE_URL/api/synthetic/saved-jobs/$JOB_ID_ENC/run" > "$STATUS_FILE"',
     '',
     'RUN_ID="$(python3 - "$STATUS_FILE" <<\'PY\'',
@@ -1043,7 +1043,7 @@ function synSavedJobBashScript(job) {
     'print(data.get("id", ""))',
     'PY',
     ')"',
-    'if [[ -z "$RUN_ID" ]]; then echo "ForgeTDM did not return a synthetic run id." >&2; cat "$STATUS_FILE" >&2; exit 1; fi',
+    'if [[ -z "$RUN_ID" ]]; then echo "Scenara did not return a synthetic run id." >&2; cat "$STATUS_FILE" >&2; exit 1; fi',
     '',
     'RUN_ID_ENC="$(python3 - "$RUN_ID" <<\'PY\'',
     'import sys, urllib.parse',
@@ -1071,8 +1071,8 @@ function synSavedJobBashScript(job) {
     '  case "$STATUS" in COMPLETED|FAILED|CANCELLED|CANCELED) break ;; esac',
     'done',
     '',
-    'if [[ "$STATUS" == "FAILED" ]]; then echo "ForgeTDM job failed: ${ERROR:-$MESSAGE}" >&2; exit 1; fi',
-    'if [[ "$STATUS" == "CANCELLED" || "$STATUS" == "CANCELED" ]]; then echo "ForgeTDM job was cancelled." >&2; exit 2; fi',
+    'if [[ "$STATUS" == "FAILED" ]]; then echo "Scenara job failed: ${ERROR:-$MESSAGE}" >&2; exit 1; fi',
+    'if [[ "$STATUS" == "CANCELLED" || "$STATUS" == "CANCELED" ]]; then echo "Scenara job was cancelled." >&2; exit 2; fi',
     '',
     'python3 - "$STATUS_FILE" "$OUTPUT_DIR" <<\'PY\'',
     'import json, os, pathlib, sys',
@@ -1089,7 +1089,7 @@ function synSavedJobBashScript(job) {
     '        print(f"Saved file: {path}")',
     'PY',
     '',
-    'echo "ForgeTDM saved job completed successfully."'
+    'echo "Scenara saved job completed successfully."'
   ];
   return lines.join('\n') + '\n';
 }
@@ -2820,7 +2820,7 @@ function synExecutionChanged(v) {
 
 function synExecutionHint() {
   if (synState.executionMode === 'DISTRIBUTED') {
-    return 'Workers claim persisted ranges through the shared ForgeTDM database. Every worker node must have access to the configured target data source.';
+    return 'Workers claim persisted ranges through the shared Scenara database. Every worker node must have access to the configured target data source.';
   }
   if (synState.executionMode === 'LOCAL_PARTITIONED') {
     return 'One job is divided into deterministic row ranges and processed across local CPU workers. Target preparation runs once.';

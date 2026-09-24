@@ -10,6 +10,37 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class StructuredValueInspectorTest {
+    @Test void inheritsNamedFieldMeaningWithoutClassifyingTheLabelAsPii() {
+        var inspected = StructuredValueInspector.inspect("<r><field name='EMAIL.ADDRESS' position='11'><value>a@example.test</value></field><field name='ACCOUNT.BALANCE'><value>125000.50</value></field></r>");
+        assertEquals(2, inspected.leaves().size());
+        assertEquals(StructuredValueInspector.Format.XML_V2, inspected.format());
+        assertEquals("/r[1]/field[@name='EMAIL.ADDRESS']/value[1]", inspected.leaves().get(0).path());
+        assertEquals("email", inspected.leaves().get(0).semanticName());
+        assertEquals("account_balance", inspected.leaves().get(1).semanticName());
+        assertFalse(inspected.truncated());
+    }
+
+    @Test void unresolvedLabelsAndNamespacesCannotBecomeLegacyWildcardPlans() {
+        assertEquals(StructuredValueInspector.Format.XML_UNRESOLVED_SELECTOR,
+                StructuredValueInspector.inspect("<r><field name='unsafe label'><value>A</value></field></r>").format());
+        assertEquals(StructuredValueInspector.Format.XML_UNRESOLVED_NAMESPACE,
+                StructuredValueInspector.inspect("<r xmlns='urn:example'><email>a@example.test</email></r>").format());
+    }
+
+    @Test void reportsIncompleteCoverageRatherThanClaimingAllLeaves() {
+        var result = StructuredValueInspector.inspect("<r>" + "<c1>value</c1>".repeat(300) + "</r>");
+        assertTrue(result.truncated());
+        assertEquals(256, result.leaves().size());
+        assertEquals(null, result.leaves().get(0).semanticName());
+    }
+
+    @Test void positionalTagsRequireDictionaryEvenWhenValuesLookLikePii() {
+        var inspected = StructuredValueInspector.inspect("<row id='000123'><c1>a@example.test</c1><c2 m='3'>Jordan Mercer</c2></row>");
+        assertEquals(StructuredValueInspector.Format.XML_UNRESOLVED_DICTIONARY, inspected.format());
+        var email = inspected.leaves().stream().filter(l -> l.value().equals("a@example.test")).findFirst().orElseThrow();
+        assertEquals(null, email.semanticName());
+        assertEquals("$/row[1]/c1[1]", email.path());
+    }
 
     @Test
     void decodesTemenosMarksAndKeyValueLeavesWithLogicalPaths() {

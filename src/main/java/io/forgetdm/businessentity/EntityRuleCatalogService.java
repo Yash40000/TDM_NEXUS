@@ -3,6 +3,7 @@ package io.forgetdm.businessentity;
 import io.forgetdm.common.ApiException;
 import io.forgetdm.core.mask.MaskFunction;
 import io.forgetdm.core.synth.Generators;
+import io.forgetdm.core.synth.GeneratorPacks;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
@@ -212,6 +213,17 @@ public class EntityRuleCatalogService {
                     case "LITERAL", "ENUM", "WEIGHTED", "SEQUENCE", "PADDED_SEQUENCE", "API", "COPY", "CASE", "LOOKUP", "TEMPLATE" -> "CONFIGURED";
                     default -> "";
                 };
+        if (GeneratorPacks.contains(name)) {
+            types = String.join(",", GeneratorPacks.types(name).stream().map(t -> switch (t) {
+                case "integer" -> "INTEGER";
+                case "number" -> "DECIMAL";
+                case "boolean" -> "BOOLEAN";
+                default -> "TEXT";
+            }).toList());
+            if (Set.of("DATE_SEQUENCE", "BUSINESS_DATE", "MONTH_END", "LEAP_DAY").contains(name)) types = "DATE,TIMESTAMP,TEXT";
+            if (name.equals("UTC_TIMESTAMP")) types = "TIMESTAMP,TEXT";
+            if (name.equals("UUID_V4")) types = "UUID,TEXT";
+        }
         Metadata meta = m(spec.category(), spec.description(), types, spec.example(), parameters.toArray(Parameter[]::new));
         if (name.equals("API")) return meta.context("Requires an approved endpoint, network access and runtime response handling. The catalogue never makes external calls.", "Approved HTTP endpoint", "Network policy", "Response field mapping");
         if (name.equals("LOOKUP")) return meta.context("Requires a governed parent relationship and the referenced parent-row column.", "Parent relationship", "Parent-row column");

@@ -30,6 +30,18 @@ public class FlowAiTaskService {
     public Map<String, Object> modelViews() {
         var caller = AccessContext.current().orElseThrow(() -> ApiException.forbidden("Authentication required"));
         if (!caller.hasPermission("datascope.read")) throw ApiException.forbidden("Permission required: datascope.read");
+        return configuredModelViews();
+    }
+
+    /** Architecture-optional synthetic payload planning does not require DataScope access. */
+    public Map<String, Object> scenarioDataModelViews() {
+        var caller = AccessContext.current().orElseThrow(() -> ApiException.forbidden("Authentication required"));
+        if (!caller.hasPermission("provision.read") || !caller.hasPermission("assistant.use"))
+            throw ApiException.forbidden("Permissions required: provision.read and assistant.use");
+        return configuredModelViews();
+    }
+
+    private Map<String, Object> configuredModelViews() {
         var models = assistant.requirementAiOptions().options().stream()
                 .filter(option -> !option.mode().equals("DETERMINISTIC"))
                 .map(option -> {

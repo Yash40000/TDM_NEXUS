@@ -101,10 +101,10 @@ test.describe('RBAC-001 feature action gating', () => {
     expect(writes).toEqual([]);
   });
 
-  test('Forge Data Store reader receives grounding evidence without stewardship actions', async ({ page }) => {
+  test('Scenara Data Store reader receives grounding evidence without stewardship actions', async ({ page }) => {
     const writes = await installApiContract(page, ['assistant.use']);
     await page.goto('/intelligence-store');
-    await expect(page.getByRole('heading', { name: 'Forge Data Store' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Scenara Data Store' })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Add knowledge' })).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Synchronize' })).toHaveCount(0);
     expect(writes).toEqual([]);

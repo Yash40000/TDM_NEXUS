@@ -11,6 +11,16 @@ import static org.junit.jupiter.api.Assertions.*;
 class EntityRulePreviewServiceTest {
     private final EntityRulePreviewService service = new EntityRulePreviewService(new EntityRuleCatalogService());
 
+    @Test void expandedPacksAreExecutableThroughTheArchitecturePreview() {
+        for (String name : List.of("BINOMIAL", "EAN13", "LOAN_STATUS", "LOCALE_POSTAL", "BUSINESS_DATE")) {
+            var request = request("GENERATE", name, null, null, "TEXT");
+            var result = service.preview(request);
+            assertEquals("PREVIEWED", result.status(), name);
+            assertEquals(3, result.samples().size());
+            assertEquals(result, service.preview(request));
+        }
+    }
+
     private EntityRulePreviewService.Request request(String kind, String name, String p1, String p2, String type) {
         return new EntityRulePreviewService.Request(kind, name, p1, p2, type, null, 3, 42L);
     }

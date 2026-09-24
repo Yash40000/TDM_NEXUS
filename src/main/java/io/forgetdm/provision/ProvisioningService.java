@@ -1897,6 +1897,7 @@ public class ProvisioningService {
                 ? null : new ArrayList<>(slice.pkValues());
         if (orderedKeys != null) orderedKeys.sort(ProvisioningService::compareStableKeys);
         List<List<String>> keyChunks = orderedKeys == null ? nullableChunk() : chunks(orderedKeys, keyChunkSize);
+        var outputKeyType = orderedKeys == null ? null : io.forgetdm.core.JdbcKeyBinder.column(in, sourceSchema, table, slice.pkColumn());
         long limit = slice.rowLimit() == null || slice.rowLimit() <= 0 ? Long.MAX_VALUE : slice.rowLimit();
         List<String> selectedColumns = plans.stream().map(ColumnPlan::sourceColumn).toList();
         for (List<String> keyChunk : keyChunks) {
@@ -1913,7 +1914,7 @@ public class ProvisioningService {
                     ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
                 statement.setFetchSize(readConfig.fetchRows());
                 int bind = 1;
-                if (keyChunk != null) for (String key : keyChunk) bindValue(statement, bind++, key);
+                if (keyChunk != null) for (String key : keyChunk) io.forgetdm.core.JdbcKeyBinder.bind(statement, bind++, key, outputKeyType);
                 if (keyChunk == null && limit < Integer.MAX_VALUE) statement.setMaxRows((int) limit);
                 try (ResultSet result = statement.executeQuery()) {
                     while (result.next() && rows.size() < limit) {
@@ -2475,8 +2476,12 @@ public class ProvisioningService {
                         ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
                     sel.setFetchSize(readConfig.fetchRows());
                     int bind = 1;
-                    if (chunk != null) for (String value : chunk) bindValue(sel, bind++, value);
-                    if (resuming && resumeAfter != null) bindValue(sel, bind, resumeAfter);
+                    if (chunk != null) {
+                        var keyType = io.forgetdm.core.JdbcKeyBinder.column(in, sourceSchema, sourceTable, pkColumn);
+                        for (String value : chunk) io.forgetdm.core.JdbcKeyBinder.bind(sel, bind++, value, keyType);
+                    }
+                    if (resuming && resumeAfter != null) io.forgetdm.core.JdbcKeyBinder.bind(sel, bind, resumeAfter,
+                            io.forgetdm.core.JdbcKeyBinder.column(in, sourceSchema, sourceTable, resumeColumn));
                     if (chunk == null && effectiveLimit < Integer.MAX_VALUE) sel.setMaxRows((int) effectiveLimit);
                     try (ResultSet rs = sel.executeQuery()) {
                         while (rs.next()) {
@@ -4055,7 +4060,8 @@ public class ProvisioningService {
                     "INSERT INTO " + q(schema, keepTbl) + " (" + q(pkCol) + ") VALUES (?)")) {
                 int n = 0;
                 int batchRows = safeJdbcBatchRows(dialect, 1, 5_000);
-                for (String k : keep) { bindValue(ins, 1, k); ins.addBatch(); if (++n % batchRows == 0) ins.executeBatch(); }
+                var keyType = io.forgetdm.core.JdbcKeyBinder.column(out, schema, table, pkCol);
+                for (String k : keep) { io.forgetdm.core.JdbcKeyBinder.bind(ins, 1, k, keyType); ins.addBatch(); if (++n % batchRows == 0) ins.executeBatch(); }
                 ins.executeBatch();
             }
             try (Statement st = out.createStatement()) {
@@ -4479,20 +4485,6 @@ public class ProvisioningService {
     }
 
     private static boolean condNotBlank(String s) { return s != null && !s.isBlank(); }
-
-    /**
-     * Bind a PK string value with the correct JDBC type.
-     * Integer PK columns cause PostgreSQL to reject setString() with
-     * "operator does not exist: integer = character varying". Parsing to Long first avoids this.
-     */
-    private static void bindValue(PreparedStatement ps, int idx, String value) throws java.sql.SQLException {
-        if (value == null) { ps.setNull(idx, java.sql.Types.VARCHAR); return; }
-        try {
-            ps.setLong(idx, Long.parseLong(value.trim()));
-        } catch (NumberFormatException e) {
-            ps.setString(idx, value);
-        }
-    }
 
     private static String selectWhere(String pkColumn, List<String> keyChunk, String rowFilter, String alias) {
         if (keyChunk != null) {

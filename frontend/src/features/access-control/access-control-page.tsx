@@ -134,7 +134,7 @@ export function AccessControlPage() {
             Access Control
           </Title>
           <Text c="dimmed" size="sm" maw={760}>
-            Manage who can use ForgeTDM and what they can do. Assign least-privilege roles directly or through groups; roles
+            Manage who can use Scenara and what they can do. Assign least-privilege roles directly or through groups; roles
             carry fixed permissions enforced on every API call.
           </Text>
         </div>

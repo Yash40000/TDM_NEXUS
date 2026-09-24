@@ -169,7 +169,7 @@ test.describe('AUTH-003 expired-session browser contract', () => {
     expect(new URL(page.url()).pathname).toBe('/login');
 
     await page.reload();
-    await expect(page.getByRole('heading', { name: 'Sign in to ForgeTDM' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Sign in to Scenara' })).toBeVisible();
     expect(new URL(page.url()).pathname).toBe('/login');
     await submitLogin(page);
     await expect(page.getByText(state.failedLoginMessage, { exact: true })).toHaveCount(1);
@@ -210,7 +210,7 @@ test.describe('AUTH-003 expired-session browser contract', () => {
       })
       .toBe('/login');
 
-    await expect(page.getByRole('heading', { name: 'Sign in to ForgeTDM' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Sign in to Scenara' })).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Synthetic Data Generation' })).toHaveCount(0);
     expect(await page.evaluate(() => sessionStorage.getItem('auth003.protectedExposureObserved'))).toBe('0');
   });

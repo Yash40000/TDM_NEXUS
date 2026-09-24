@@ -1,4 +1,4 @@
-/* ForgeTDM Mapping Designer — visual canvas (Informatica-style).
+/* Scenara Mapping Designer — visual canvas (Informatica-style).
    • Drag tables from the connection tree onto the canvas (or click to drop).
    • Each table node shows its name + columns with input/output ports; wire output→input to define joins.
    • Top bar: join type, add transformations, overview/zoom, auto-layout, clear.

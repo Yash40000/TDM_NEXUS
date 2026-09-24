@@ -19,6 +19,8 @@ import { apiFetch, apiPost } from '@/lib/api';
 import { keys } from '@/lib/keys';
 import { usePermissions } from '@/lib/use-permissions';
 import { RequirementStudio } from './requirement-studio';
+import { ScenarioDataStudio } from './scenario-data-studio';
+import { LinkedBankingStudio } from './linked-banking-studio';
 import { RequirementLibrary } from './requirement-library';
 import { useRequirementList } from './requirement-hooks';
 
@@ -247,6 +249,8 @@ export function SelfServicePage() {
 
         <Tabs value={activeTab || (canUseRequirementStudio ? 'requirements' : canRead ? 'catalog' : 'manage')} onChange={setActiveTab} className="selfx-tabs">
           <Tabs.List>
+            {canRead ? <Tabs.Tab value="test-data" leftSection={<IconCode size={15} />}>Data from test cases</Tabs.Tab> : null}
+            {canRead ? <Tabs.Tab value="linked-banking" leftSection={<IconCode size={15} />}>Linked banking data</Tabs.Tab> : null}
             {canUseRequirementStudio ? <Tabs.Tab value="requirements" leftSection={<IconSparkles size={15} />}>Start from requirement</Tabs.Tab> : null}
             {canRead ? <Tabs.Tab value="catalog" leftSection={<IconSearch size={15} />}>Product catalog ({catalogQuery.data?.length || 0})</Tabs.Tab> : null}
             {canRead || canUseRequirementStudio ? <Tabs.Tab value="requests" leftSection={<IconActivity size={15} />}>My requests ({canUseRequirementStudio ? myRequirements.length : orders.filter((order) => order.requestedBy === myUsername).length})</Tabs.Tab> : null}
@@ -254,6 +258,8 @@ export function SelfServicePage() {
             {canManage ? <Tabs.Tab value="manage" leftSection={<IconAdjustments size={15} />}>Catalog management</Tabs.Tab> : null}
           </Tabs.List>
 
+          {canRead ? <Tabs.Panel value="test-data" pt="md">{activeTab === 'test-data' ? <ScenarioDataStudio /> : null}</Tabs.Panel> : null}
+          {canRead ? <Tabs.Panel value="linked-banking" pt="md">{activeTab === 'linked-banking' ? <LinkedBankingStudio /> : null}</Tabs.Panel> : null}
           {canUseRequirementStudio ? <Tabs.Panel value="requirements" pt="md"><RequirementStudio key={requirementNavigation?.key || 0} initialRequirementId={requirementNavigation?.id} initialStage={requirementNavigation?.stage} /></Tabs.Panel> : null}
           {canRead ? <Tabs.Panel value="catalog" pt="md">
             <Alert color="blue" title="Start from a requirement" mb="md">Direct legacy product requests are retired. Existing catalog definitions remain available for audit. Use the requirement workflow to review and run each test case against a published Entity Architecture.</Alert>
@@ -360,7 +366,7 @@ function RequestModal({ product, draft, setDraft, busy, isAdmin, onClose, onSubm
           </Stack> : null}
 
           {step === 3 ? <Stack gap="lg">
-            <div><Title order={3}>Review the executable request</Title><Text c="dimmed">This is the flow ForgeTDM will submit. No hidden source, policy, or target choices are added here.</Text></div>
+            <div><Title order={3}>Review the executable request</Title><Text c="dimmed">This is the flow Scenara will submit. No hidden source, policy, or target choices are added here.</Text></div>
             <div className="selfx-review-flow">
               <ReviewStep number={1} title="Resolve product" detail={product.label} />
               <ReviewStep number={2} title="Apply conditions" detail={fields.length ? `${fields.length} published input${fields.length === 1 ? '' : 's'}` : 'Approved design unchanged'} />

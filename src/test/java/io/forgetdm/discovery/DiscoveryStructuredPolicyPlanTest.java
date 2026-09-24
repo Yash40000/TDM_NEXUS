@@ -6,8 +6,42 @@ import org.junit.jupiter.api.Test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class DiscoveryStructuredPolicyPlanTest {
+
+    @Test void namedFieldInspectionReviewAndMaskingRetainExactSelectors() {
+        String xml = "<r><field name='EMAIL.ADDRESS'><value>original@example.test</value></field><field name='BALANCE'><value>125000.50</value></field></r>";
+        var inspection = StructuredValueInspector.inspect(xml);
+        String selector = inspection.leaves().get(0).path();
+        ClassificationEntity classification = new ClassificationEntity();
+        classification.setContentFormat(inspection.format().name());
+        classification.setLogicalPaths(selector + " [EMAIL]");
+        classification.setStructuredReview(StructuredReviewCodec.encode(java.util.List.of(
+                new StructuredReviewCodec.Field(selector, "EMAIL", .99, null, "APPROVED", "FIXED", "safe@example.test", null))));
+        String plan = DiscoveryService.structuredMaskingPlan(classification, PiiPatterns.SUGGESTED);
+        assertEquals(selector, StructuredMaskingCodec.decode(plan).rules().get(0).selector());
+        String masked = new io.forgetdm.core.mask.MaskingEngine("fixture").maskStructured(plan, xml, new io.forgetdm.core.mask.MaskContext(1));
+        assertTrue(masked.contains("safe@example.test"));
+        assertTrue(masked.contains("125000.50"));
+        assertFalse(masked.contains("original@example.test"));
+    }
+
+    @Test void partialDiscoveryAndOmittedEvidenceCannotCompile() {
+        var inspection = StructuredValueInspector.inspect("<r>" + "<email>a@example.test</email>".repeat(300) + "</r>");
+        assertEquals("XML_PARTIAL", DiscoveryService.discoveryFormat(inspection.format(), java.util.List.of(inspection), java.util.Map.of(), "$/r[1]/email[1] [EMAIL]"));
+        var small = StructuredValueInspector.inspect("<r><email>a@example.test</email><email>b@example.test</email></r>");
+        var paths = new java.util.LinkedHashSet<>(small.leaves().stream().map(StructuredValueInspector.Leaf::path).toList());
+        assertEquals("XML_PARTIAL", DiscoveryService.discoveryFormat(small.format(), java.util.List.of(small), java.util.Map.of("EMAIL", paths), "$/r[1]/email[1] [EMAIL]"));
+        for (String format : java.util.List.of("XML_PARTIAL", "XML_V2_PARTIAL", "XML_UNRESOLVED_NAMESPACE", "XML_UNRESOLVED_SELECTOR", "XML_UNRESOLVED_DICTIONARY")) {
+            var classification = new ClassificationEntity();
+            classification.setContentFormat(format);
+            classification.setLogicalPaths("/r/email [EMAIL]");
+            assertThrows(io.forgetdm.common.ApiException.class, () -> DiscoveryService.structuredMaskingPlan(classification, PiiPatterns.SUGGESTED));
+        }
+    }
 
     @Test
     void compilesAllApprovedLogicalPathsIntoOnePhysicalColumnPlan() {

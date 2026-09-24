@@ -91,9 +91,9 @@ export function StoryProvisionWorkbench() {
             <Group justify="space-between" align="flex-start" mb="md">
               <div>
                 <Text fw={850} size="lg">Describe the test outcome</Text>
-                <Text size="sm" c="dimmed">Use business language. ForgeTDM resolves technical artifacts and stops at uncertainty.</Text>
+                <Text size="sm" c="dimmed">Use business language. Scenara resolves technical artifacts and stops at uncertainty.</Text>
               </div>
-              <Tooltip label="The model runs on the configured private endpoint. Forge execution remains deterministic.">
+              <Tooltip label="The model runs on the configured private endpoint. Scenara execution remains deterministic.">
                 <Badge color="teal" variant="light" leftSection={<IconShieldCheck size={12} />}>Private AI</Badge>
               </Tooltip>
             </Group>
@@ -143,7 +143,7 @@ export function StoryProvisionWorkbench() {
 
           <Paper className="agent-store-compact" p="md">
             <Group justify="space-between">
-              <Group gap="sm"><ThemeIcon variant="light"><IconDatabaseSearch size={18} /></ThemeIcon><div><Text fw={800}>Forge Data Store</Text><Text size="xs" c="dimmed">Private grounding context</Text></div></Group>
+              <Group gap="sm"><ThemeIcon variant="light"><IconDatabaseSearch size={18} /></ThemeIcon><div><Text fw={800}>Scenara Data Store</Text><Text size="xs" c="dimmed">Private grounding context</Text></div></Group>
               <Badge color={storeQuery.data?.stale ? 'yellow' : 'green'}>{storeQuery.data?.stale ? 'Refresh due' : 'Current'}</Badge>
             </Group>
             <SimpleGrid cols={3} mt="md">
@@ -151,7 +151,7 @@ export function StoryProvisionWorkbench() {
               <Metric label="Types" value={String(storeQuery.data?.types.length || 0)} />
               <Metric label="Evidence" value={String(run?.evidence.length || 0)} />
             </SimpleGrid>
-            <Text size="xs" c="dimmed" mt="sm">{storeQuery.data?.privacyBoundary || 'Metadata and sanitized evidence stay inside ForgeTDM.'}</Text>
+            <Text size="xs" c="dimmed" mt="sm">{storeQuery.data?.privacyBoundary || 'Metadata and sanitized evidence stay inside Scenara.'}</Text>
           </Paper>
 
           <Paper p="md" className="agent-run-picker">
@@ -201,7 +201,7 @@ export function StoryProvisionWorkbench() {
             <Paper className="agent-empty" p="xl">
               <ThemeIcon size={58} variant="light"><IconRobot size={29} /></ThemeIcon>
               <Text fw={850} size="lg">A reviewable plan will appear here</Text>
-              <Text c="dimmed" ta="center" maw={520}>ForgeTDM separates model interpretation from deterministic planning, policy validation and execution. No action runs while a story is being compiled.</Text>
+              <Text c="dimmed" ta="center" maw={520}>Scenara separates model interpretation from deterministic planning, policy validation and execution. No action runs while a story is being compiled.</Text>
             </Paper>
           )}
         </div>

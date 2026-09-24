@@ -13,6 +13,7 @@ public final class GeneratorConfiguration {
     public static void validate(String name, String param1, String param2) {
         String fn = name == null ? "" : name.trim().toUpperCase(Locale.ROOT);
         if (!NAMES.contains(fn)) throw bad("Unknown generator: " + fn);
+        if (GeneratorPacks.contains(fn)) { GeneratorPacks.compile(fn, param1, param2); return; }
         String p1 = blank(param1), p2 = blank(param2);
         switch (fn) {
             case "INT_RANGE" -> integerRange(fn, p1, p2, 0, 100);

@@ -7,7 +7,7 @@ import { apiFetch } from '@/lib/api';
 import type { CatalogItem, CatalogTier } from './types';
 
 /**
- * Each tier is fed by an endpoint ForgeTDM already exposes. The catalogue never fails as a whole:
+ * Each tier is fed by an endpoint Scenara already exposes. The catalogue never fails as a whole:
  * a tier whose endpoint errors simply contributes nothing, so a missing capability degrades to an
  * empty shelf rather than a broken page.
  */

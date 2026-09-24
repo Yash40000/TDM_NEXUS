@@ -21,7 +21,7 @@ export const DETERMINISTIC_REQUIREMENT_AI_OPTION: RequirementAiOption = {
   mode: 'DETERMINISTIC',
   available: true,
   requiresEgressConsent: false,
-  description: 'Default governed analysis. Requirement text stays inside ForgeTDM and no model is called.'
+  description: 'Default governed analysis. Requirement text stays inside Scenara and no model is called.'
 };
 
 export type RequirementAnalysisRequest = {

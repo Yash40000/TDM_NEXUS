@@ -315,8 +315,8 @@
 }
 
 :root[data-forge-theme='soccer-pro'] {
-  --club-name: 'Forge United';
-  --club-logo: 'FU';
+  --club-name: 'Scenara United';
+  --club-logo: 'SU';
   --club-primary: #d00027;
   --club-secondary: #facc15;
   --club-ink: #ffffff;
@@ -8658,7 +8658,7 @@ a {
   .mapx-library, .autop-launch, .unx-safety { position: static; }
   .mapx-workspace { grid-column: span 1 !important; }
 }
-/* Forge private intelligence: restrained operational density, evidence always visible. */
+/* Scenara private intelligence: restrained operational density, evidence always visible. */
 .agent-workbench,
 .intelligence-page {
   --agent-border: light-dark(var(--mantine-color-gray-3), var(--mantine-color-dark-4));

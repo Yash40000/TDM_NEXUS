@@ -53,12 +53,12 @@ function LoginForm() {
         <form onSubmit={submit}>
           <Stack gap="md">
             <div>
-              <div className="forge-brand-mark">FDM</div>
+              <div className="forge-brand-mark" aria-hidden="true">S</div>
               <Title order={2} size="h3" mt="sm">
-                Sign in to ForgeTDM
+                Sign in to Scenara
               </Title>
               <Text size="sm" c="dimmed">
-                Use your ForgeTDM workspace credentials.
+                Use your Scenara workspace credentials.
               </Text>
             </div>
             {error ? (

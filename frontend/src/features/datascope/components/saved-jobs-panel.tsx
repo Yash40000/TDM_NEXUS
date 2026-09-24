@@ -426,7 +426,7 @@ function slug(value: string) {
 /** Same env contract as the classic console's exported runners: FORGETDM_URL + FORGETDM_TOKEN, or FORGETDM_USER/FORGETDM_PASS. */
 function bashRunner(job: SavedDataScopeJob) {
   return `#!/usr/bin/env bash
-# ForgeTDM DataScope runner — ${job.name}
+# Scenara DataScope runner — ${job.name}
 # Scheduler usage: set FORGETDM_URL plus FORGETDM_TOKEN, or FORGETDM_USER/FORGETDM_PASS as a fallback.
 # Cron example: FORGETDM_URL=http://server:8088 FORGETDM_TOKEN=... /path/forgetdm-${slug(job.name)}-datascope-runner.sh
 set -euo pipefail
@@ -443,12 +443,12 @@ echo "Running DataScope job '${job.name}' (${job.id}) against $URL"
 curl -sf -X POST "$URL/api/datascope/saved-jobs/${encodeURIComponent(job.id)}/run" \\
   -H 'Content-Type: application/json' "\${AUTH_ARGS[@]}"
 echo
-echo "Submitted. Track progress in the ForgeTDM Job Monitor."
+echo "Submitted. Track progress in the Scenara Job Monitor."
 `;
 }
 
 function powershellRunner(job: SavedDataScopeJob) {
-  return `# ForgeTDM DataScope runner — ${job.name}
+  return `# Scenara DataScope runner — ${job.name}
 # Scheduler usage: set FORGETDM_URL plus FORGETDM_TOKEN, or FORGETDM_USER/FORGETDM_PASS as a fallback.
 param(
   [string]$Url = $env:FORGETDM_URL,

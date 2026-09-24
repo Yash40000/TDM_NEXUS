@@ -226,7 +226,7 @@ export function DashboardPage() {
         <Stack gap="lg">
           <Group justify="space-between" align="flex-start">
             <div>
-              <Text className="dashboard-kicker">ForgeTDM operations</Text>
+              <Text className="dashboard-kicker">Scenara operations</Text>
               <Title order={1}>Dashboard</Title>
               <Text c="dimmed" maw={760}>
                 A quiet control room for test data work: what is configured, what is running, and what needs review before

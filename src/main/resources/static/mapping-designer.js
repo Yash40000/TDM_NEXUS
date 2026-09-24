@@ -1,4 +1,4 @@
-/* ForgeTDM Mapping Designer — Informatica-style: sources + ER joins → transformation pipeline → target,
+/* Scenara Mapping Designer — Informatica-style: sources + ER joins → transformation pipeline → target,
    compiled to runnable SQL. Reuses globals from app.js: api, esc, $, toast, dataSources, loadSchemas,
    loadTables, refreshShared, dsFillSelect. */
 

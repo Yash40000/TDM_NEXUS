@@ -74,6 +74,13 @@ public final class StructuredMaskingCodec {
         if (value == null || value.isEmpty()) return value;
         Config config = decode(configJson);
         String format = config.format() == null ? "" : config.format().toUpperCase(Locale.ROOT);
+        if (format.endsWith("_PARTIAL") || format.startsWith("XML_UNRESOLVED"))
+            throw new IllegalArgumentException("Structured coverage or XML dictionary/namespace/selector mappings are unresolved; a reviewed supported profile is required before masking");
+        if ("XML_V2".equals(format)) {
+            var rules = config.rules().stream().map(r -> new io.forgetdm.core.temenos.LogicalXmlMasker.Rule(
+                    r.selector(), r.selector(), r.function(), r.salt(), r.param1(), r.param2(), 1, 5_000)).toList();
+            return io.forgetdm.core.temenos.LogicalXmlMasker.mask(value, rules, Map.of(), engine).xml();
+        }
         if ("XML".equals(format)) {
             if (!value.stripLeading().startsWith("<")) return maskUnstructuredScalar(engine, config, value, context);
             return maskXml(engine, config, value, context);
@@ -339,6 +346,18 @@ public final class StructuredMaskingCodec {
             factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
             Document document = factory.newDocumentBuilder().parse(new InputSource(new StringReader(value)));
             Element root = document.getDocumentElement();
+            NodeList elements = document.getElementsByTagName("*");
+            for (int i = 0; i < elements.getLength(); i++) {
+                if (localName(elements.item(i)).matches("c[0-9]+"))
+                    throw new IllegalArgumentException("Positional XML requires dictionary-reviewed XML_V2 selectors; legacy wildcard matching is unsafe");
+            }
+            NodeList wrappers = document.getElementsByTagNameNS("*", "field");
+            if (wrappers.getLength() > 0) {
+                for (int i = 0; i < wrappers.getLength(); i++) {
+                    if (((Element) wrappers.item(i)).hasAttribute("name"))
+                        throw new IllegalArgumentException("Named XML fields require reviewed XML_V2 attribute selectors; legacy positional matching is unsafe");
+                }
+            }
             maskXmlElement(engine, config, root, "$/" + localName(root) + "[1]", context);
 
             TransformerFactory transformers = TransformerFactory.newInstance();
@@ -427,6 +446,8 @@ public final class StructuredMaskingCodec {
 
     public static String normalize(String selector) {
         if (selector == null) return "";
+        // V2 absolute selectors are identity-bearing; never erase their exact occurrences.
+        if (selector.trim().startsWith("/")) return selector.trim();
         return INDEX.matcher(selector.trim()).replaceAll("[*]");
     }
 

@@ -429,7 +429,7 @@ export function CaptureDrawer({
         ) : null}
         {isDb2Zos ? (
           <Alert color="indigo" title="Db2 for z/OS virtualization path">
-            Forge captures a read-only, schema-aware logical baseline over JDBC. POOL can materialize it into a registered target;
+            Scenara captures a read-only, schema-aware logical baseline over JDBC. POOL can materialize it into a registered target;
             ZFS thin-clones the governed manifest and starts an isolated writable Db2-compatible test runtime. Neither option claims
             to clone production z/OS DASD or alter the source subsystem.
           </Alert>

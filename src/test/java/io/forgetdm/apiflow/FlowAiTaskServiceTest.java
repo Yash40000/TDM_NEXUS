@@ -34,6 +34,20 @@ class FlowAiTaskServiceTest {
     }
     @AfterEach void stop() { service.close(); }
 
+    @Test void scenarioModelCatalogDoesNotRequireArchitectureAccessButRequiresAiPermission() {
+        var reader = new io.forgetdm.security.AccessPrincipal(12L, "requester", "Requester", java.util.Set.of(),
+                java.util.Set.of("provision.read", "assistant.use"));
+        io.forgetdm.security.AccessContext.callAs(reader, null, () -> {
+            assertFalse(((List<?>) service.scenarioDataModelViews().get("models")).isEmpty());
+            assertThrows(ApiException.class, () -> service.modelViews());
+            return null;
+        });
+        var noAi = new io.forgetdm.security.AccessPrincipal(12L, "requester", "Requester", java.util.Set.of(), java.util.Set.of("provision.read"));
+        io.forgetdm.security.AccessContext.callAs(noAi, null, () -> {
+            assertThrows(ApiException.class, () -> service.scenarioDataModelViews()); return null;
+        });
+    }
+
     @Test void typedCompletionSendsOnlyExplicitManualInputsWithExactModelAndNoTools() throws Exception {
         when(assistant.completeStructuredRequirement(anyString(),anyString(),eq("groq"),eq("openai/gpt-oss-20b"),eq(true),eq("MANUAL"),any()))
                 .thenReturn("{\"status\":\"FAILED\",\"count\":50,\"needsReview\":false}");

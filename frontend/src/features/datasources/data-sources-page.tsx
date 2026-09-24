@@ -1309,7 +1309,7 @@ function Db2ZosProfileDrawer({
         <div>
           <Text fw={750} size="lg">Remote JES execution profile</Text>
           <Text size="sm" c="dimmed">
-            ForgeTDM streams staged records to a temporary z/OS data set, submits DSNUTILB through z/OSMF,
+            Scenara streams staged records to a temporary z/OS data set, submits DSNUTILB through z/OSMF,
             waits for JES completion, and retains JCL, return codes, row metrics, and spool evidence.
           </Text>
         </div>
@@ -1360,7 +1360,7 @@ function Db2ZosProfileDrawer({
           <Paper withBorder p="md" className="dsx-loader-warning">
             <Group gap="sm" wrap="nowrap" align="flex-start">
               <IconAlertTriangle size={20} color="var(--mantine-color-yellow-6)" />
-              <Text size="sm"><b>Site approval required.</b> Minimal logging reduces utility log volume but changes recovery posture. ForgeTDM emits <span className="dsx-mono-line">LOG NO NOCOPYPEND</span>; backup and recovery remain a Db2 operations responsibility.</Text>
+              <Text size="sm"><b>Site approval required.</b> Minimal logging reduces utility log volume but changes recovery posture. Scenara emits <span className="dsx-mono-line">LOG NO NOCOPYPEND</span>; backup and recovery remain a Db2 operations responsibility.</Text>
             </Group>
           </Paper>
         ) : null}

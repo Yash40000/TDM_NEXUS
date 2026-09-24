@@ -109,13 +109,14 @@ const navigationGroups: NavigationGroup[] = [
       { label: 'Data Topology', href: '/topology', icon: IconTopologyComplex, permission: requireAll('topology.read') },
       { label: 'Entity Architecture', href: '/entity-architecture', icon: IconGitMerge, permission: requireAll('datascope.read') },
       { label: 'Business Entities', href: '/business-entities', icon: IconId, permission: requireAll('datascope.read') },
-      { label: 'Forge Data Store', href: '/intelligence-store', icon: IconDatabaseSearch, permission: requireAll('assistant.use') }
+      { label: 'Scenara Data Store', href: '/intelligence-store', icon: IconDatabaseSearch, permission: requireAll('assistant.use') }
     ]
   },
   {
     label: 'Discover & protect',
     items: [
       { label: 'PII Discovery', href: '/pii-discovery', icon: IconShieldSearch, permission: requireAll('discovery.read') },
+      { label: 'Temenos Masking', href: '/temenos-masking', icon: IconShieldSearch, permission: requireAll('discovery.read') },
       { label: 'Masking Studio', href: '/masking-studio', icon: IconCode, permission: requireAll('policy.read') },
       { label: 'Masking Scripts', href: '/masking-scripts', icon: IconScript, permission: requireAll('policy.read') },
       { label: 'Masking Policies', href: '/masking-policies', icon: IconShieldCheck, permission: requireAll('policy.read') },
@@ -134,6 +135,7 @@ const navigationGroups: NavigationGroup[] = [
       { label: 'Mapping Designer', href: '/mapping-designer', icon: IconArrowsExchange, permission: requireAll('mapping.read') },
       { label: 'API Flow Studio', href: '/flow-studio', icon: IconApi, permission: requireAll('datascope.read') },
       { label: 'Agent Studio', href: '/agent-studio', icon: IconRobot, permission: requireAll('datascope.read') },
+      { label: 'Test Studio', href: '/test-studio', icon: IconFlask, permission: requireAll('provision.read') },
       { label: 'Test project library', href: '/test-library', icon: IconApi, permission: requireAll('datascope.read') },
       { label: 'Synthetic Data', href: '/synthetic', icon: IconFlask, permission: requireAll('synthetic.read') }
     ]
@@ -294,13 +296,13 @@ export function ForgeAppShell({ children }: { children: ReactNode }) {
         <Group h="100%" justify="space-between" wrap="nowrap" className="forge-shell-header-inner">
           <Group gap="sm" wrap="nowrap" className="forge-shell-brand-group">
             <Burger opened={mobileOpened} onClick={mobileNav.toggle} hiddenFrom="md" size="sm" aria-label={mobileOpened ? 'Close navigation' : 'Open navigation'} />
-            <div className="forge-brand-mark">FDM</div>
+            <div className="forge-brand-mark" aria-hidden="true">S</div>
             <div className="forge-brand-copy">
               <Text fw={800} size="sm">
-                ForgeTDM
+                Scenara
               </Text>
               <Text size="xs" c="dimmed">
-                Enterprise data workspace
+                Intelligent Test Data & Automation
               </Text>
             </div>
           </Group>
@@ -317,7 +319,7 @@ export function ForgeAppShell({ children }: { children: ReactNode }) {
                 </Button>
               </Menu.Target>
               <Menu.Dropdown>
-                <Menu.Label>Forge theme</Menu.Label>
+                <Menu.Label>Scenara theme</Menu.Label>
                 {forgeThemes.map((theme) => (
                   <Menu.Item
                     key={theme.value}

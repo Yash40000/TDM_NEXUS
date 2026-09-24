@@ -501,10 +501,12 @@ public class DiscoveryService {
                     .map(StructuredValueInspector.Leaf::value).filter(Objects::nonNull).findFirst().orElse(null);
         }
         Set<String> observedTypes = new LinkedHashSet<>(pathsByType.keySet());
-        boolean pathReviewRequired = format == StructuredValueInspector.Format.XML
+        boolean pathReviewRequired = format.name().startsWith("XML")
                 || observedTypes.size() > 1 || !HOMOGENEOUS_LEAF_MASKS.contains(piiType);
+        String evidence = encodePathEvidence(pathsByType, inspections, piiType);
+        String contentFormat = discoveryFormat(format, inspections, pathsByType, evidence);
         return new Scored(piiType, Math.min(confidence, 0.99), redactSample(truncate(sampleShown)),
-                format.name(), encodePathEvidence(pathsByType, inspections, piiType), pathReviewRequired);
+                contentFormat, evidence, pathReviewRequired || contentFormat.endsWith("_PARTIAL"));
     }
 
     private static String pathName(String path) {
@@ -560,6 +562,21 @@ public class DiscoveryService {
     private static void addPathEvidence(Map<String, LinkedHashSet<String>> evidence, String type, String path) {
         if (path != null && !path.equals("$"))
             evidence.computeIfAbsent(type, ignored -> new LinkedHashSet<>()).add(path);
+    }
+
+    static String discoveryFormat(StructuredValueInspector.Format format,
+                                  List<StructuredValueInspector.Inspection> inspections,
+                                  Map<String, LinkedHashSet<String>> paths, String encoded) {
+        boolean incomplete = inspections.stream().anyMatch(StructuredValueInspector.Inspection::truncated)
+                || inspections.stream().filter(i -> !i.leaves().isEmpty()).map(StructuredValueInspector.Inspection::format).distinct().count() > 1;
+        if (paths.isEmpty()) {
+            incomplete |= inspections.stream().flatMap(i -> i.leaves().stream())
+                    .anyMatch(l -> !"$".equals(l.path()) && (encoded == null || !encoded.contains(l.path() + " [")));
+        } else {
+            incomplete |= paths.entrySet().stream().anyMatch(e -> e.getValue().stream()
+                    .anyMatch(p -> encoded == null || !encoded.contains(p + " [" + e.getKey() + "]")));
+        }
+        return format.name() + (incomplete ? "_PARTIAL" : "");
     }
 
     private static String encodePathEvidence(Map<String, LinkedHashSet<String>> evidence,
@@ -853,6 +870,8 @@ public class DiscoveryService {
     static String structuredMaskingPlan(ClassificationEntity classification,
                                         Map<String, String> suggestedFunctions) {
         if (classification.getContentFormat() == null || classification.getLogicalPaths() == null) return null;
+        if (classification.getContentFormat().endsWith("_PARTIAL") || classification.getContentFormat().startsWith("XML_UNRESOLVED"))
+            throw ApiException.bad("Structured discovery is incomplete, or XML dictionary/namespace/selector mappings are unresolved; cannot create a masking plan");
         List<StructuredReviewCodec.Field> reviewed = StructuredReviewCodec.decode(classification.getStructuredReview());
         if (!reviewed.isEmpty()) {
             List<StructuredMaskingCodec.RuleSpec> approved = reviewed.stream()
@@ -1248,9 +1267,9 @@ public class DiscoveryService {
                 e.setLogicalPaths(null);
                 e.setPathReviewRequired(false);
             } else {
-                e.setContentFormat(inspection.format().name());
                 e.setLogicalPaths(encodePathEvidence(Map.of(), List.of(inspection), piiType));
-                e.setPathReviewRequired(inspection.format() == StructuredValueInspector.Format.XML
+                e.setContentFormat(discoveryFormat(inspection.format(), List.of(inspection), Map.of(), e.getLogicalPaths()));
+                e.setPathReviewRequired(inspection.format().name().startsWith("XML")
                         || !HOMOGENEOUS_LEAF_MASKS.contains(piiType));
             }
             ClassificationEntity saved = classifications.save(e);

@@ -2305,7 +2305,7 @@ function EnterpriseTargetPanel({
 
 function executionHint(mode: string) {
   if (mode === 'DISTRIBUTED') {
-    return 'Workers claim persisted row ranges through the shared ForgeTDM database. Every worker node must reach the target DB.';
+    return 'Workers claim persisted row ranges through the shared Scenara database. Every worker node must reach the target DB.';
   }
   if (mode === 'LOCAL_PARTITIONED') {
     return 'One job is split into deterministic row ranges and processed across local CPU workers. Target prep runs once.';

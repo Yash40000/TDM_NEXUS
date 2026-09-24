@@ -61,7 +61,7 @@ export function CatalogPage() {
             Design test data once. Generate it forever.
           </Title>
           <Text className="cat-hero-sub">
-            Browse ForgeTDM&apos;s reusable design assets — from atomic generators to end-to-end programs — and
+            Browse Scenara&apos;s reusable design assets — from atomic generators to end-to-end programs — and
             compose exactly the data your test needs, on demand, without touching production.
           </Text>
           <Group gap="sm" mt="lg">
@@ -78,7 +78,7 @@ export function CatalogPage() {
 
       <Paper className="forge-card cat-method-card" p="lg">
         <Text size="xs" fw={800} tt="uppercase" c="dimmed" mb="sm">
-          The Forge Method
+          The Scenara Method
         </Text>
         <MethodologyBand />
       </Paper>

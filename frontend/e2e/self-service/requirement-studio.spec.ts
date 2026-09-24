@@ -88,7 +88,7 @@ test('requires explicit hosted-test egress consent and reports the analysis actu
   await page.getByRole('option', { name: /Groq hosted test/ }).click();
 
   await expect(page.getByText('Testing-only hosted AI')).toBeVisible();
-  await expect(page.getByText(/For this one analysis, ForgeTDM sends the requirement title, description, acceptance criteria, requested output, and any clarification answers outside ForgeTDM/)).toBeVisible();
+  await expect(page.getByText(/For this one analysis, Scenara sends the requirement title, description, acceptance criteria, requested output, and any clarification answers outside Scenara/)).toBeVisible();
   await expect(page.getByText(/Database rows and connection credentials are not sent/)).toBeVisible();
   await expect(page.getByRole('button', { name: 'Analyze requirement' })).toBeDisabled();
   await page.getByLabel(/I confirm this requirement contains no credentials/).check();

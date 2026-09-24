@@ -17,6 +17,16 @@ import static org.junit.jupiter.api.Assertions.*;
 class EntityRuleCatalogServiceTest {
     private final EntityRuleCatalogService service = new EntityRuleCatalogService();
 
+    @Test void expandedPacksExposePhysicalTypesAndVisiblePresetSemantics() {
+        for (String name : Set.of("BINOMIAL", "POISSON", "GEOMETRIC", "BOUNDARY_INTEGER"))
+            assertEquals("COMPATIBLE", service.requireItem("GENERATE", name, "INTEGER").compatibility());
+        assertEquals("COMPATIBLE", service.requireItem("GENERATE", "BETA", "NUMBER(10,6)").compatibility());
+        assertEquals("COMPATIBLE", service.requireItem("GENERATE", "BUSINESS_DATE", "DATE").compatibility());
+        assertEquals("COMPATIBLE", service.requireItem("GENERATE", "UUID_V4", "UUID").compatibility());
+        assertEquals("INCOMPATIBLE", service.requireItem("GENERATE", "EAN13", "INTEGER").compatibility());
+        assertTrue(service.requireItem("GENERATE", "LOAN_STATUS", "TEXT").description().contains("Vocabulary preset"));
+    }
+
     @Test
     void inventoryComesExactlyFromRuntimeRegistriesWithoutDuplicatesOrInventedNames() {
         var response = service.catalog(null, null, null, false);

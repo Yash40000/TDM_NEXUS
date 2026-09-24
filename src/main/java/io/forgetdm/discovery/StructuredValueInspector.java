@@ -20,7 +20,7 @@ final class StructuredValueInspector {
     private static final int MAX_DEPTH = 32;
     private static final int MAX_LEAF_CHARS = 2_048;
 
-    enum Format { SCALAR, TEMENOS, XML }
+    enum Format { SCALAR, TEMENOS, XML, XML_V2, XML_UNRESOLVED_NAMESPACE, XML_UNRESOLVED_SELECTOR, XML_UNRESOLVED_DICTIONARY }
 
     record Leaf(String path, String value, String semanticName) {}
     record Inspection(Format format, List<Leaf> leaves, boolean truncated) {}
@@ -116,6 +116,10 @@ final class StructuredValueInspector {
         if (upper.contains("<!DOCTYPE") || upper.contains("<!ENTITY")) return null;
         List<Leaf> leaves = new ArrayList<>();
         boolean truncated = false;
+        boolean namedFields = false;
+        boolean namespaced = false;
+        boolean unresolvedLabel = false;
+        boolean positionalFields = false;
         try {
             XMLInputFactory factory = XMLInputFactory.newFactory();
             set(factory, XMLInputFactory.SUPPORT_DTD, false);
@@ -129,18 +133,27 @@ final class StructuredValueInspector {
                 while (reader.hasNext() && leaves.size() < MAX_LEAVES) {
                     int event = reader.next();
                     if (event == XMLStreamConstants.START_ELEMENT) {
-                        if (stack.size() >= MAX_DEPTH) return new Inspection(Format.XML, List.copyOf(leaves), true);
+                        if (stack.size() >= MAX_DEPTH) { truncated = true; break; }
                         String name = reader.getLocalName();
+                        positionalFields |= name.matches("c[0-9]+");
+                        namespaced |= reader.getNamespaceURI() != null && !reader.getNamespaceURI().isBlank();
                         Map<String, Integer> siblings = childCounts.peek();
                         int occurrence = siblings.merge(name, 1, Integer::sum);
                         String parentPath = stack.isEmpty() ? "$" : stack.peek().path;
-                        String path = parentPath + "/" + name + "[" + occurrence + "]";
+                        String label = "field".equals(name) ? reader.getAttributeValue(null, "name") : null;
+                        boolean stableLabel = label != null && label.matches("[A-Za-z_][A-Za-z0-9_.-]{0,100}");
+                        namedFields |= label != null;
+                        unresolvedLabel |= label != null && !stableLabel;
+                        String path = parentPath + "/" + name + (stableLabel ? "[@name='" + label + "']" : "[" + occurrence + "]");
                         if (!stack.isEmpty()) stack.peek().hasChild = true;
-                        XmlFrame frame = new XmlFrame(path, name);
+                        String logicalName = "field".equals(name) ? reader.getAttributeValue(null, "name") : null;
+                        if (logicalName == null && "value".equals(name) && !stack.isEmpty()) logicalName = stack.peek().logicalName;
+                        XmlFrame frame = new XmlFrame(path, name, logicalName);
                         stack.push(frame);
                         childCounts.push(new LinkedHashMap<>());
                         for (int i = 0; i < reader.getAttributeCount() && leaves.size() < MAX_LEAVES; i++) {
                             String attrName = reader.getAttributeLocalName(i);
+                            if ("field".equals(name) && ("name".equals(attrName) || "position".equals(attrName))) continue;
                             String attrValue = reader.getAttributeValue(i);
                             if (attrValue != null && !attrValue.isBlank()) {
                                 leaves.add(new Leaf(path + "/@" + attrName, bounded(attrValue), semanticAlias(attrName)));
@@ -155,7 +168,9 @@ final class StructuredValueInspector {
                         childCounts.pop();
                         String text = frame.text.toString().trim();
                         if (!frame.hasChild && !text.isBlank()) {
-                            leaves.add(new Leaf(frame.path, bounded(text), semanticAlias(frame.name)));
+                            String semantic = frame.logicalName != null ? semanticAlias(frame.logicalName)
+                                    : (frame.name.equals("value") || frame.name.matches("c[0-9]+") ? null : semanticAlias(frame.name));
+                            leaves.add(new Leaf(frame.path, bounded(text), semantic));
                             if (text.length() > MAX_LEAF_CHARS) truncated = true;
                         }
                     }
@@ -164,7 +179,17 @@ final class StructuredValueInspector {
             } finally {
                 reader.close();
             }
-            return new Inspection(Format.XML, List.copyOf(leaves), truncated);
+            if (positionalFields) {
+                // cN identifies a physical position, not a business field. Never infer a
+                // release/local-dictionary mapping from a sample value or neighboring tag.
+                return new Inspection(Format.XML_UNRESOLVED_DICTIONARY, List.copyOf(leaves), truncated);
+            }
+            if (namedFields) {
+                List<Leaf> strict = leaves.stream().map(l -> new Leaf(l.path().substring(1), l.value(), l.semanticName())).toList();
+                return new Inspection(namespaced ? Format.XML_UNRESOLVED_NAMESPACE
+                        : unresolvedLabel ? Format.XML_UNRESOLVED_SELECTOR : Format.XML_V2, strict, truncated);
+            }
+            return new Inspection(namespaced ? Format.XML_UNRESOLVED_NAMESPACE : Format.XML, List.copyOf(leaves), truncated);
         } catch (Exception ignored) {
             return null;
         }
@@ -211,12 +236,14 @@ final class StructuredValueInspector {
     private static final class XmlFrame {
         private final String path;
         private final String name;
+        private final String logicalName;
         private final StringBuilder text = new StringBuilder();
         private boolean hasChild;
 
-        private XmlFrame(String path, String name) {
+        private XmlFrame(String path, String name, String logicalName) {
             this.path = path;
             this.name = name;
+            this.logicalName = logicalName;
         }
     }
 }

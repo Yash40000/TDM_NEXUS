@@ -187,7 +187,7 @@ export function CdcPage() {
                     </Badge>
                   </Group>
                   <Text size="xs" c="dimmed" mt={4}>
-                    Forge consumes DBA-managed SQL Replication CD tables and checkpoints. It never stops the shared IBM Capture task.
+                    Scenara consumes DBA-managed SQL Replication CD tables and checkpoints. It never stops the shared IBM Capture task.
                   </Text>
                 </div>
                 <TextInput
@@ -712,7 +712,7 @@ function PointInTimeWorkspace({
           )}
           <Group justify="space-between" align="center">
             <Text size="xs" c="dimmed">
-              Timestamp mode uses the time ForgeTDM captured each log change; change # is the exact replay boundary.
+              Timestamp mode uses the time Scenara captured each log change; change # is the exact replay boundary.
             </Text>
             <Button
               leftSection={<IconPlayerPlay size={16} />}

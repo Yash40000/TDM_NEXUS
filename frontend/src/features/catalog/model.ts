@@ -1,7 +1,7 @@
 import type { MethodologyStage, TierDefinition } from './types';
 
 /**
- * The Forge Method — the four-stage lifecycle the catalogue sits inside. Original to ForgeTDM
+ * The Scenara Method — the four-stage lifecycle the catalogue sits inside. Original to Scenara
  * (Model → Design → Provision → Govern); the Design stage is what this page delivers.
  */
 export const FORGE_METHOD: MethodologyStage[] = [

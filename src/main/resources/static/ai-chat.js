@@ -1,4 +1,4 @@
-/* ForgeTDM Copilot — chat widget. Reuses globals from app.js: api, esc, $ (loaded first). */
+/* Scenara Copilot — chat widget. Reuses globals from app.js: api, esc, $ (loaded first). */
 const aiState = { open: false, ready: false, enabled: false, busy: false, hint: '', history: [], pending: null, providers: [], provider: '', model: '' };
 
 /* ---------------- Agentic provisioning (Auto-Provision page) ---------------- */
@@ -125,7 +125,7 @@ async function aiInit() {
     aiBuildProviderPicker();
   } catch (e) { aiState.enabled = false; }
   aiState.hint = aiState.enabled
-    ? "Hi — I'm the ForgeTDM Copilot. Ask about your data sources, masking, subsetting or synthetic data — or tell me what you'd like to run, and I'll set it up for your approval."
+    ? "Hi — I'm the Scenara Copilot. Ask about your data sources, masking, subsetting or synthetic data — or tell me what you'd like to run, and I'll set it up for your approval."
     : "No AI provider is configured yet. Add a free one to test: **Groq** (free tier — set GROQ_API_KEY) or **local Ollama** (set OLLAMA_API_KEY=ollama and run a model), or set **FORGETDM_AI_API_KEY** for OpenAI. See AI_COPILOT_SETUP.txt, then restart.";
   aiRender();
 }

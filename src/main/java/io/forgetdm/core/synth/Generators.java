@@ -20,7 +20,8 @@ import java.util.function.BiFunction;
 
 /**
  * Configurable row-generator library. Each generator: (rowIndex, rng) -> value.
- * Synthetic data carries zero PII by construction.
+ * Generates synthetic test values. Format-valid identifiers may coincide with issued values;
+ * synthetic generation is not a guarantee that a value is unassigned or safe for real-world use.
  */
 public final class Generators {
     private Generators() {}
@@ -131,11 +132,11 @@ public final class Generators {
     }
 
     public static List<String> catalog() {
-        return SPECS.stream().map(GeneratorSpec::name).toList();
+        return catalogDetails().stream().map(GeneratorSpec::name).toList();
     }
 
     public static List<GeneratorSpec> catalogDetails() {
-        return SPECS;
+        return java.util.stream.Stream.concat(SPECS.stream(), GeneratorPacks.specs().stream()).toList();
     }
 
     public static void validateConfiguration(String name, String param1, String param2) {
@@ -167,6 +168,8 @@ public final class Generators {
     public static BiFunction<Long, Random, String> of(String name, String p1, String p2,
                                                        long seed, String namespace, Long sequenceOffset) {
         validateConfiguration(name, p1, p2);
+        if (GeneratorPacks.contains(name.trim().toUpperCase(Locale.ROOT)))
+            return GeneratorPacks.compile(name.trim().toUpperCase(Locale.ROOT), p1, p2);
         switch (name.trim().toUpperCase(Locale.ROOT)) {
             case "FIRST_NAME":
             case "FIRST_NAME_BY_LOCALE": return firstName(p1, p2);
@@ -388,6 +391,19 @@ public final class Generators {
                 .toList();
         if (wanted.isEmpty()) return List.of();
         return rows.stream().filter(row -> wanted.contains(row.split(",")[1].toUpperCase(Locale.ROOT))).toList();
+    }
+
+    /** Strict adapters can reject missing location evidence instead of accepting the legacy fallback. */
+    public static void validateLocationScope(String country, String states) {
+        String code = country == null || country.isBlank() ? "US" : country.trim().toUpperCase(Locale.ROOT);
+        if (!List.of("US", "IN").contains(code)) throw new IllegalArgumentException("Supported location countries: US, IN");
+        if (states == null || states.isBlank() || states.equalsIgnoreCase("ALL")) return;
+        List<String> rows = code.equals("IN") ? INDIA_LOCATIONS : SeedLists.get("cities_us.csv");
+        for (String state : states.split("[|,]", -1)) {
+            String wanted = state.trim().toUpperCase(Locale.ROOT);
+            if (wanted.isEmpty() || rows.stream().noneMatch(row -> row.split(",")[1].equalsIgnoreCase(wanted)))
+                throw new IllegalArgumentException("No seeded location data for state " + wanted + " in " + code);
+        }
     }
 
     private static BiFunction<Long, Random, String> weightedGenerator(String spec) {

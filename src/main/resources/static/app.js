@@ -1,4 +1,4 @@
-/* ForgeTDM console - vanilla JS, no build step */
+/* Scenara console - vanilla JS, no build step */
 const $ = id => document.getElementById(id);
 let currentUser = null;
 let securityState = { users: [], groups: [], roles: [] };
@@ -686,7 +686,7 @@ function renderNativeLoaders() {
     return;
   }
   const ready = rows.filter(r => r.nativeAvailable).length;
-  box.innerHTML = `<div class="row push"><div><h3>Native loader health</h3><p class="sub tight">Fast vendor loaders are optional. If one is not ready, ForgeTDM uses the JDBC fallback.</p></div><span class="pill info">${ready}/${rows.length} ready</span></div>
+  box.innerHTML = `<div class="row push"><div><h3>Native loader health</h3><p class="sub tight">Fast vendor loaders are optional. If one is not ready, Scenara uses the JDBC fallback.</p></div><span class="pill info">${ready}/${rows.length} ready</span></div>
     <div class="ds-cards native-loader-cards">${rows.map(nativeLoaderCard).join('')}</div>`;
 }
 
@@ -3975,7 +3975,7 @@ async function valApplyFix(reportId, i) {
 }
 
 /* ---------- TDM challenge center ---------- */
-/* Top corporate test-data challenges (industry reports, 2025-26), each mapped to the ForgeTDM workflow that addresses it. */
+/* Top corporate test-data challenges (industry reports, 2025-26), each mapped to the Scenara workflow that addresses it. */
 const CHALLENGES = [
   { n: 1, title: 'Slow test data provisioning blocks releases',
     pain: 'Industry surveys attribute ~44% of testing delays to inadequate test data; teams in large banks wait days for a refreshed environment.',
@@ -4015,7 +4015,7 @@ const CHALLENGES = [
     actions: [['Reserve test data', 'reservations', 'res-search-card']] },
   { n: 10, title: 'TDM not wired into CI/CD pipelines',
     pain: 'Legacy TDM assumes manual, waterfall-style requests; agile pipelines need data provisioned on demand, repeatably, per build.',
-    fix: 'Every ForgeTDM action is a REST API call, and seeded determinism makes provisioned data identical run-to-run - call the same job spec from your pipeline.',
+    fix: 'Every Scenara action is a REST API call, and seeded determinism makes provisioned data identical run-to-run - call the same job spec from your pipeline.',
     actions: [['See job API in action', 'jobs', 'job-monitor-card'], ['Audit the evidence', 'audit', null]] }
 ];
 
@@ -4025,7 +4025,7 @@ function renderChallenges() {
   grid.innerHTML = CHALLENGES.map(c => `<div class="challenge-card">
     <div class="challenge-head"><span class="challenge-num">${c.n}</span><b>${esc(c.title)}</b></div>
     <p class="challenge-pain">${esc(c.pain)}</p>
-    <p class="challenge-fix"><span class="pill good">ForgeTDM</span> ${esc(c.fix)}</p>
+    <p class="challenge-fix"><span class="pill good">Scenara</span> ${esc(c.fix)}</p>
     <div class="challenge-actions">${c.actions.map(([label, page, tab]) =>
       `<button class="small" onclick='goTo(${js(page)}, ${tab ? js(tab) : 'null'})'>${esc(label)}</button>`).join('')}</div>
   </div>`).join('');
@@ -6022,7 +6022,7 @@ function renderBusinessEntityModelPane(e, members) {
   return `
     <div class="be-test-card">
       <b>Define the business object</b>
-      <span>Tell ForgeTDM what a "${esc(e.name || 'Customer')}" is made of: the root table that owns the business key, plus every member table across your systems that belongs to it. Everything else on this page — freshness, reservations, capsules, delivery — is built from this model. Tip: start from a DataScope blueprint if the tables are already mapped there; fields below suggest real tables and columns from your connected sources when you focus them.</span>
+      <span>Tell Scenara what a "${esc(e.name || 'Customer')}" is made of: the root table that owns the business key, plus every member table across your systems that belongs to it. Everything else on this page — freshness, reservations, capsules, delivery — is built from this model. Tip: start from a DataScope blueprint if the tables are already mapped there; fields below suggest real tables and columns from your connected sources when you focus them.</span>
     </div>
     <div class="be-form-grid">
       <div><label>Name</label><input id="be-name" value="${esc(e.name || '')}" placeholder="Customer 360"></div>
@@ -6152,7 +6152,7 @@ function renderBusinessEntityFreshnessPane() {
   return `<div class="be-ops">
     <div class="be-test-card">
       <b>Can I trust this data today?</b>
-      <span>Answer that question automatically: set how current each source table must be (SLA), point at a watermark column like updated_at, and ForgeTDM checks it — by polling JDBC directly, on a schedule, or from CDC heartbeats. Stale sources are flagged here, on capsule watermarks, and before runs.</span>
+      <span>Answer that question automatically: set how current each source table must be (SLA), point at a watermark column like updated_at, and Scenara checks it — by polling JDBC directly, on a schedule, or from CDC heartbeats. Stale sources are flagged here, on capsule watermarks, and before runs.</span>
     </div>
     <div class="be-op-card">
       <div class="be-members-head">
@@ -6362,7 +6362,7 @@ function renderBusinessEntityMicrodbPane() {
   return `<div class="be-ops">
     <div class="be-test-card">
       <b>Every customer as its own governed micro-database</b>
-      <span>Pick one real business key (one customer, one account) and ForgeTDM captures that entity's rows from every member table into a capsule: versioned and restorable, encrypted at rest with its own key, freshness-watermarked, and readable only by people you grant access to. Raw PII is never stored — payloads are masked (pick a policy) or kept as row-count pointers. Once captured, the capsule itself can provision test data without touching production again. ON_DEMAND capsules even refresh themselves when read stale.</span>
+      <span>Pick one real business key (one customer, one account) and Scenara captures that entity's rows from every member table into a capsule: versioned and restorable, encrypted at rest with its own key, freshness-watermarked, and readable only by people you grant access to. Raw PII is never stored — payloads are masked (pick a policy) or kept as row-count pointers. Once captured, the capsule itself can provision test data without touching production again. ON_DEMAND capsules even refresh themselves when read stale.</span>
     </div>
     <div class="be-op-card">
       <div class="be-members-head">
@@ -8736,7 +8736,7 @@ function dsSavedJobPowerShellScript(job) {
   const baseUrl = dsRunnerBaseUrl();
   const jobId = String(job.id || ''), jobName = dsOneLine(job.name || 'DataScope job');
   const lines = [
-    '# ForgeTDM saved DataScope job runner',
+    '# Scenara saved DataScope job runner',
     '# Saved job: ' + jobName,
     '# Scheduler usage: set FORGETDM_URL plus FORGETDM_TOKEN, or FORGETDM_USER/FORGETDM_PASS as a fallback.',
     '# Task Scheduler command: powershell -ExecutionPolicy Bypass -File .\\' + `forgetdm-${dsFileSlug(job.name || job.id)}-datascope-runner.ps1`,
@@ -8760,9 +8760,9 @@ function dsSavedJobPowerShellScript(job) {
     'if (![string]::IsNullOrWhiteSpace($Token)) {',
     '  $Headers["Authorization"] = "Bearer $Token"',
     '} else {',
-    '  if ([string]::IsNullOrWhiteSpace($Username)) { $Username = Read-Host "ForgeTDM username" }',
+    '  if ([string]::IsNullOrWhiteSpace($Username)) { $Username = Read-Host "Scenara username" }',
     '  if ([string]::IsNullOrWhiteSpace($Password)) {',
-    '    $SecurePassword = Read-Host "ForgeTDM password" -AsSecureString',
+    '    $SecurePassword = Read-Host "Scenara password" -AsSecureString',
     '    $Bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($SecurePassword)',
     '    try { $Password = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($Bstr) }',
     '    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($Bstr) }',
@@ -8772,10 +8772,10 @@ function dsSavedJobPowerShellScript(job) {
     '}',
     '',
     '$EncodedJobId = [System.Uri]::EscapeDataString($JobId)',
-    'Write-Host "Launching ForgeTDM DataScope job $JobName ($JobId)"',
+    'Write-Host "Launching Scenara DataScope job $JobName ($JobId)"',
     '$Run = Invoke-RestMethod -Uri "$BaseUrl/api/datascope/saved-jobs/$EncodedJobId/run" -Method Post -ContentType "application/json" -Body "{}" -WebSession $Session -Headers $Headers',
     '$RunId = [string]$Run.runId',
-    'if ([string]::IsNullOrWhiteSpace($RunId)) { throw "ForgeTDM did not return a provisioning run id." }',
+    'if ([string]::IsNullOrWhiteSpace($RunId)) { throw "Scenara did not return a provisioning run id." }',
     'if ([string]$Run.status -eq "AWAITING_APPROVAL") {',
     '  Write-Warning "Run $RunId is awaiting maker-checker approval; an approver must sign off before it executes."',
     '  exit 3',
@@ -8790,9 +8790,9 @@ function dsSavedJobPowerShellScript(job) {
     '} while (@("COMPLETED","FAILED","CANCELLED","CANCELED","AWAITING_APPROVAL") -notcontains [string]$Status.status)',
     '',
     'if ([string]$Status.status -eq "AWAITING_APPROVAL") { Write-Warning "Job is awaiting approval."; exit 3 }',
-    'if ([string]$Status.status -eq "FAILED") { Write-Error ("ForgeTDM job failed: " + $Status.message); exit 1 }',
-    'if (@("CANCELLED","CANCELED") -contains [string]$Status.status) { Write-Error "ForgeTDM job was cancelled."; exit 2 }',
-    'Write-Host "ForgeTDM DataScope job completed successfully."',
+    'if ([string]$Status.status -eq "FAILED") { Write-Error ("Scenara job failed: " + $Status.message); exit 1 }',
+    'if (@("CANCELLED","CANCELED") -contains [string]$Status.status) { Write-Error "Scenara job was cancelled."; exit 2 }',
+    'Write-Host "Scenara DataScope job completed successfully."',
     'exit 0'
   ];
   return lines.join('\r\n') + '\r\n';
@@ -8803,7 +8803,7 @@ function dsSavedJobBashScript(job) {
   const jobId = String(job.id || ''), jobName = dsOneLine(job.name || 'DataScope job');
   const lines = [
     '#!/usr/bin/env bash',
-    '# ForgeTDM saved DataScope job runner',
+    '# Scenara saved DataScope job runner',
     '# Saved job: ' + jobName,
     '# Scheduler usage: set FORGETDM_URL plus FORGETDM_TOKEN, or FORGETDM_USER/FORGETDM_PASS as a fallback.',
     '# Cron example: FORGETDM_URL=http://server:8088 FORGETDM_TOKEN=... /path/' + `forgetdm-${dsFileSlug(job.name || job.id)}-datascope-runner.sh`,
@@ -8826,19 +8826,19 @@ function dsSavedJobBashScript(job) {
     'if [[ -n "$TOKEN" ]]; then',
     '  AUTH_ARGS=(-H "Authorization: Bearer $TOKEN")',
     'else',
-    '  if [[ -z "$USER_NAME" ]]; then read -r -p "ForgeTDM username: " USER_NAME; fi',
-    '  if [[ -z "$PASSWORD" ]]; then read -r -s -p "ForgeTDM password: " PASSWORD; echo; fi',
+    '  if [[ -z "$USER_NAME" ]]; then read -r -p "Scenara username: " USER_NAME; fi',
+    '  if [[ -z "$PASSWORD" ]]; then read -r -s -p "Scenara password: " PASSWORD; echo; fi',
     '  LOGIN_BODY="$(USER_NAME="$USER_NAME" PASSWORD="$PASSWORD" python3 -c \'import json,os; print(json.dumps({"username":os.environ["USER_NAME"],"password":os.environ["PASSWORD"]}))\')"',
     '  curl -fsS -c "$COOKIE_JAR" -H "Content-Type: application/json" -d "$LOGIN_BODY" "$BASE_URL/api/auth/login" >/dev/null',
     'fi',
     'ENC() { python3 -c \'import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1], safe=""))\' "$1"; }',
     'JSON() { python3 -c \'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2],""))\' "$1" "$2"; }',
     'JOB_ID_ENC="$(ENC "$JOB_ID")"',
-    'echo "Launching ForgeTDM DataScope job $JOB_NAME ($JOB_ID)"',
+    'echo "Launching Scenara DataScope job $JOB_NAME ($JOB_ID)"',
     'curl -fsS -b "$COOKIE_JAR" "${AUTH_ARGS[@]}" -H "Content-Type: application/json" -X POST -d \'{}\' "$BASE_URL/api/datascope/saved-jobs/$JOB_ID_ENC/run" > "$STATUS_FILE"',
     'RUN_ID="$(JSON "$STATUS_FILE" runId)"',
     'RUN_STATUS="$(JSON "$STATUS_FILE" status)"',
-    'if [[ -z "$RUN_ID" ]]; then echo "ForgeTDM did not return a run id" >&2; exit 1; fi',
+    'if [[ -z "$RUN_ID" ]]; then echo "Scenara did not return a run id" >&2; exit 1; fi',
     'if [[ "$RUN_STATUS" == "AWAITING_APPROVAL" ]]; then echo "Run $RUN_ID is awaiting approval; an approver must sign off." >&2; exit 3; fi',
     'RUN_ID_ENC="$(ENC "$RUN_ID")"',
     'echo "Provision run id: $RUN_ID"',
@@ -8851,10 +8851,10 @@ function dsSavedJobBashScript(job) {
     '  case "$STATUS" in COMPLETED|FAILED|CANCELLED|CANCELED|AWAITING_APPROVAL) break;; esac',
     'done',
     'case "$STATUS" in',
-    '  COMPLETED) echo "ForgeTDM DataScope job completed successfully."; exit 0;;',
+    '  COMPLETED) echo "Scenara DataScope job completed successfully."; exit 0;;',
     '  AWAITING_APPROVAL) echo "Job is awaiting approval." >&2; exit 3;;',
-    '  FAILED) echo "ForgeTDM job failed: $MESSAGE" >&2; exit 1;;',
-    '  *) echo "ForgeTDM job ended: $STATUS" >&2; exit 2;;',
+    '  FAILED) echo "Scenara job failed: $MESSAGE" >&2; exit 1;;',
+    '  *) echo "Scenara job ended: $STATUS" >&2; exit 2;;',
     'esac'
   ];
   return lines.join('\n') + '\n';

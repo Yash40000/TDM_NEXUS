@@ -1,10 +1,48 @@
-# ForgeTDM — Enterprise Test Data Management Platform
+# Scenara — Intelligent Test Data & Automation
+
+Private source repository: [Yash40000/scenara](https://github.com/Yash40000/scenara).
+Download the complete source from **Code → Download ZIP** on the `main` branch.
+Local secrets, compiled output and saved metadata-database contents are not included.
+
+Scenara is the new product name for ForgeTDM. This is a branding change, not a data or configuration migration. Existing `FORGETDM_*` environment variables, `forgetdm` database/package/artifact names, API routes, authentication, browser storage keys, repository URLs and installation paths remain supported and unchanged. Existing saved jobs and historical records are not renamed. The legacy `Managed ForgeTDM artifact` receiver value remains valid for API compatibility.
 
 A full-stack TDM tool synthesizing the best ideas from K2View (entity-based subsetting,
 in-flight masking), CA TDM / Broadcom (deterministic seedlist masking, Find & Reserve),
 IBM Optim (semantic coherence, compare/validate), GenRocket (intelligent synthetic
 generators) and Delphix (self-service provisioning workflow) — in one Java 21 / Java 25 /
 Spring Boot 3 application with a PostgreSQL config database and an embedded web console.
+
+## Test Studio
+
+Open **Test Studio** (`/test-studio`) to import BDD feature files or propose test
+cases from business requirements, review source-linked cases, save immutable
+revisions and generate JSON fixtures through linked data specifications. A bundled
+banking feature works without AI. UI, API, code, performance and other test objectives
+are classified separately from execution: generated fixtures are not passed tests.
+See [supported behavior, API, limits and verification](docs/enterprise/SCENARA_TEST_STUDIO.md).
+The updated backend and Flyway migration V111 are required.
+
+## Architecture-optional test data
+
+**Self Service → Data from test cases** supports reviewed case decomposition,
+JSON Schema/OpenAPI import, reusable generation specifications and JSON downloads
+without a source database or manually drawn Entity Architecture. Database metadata
+discovery is an explicit API/UI opt-in. Optional application setup uses a separately
+requested and approved published API flow; JSON generation never launches it.
+A banking example and `scripts/demo/test-scenario-data.py` work without AI or Testsigma.
+The rule editor and AI planner use Forge's shared generator catalog, with typed
+parameters, repeatable execution and explicit restrictions for external lookups.
+The shared catalog contains **181 entries**, including **51 vocabulary presets**
+and four compatibility aliases. These are not 181 independent algorithms or a
+claim of full GenRocket parity. The JSON workflow enables 179 shared entries plus
+six scenario controls. See [generator coverage and remaining work](docs/enterprise/GENERATOR_COVERAGE.md).
+See [setup, API integration and supported limits](docs/enterprise/SCENARIO_DATA_SERVICE.md).
+
+**Self Service → Linked banking data** adds a reviewed customer/account/card/transaction
+composition with durable ID allocation, nested JSON, ledger/relationship evidence,
+automatically saved settings and exact snapshot replay. Fresh runs do not reuse keys
+within the same Forge allocator. This does not check or load external targets.
+See [banking workflow, API and collision boundaries](docs/enterprise/LINKED_BANKING_DATA.md).
 
 ## Java runtime and source setup
 
@@ -24,7 +62,7 @@ live in your metadata database and are not copied by downloading source code.
 ## Downloaded the ZIP but cannot see saved architectures or flows?
 
 **The source ZIP is not a database backup.** Entity Architecture definitions, saved
-API/agent flows, edits, approvals and run history are stored in the ForgeTDM metadata
+API/agent flows, edits, approvals and run history are stored in the Scenara metadata
 database. Downloading or building this repository does not copy another installation's
 saved workspace, and the bundled demos are **not installed automatically**.
 
@@ -66,7 +104,7 @@ running and Python 3 installed, run:
 python scripts/demo/setup-architecture-api-demo.py --username admin --agent
 ```
 
-The script prompts for your ForgeTDM administrator password without displaying it.
+The script prompts for your Scenara administrator password without displaying it.
 Replace `admin` with your administrator username if different. The default backend
 URL is `http://localhost:8088`; use `--url https://your-forgetdm-host` for a remote
 installation. This command installs the architecture/API and architecture-agent
@@ -105,9 +143,9 @@ Detailed guides: [Architecture/API setup](docs/enterprise/ARCHITECTURE_API_DEMO.
 
 ## Capability map
 
-Detailed masking explanation: [How Masking Works in ForgeTDM](docs/HOW_MASKING_WORKS.md).
+Detailed masking explanation: [How Masking Works in Scenara](docs/HOW_MASKING_WORKS.md).
 
-| Capability | How ForgeTDM does it |
+| Capability | How Scenara does it |
 |---|---|
 | **PII discovery** | Dual-signal scan: column-name regex (60%) + sampled-value regex & Luhn analysis (40%) → confidence-scored review queue → one-click policy generation |
 | **Masking** | Deterministic HMAC-SHA256 keyed on a project secret. Same input ⇒ same output across every table, DB, and run — with **zero shared state** (no XREF tables). Irreversible by construction. |
@@ -131,7 +169,7 @@ Detailed masking explanation: [How Masking Works in ForgeTDM](docs/HOW_MASKING_W
 
 Modeled on the Delphix architecture, one level up from the block device:
 
-| Delphix concept | ForgeTDM analog |
+| Delphix concept | Scenara analog |
 |---|---|
 | Dedicated storage pool (ZFS) | `ChunkStore`: pool directory of SHA-256-addressed, compressed chunks with optional authenticated AES-256-GCM encryption |
 | Backup/log ingestion per DB type | JDBC ingestion from any registered source (Postgres, Oracle, DB2, SQL Server, H2), rows streamed in PK order |
@@ -139,7 +177,7 @@ Modeled on the Delphix architecture, one level up from the block device:
 | Dedup + compression | Content addressing — identical row batches across snapshots are stored once; all chunks gzip'd |
 | TimeFlow metadata store | `timeflows` + `virtual_snapshots` tables: dSource timeflows, per-VDB timeflows branched from a parent snapshot |
 | Copy-on-write writable layer | VDB materialized from shared pool chunks into its own H2 file (or a real target DB); base chunks are immutable |
-| Mount/export to target server | VDB auto-registered as a ForgeTDM data source, usable by masking/subsetting/validation |
+| Mount/export to target server | VDB auto-registered as a Scenara data source, usable by masking/subsetting/validation |
 | Snapshots/bookmarks = metadata + changed blocks | Re-ingesting a VDB stores only chunks whose content changed; bookmark = named snapshot on the VDB timeflow |
 | DB-specific recovery logic | Dialect-aware DDL type mapping + batched inserts on materialize (Postgres / Oracle / DB2 / SQL Server / H2) |
 
@@ -155,9 +193,9 @@ the copy-on-write storage pool:
 | Thin VDB, minutes, ~no space | `docker run` from the snapshot image — seconds at any size; reads come from shared image layers at runtime |
 | Per-VDB writable layer | the container's overlay2 writable layer — holds only blocks the VDB changes |
 | Bookmark = metadata + changed blocks | clean stop → `docker commit` → restart; the commit layer holds only changed files |
-| Mount/export | published Postgres port, auto-registered as a ForgeTDM data source |
+| Mount/export | published Postgres port, auto-registered as a Scenara data source |
 
-Requirements: Docker Desktop/Engine running where ForgeTDM runs; the Postgres source
+Requirements: Docker Desktop/Engine running where Scenara runs; the Postgres source
 must accept replication connections (`pg_hba.conf`: `host replication all <net> scram-sha-256`)
 from a user with the `REPLICATION` role. CoW granularity is per file (Postgres segments
 tables at 1 GB), so first-write copy-up is bounded at 1 GB per touched segment — the same
@@ -169,8 +207,8 @@ and no point-in-time provisioning between snapshots.
 ### ZFS engine provider (real block-level storage pool — all five DB types)
 
 The ZFS provider mirrors the Delphix architecture 1:1 — including the part Delphix
-ships as a separate appliance. ForgeTDM is the management plane; a Linux **engine
-host** (reached over SSH, or local when ForgeTDM runs on it) owns a real ZFS pool:
+ships as a separate appliance. Scenara is the management plane; a Linux **engine
+host** (reached over SSH, or local when Scenara runs on it) owns a real ZFS pool:
 
 | Delphix | ZFS provider |
 |---|---|
@@ -213,13 +251,13 @@ sudo zpool create tank /var/lib/forgetdm-pool.img
 sudo zfs create -o compression=lz4 tank/forgetdm
 ```
 
-Then key-based SSH from the ForgeTDM machine (`ssh-copy-id root@engine-host`) and configure:
+Then key-based SSH from the Scenara machine (`ssh-copy-id root@engine-host`) and configure:
 
 ```yaml
 forgetdm:
   virtualization:
     zfs:
-      host: engine-host          # empty = ForgeTDM runs on the engine itself
+      host: engine-host          # empty = Scenara runs on the engine itself
       ssh-user: root
       pool: tank/forgetdm
       localhost-alias: 192.168.1.50   # this machine's address as the engine sees it
@@ -247,7 +285,7 @@ across restarts. DB2 z/OS sources (`DB2ZOS`) provision into the same DB2 LUW con
 which is suitable for dev/test cross-platform usage.
 
 **Oracle VDB prerequisites** — `gvenzl/oracle-free` is an Oracle-approved free tier image.
-ForgeTDM uses Oracle Free 23c (XE-compatible). The container signals readiness via Docker
+Scenara uses Oracle Free 23c (XE-compatible). The container signals readiness via Docker
 health check. Connect as `system/<oracle-sys-password>` to the VDB.
 
 Refresh and rewind follow Delphix timeflow semantics: each one branches a new timeflow
@@ -256,7 +294,7 @@ every branch remains rewindable forever.
 
 #### LogSync — continuous WAL streaming (Postgres + ZFS)
 
-Enable LogSync on a ZFS dSource to ship WAL continuously between snapshots. ForgeTDM
+Enable LogSync on a ZFS dSource to ship WAL continuously between snapshots. Scenara
 starts a `pg_receivewal` container with a dedicated replication slot on the source
 Postgres:
 
@@ -273,7 +311,7 @@ host  replication  all  <engine-ip>/32  md5
 ```
 
 Once LogSync is running, provision a VDB with a `pointInTime` field
-(`2024-06-01T14:30:00`) and ForgeTDM will clone the nearest snapshot ≤ the target
+(`2024-06-01T14:30:00`) and Scenara will clone the nearest snapshot ≤ the target
 time, write `recovery.signal` + `recovery_target_time` into the clone, and start
 Postgres — it replays WAL to the exact second then promotes.
 
@@ -298,7 +336,7 @@ the VDB on that host.
 
 #### SQL Server on the ZFS engine
 
-Supported for ZFS provider when the source is a SQL Server instance. ForgeTDM:
+Supported for ZFS provider when the source is a SQL Server instance. Scenara:
 1. Issues `BACKUP DATABASE ... TO DISK` via JDBC (file lands in `mssqlSourceBackupDir`).
 2. An ephemeral mssql container on the engine restores it into the dSource ZFS dataset.
 3. `sp_detach_db` leaves the `.mdf`/`.ldf` files on ZFS.
@@ -358,13 +396,13 @@ prepared statements).
 docker compose up --build
 # open http://localhost:8088
 ```
-This starts: ForgeTDM (8088) + its Postgres config DB (5432) + a demo **source** bank DB
+This starts: Scenara (8088) + its Postgres config DB (5432) + a demo **source** bank DB
 with realistic PII (5433) + an empty **target** QA DB (5434).
 
 ### 5-minute demo walkthrough
 1. **Data Sources** → register both demo DBs:
    - `bank-demo` · SOURCE · `jdbc:postgresql://bank-demo:5432/bankdemo` · demo / demo
-     (use `jdbc:postgresql://localhost:5433/bankdemo` if running ForgeTDM outside Docker)
+     (use `jdbc:postgresql://localhost:5433/bankdemo` if running Scenara outside Docker)
    - `bank-qa` · TARGET · `jdbc:postgresql://bank-qa:5432/bankqa` · demo / demo
      (or `localhost:5434` outside Docker)
    Click **Test** on each.
@@ -394,6 +432,12 @@ tables (provisioning copies data, not DDL).
 | `FORGETDM_DB_URL` | `jdbc:postgresql://localhost:5432/forgetdm` | Config DB |
 | `FORGETDM_DB_USER` / `FORGETDM_DB_PASS` | `forgetdm` | Config DB credentials |
 | `FORGETDM_MASKING_SECRET` | `change-me-in-production` | **The determinism key.** Same secret ⇒ same masked values forever. Rotating it re-keys every masked output. Guard it like a password. |
+
+## Temenos Oracle correctness pilot
+
+Open **Discover & Protect → Temenos Masking** (`/temenos-masking`) for a fictional Customer/Account masking pilot and read-only Oracle metadata inspection. This is not a certified TAFJ installation or a database write-back feature. See [pilot usage, safety boundaries and remaining acceptance gates](docs/enterprise/TEMENOS_CUSTOMER_ACCOUNT_PILOT.md).
+
+The **Connected workspace** tab adds opt-in Oracle/PostgreSQL demo installation (three fictional XML tables and views), reviewable dictionary mappings, saved definitions, Q1/Q2 multi-table subsetting, orphan checks and masked JSON export. Extraction never updates source records. See [connected demo setup, usage and supported limits](docs/enterprise/TEMENOS_CONNECTED_WORKSPACE.md).
 
 ## Tests
 ```bash

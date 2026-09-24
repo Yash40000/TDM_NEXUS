@@ -89,7 +89,7 @@ export function PermissionPreview({
   if (isAdminPermissionSet(permissions)) {
     return (
       <Alert color="red" variant="light" title="Full administrator access">
-        This grants every permission across ForgeTDM, including security administration.
+        This grants every permission across Scenara, including security administration.
       </Alert>
     );
   }

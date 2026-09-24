@@ -123,7 +123,7 @@ export function DataExplorerPage() {
     const keys = keyValues(row, result.primaryKeys);
     const ok = await confirm({
       title: 'Delete database row',
-      message: `Delete the row identified by ${Object.entries(keys).map(([key, value]) => `${key}=${display(value)}`).join(', ')}?\n\nThis changes the connected database and cannot be undone by ForgeTDM.`,
+      message: `Delete the row identified by ${Object.entries(keys).map(([key, value]) => `${key}=${display(value)}`).join(', ')}?\n\nThis changes the connected database and cannot be undone by Scenara.`,
       okText: 'Delete row',
       danger: true
     });

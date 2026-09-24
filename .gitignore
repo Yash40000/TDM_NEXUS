@@ -73,3 +73,10 @@ docs/enterprise/qib-*
 *.log
 *.err
 *.out
+# Isolated scenario-data verification output (never source or demo data).
+/target-data-spec/
+
+# Empty files left by local shell probes; not project source.
+/cmd
+/ver
+/where
