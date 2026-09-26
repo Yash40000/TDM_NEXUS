@@ -8,3 +8,8 @@ import type { UnstructuredCapabilities, UnstructuredJob, UnstructuredProfile } f
 export const useUnstructuredProfiles = () => useQuery({ queryKey: keys.unstructured.profiles, queryFn: () => apiFetch<UnstructuredProfile[]>('/api/unstructured/profiles') });
 export const useUnstructuredJobs = () => useQuery({ queryKey: keys.unstructured.jobs, queryFn: () => apiFetch<UnstructuredJob[]>('/api/unstructured/jobs'), refetchInterval: 2000 });
 export const useUnstructuredCapabilities = () => useQuery({ queryKey: keys.unstructured.capabilities, queryFn: () => apiFetch<UnstructuredCapabilities>('/api/unstructured/capabilities') });
+
+export const useUnstructuredFunctions = () => useQuery({
+  queryKey: ['unstructured-function-catalog'],
+  queryFn: () => apiFetch<{ functions: string[]; scripts: { name: string; description?: string | null }[] }>('/api/unstructured/functions')
+});

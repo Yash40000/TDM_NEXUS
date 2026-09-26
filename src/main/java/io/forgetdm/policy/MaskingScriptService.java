@@ -60,6 +60,15 @@ public class MaskingScriptService {
     }
 
     public MaskingScriptEntity save(MaskingScriptEntity in) {
+        return saveInternal(in, false, false, null);
+    }
+
+    @org.springframework.transaction.annotation.Transactional
+    public MaskingScriptEntity saveReviewed(MaskingScriptEntity in, boolean createOnly, Instant expectedUpdatedAt) {
+        return saveInternal(in, true, createOnly, expectedUpdatedAt);
+    }
+
+    private MaskingScriptEntity saveInternal(MaskingScriptEntity in, boolean reviewed, boolean createOnly, Instant expectedUpdatedAt) {
         if (in == null || in.getName() == null || in.getName().isBlank())
             throw ApiException.bad("Script name is required (e.g. bank-a.custom-ref)");
         String name = in.getName().trim().toLowerCase(Locale.ROOT);
@@ -72,7 +81,12 @@ public class MaskingScriptService {
         String syntaxError = engine.checkScriptSyntax(in.getLuaSource());
         if (syntaxError != null)
             throw ApiException.bad("Lua syntax error — " + syntaxError);
-        MaskingScriptEntity e = repo.findByNameIgnoreCase(name).orElseGet(MaskingScriptEntity::new);
+        // Resolve once: a create-only request must never re-read and overwrite a concurrently created name.
+        MaskingScriptEntity e = (reviewed ? repo.lockByName(name) : repo.findByNameIgnoreCase(name)).orElseGet(MaskingScriptEntity::new);
+        if (reviewed && createOnly && e.getId() != null)
+            throw ApiException.conflict("That name already exists. Choose a different name for the copy.");
+        if (reviewed && !createOnly && (e.getId() == null || expectedUpdatedAt == null || !expectedUpdatedAt.equals(e.getUpdatedAt())))
+            throw ApiException.conflict("Saved script changed or was removed. Reload it before updating.");
         boolean update = e.getId() != null;
         if (e.getId() != null) requireEditable(e);
         if (e.getId() == null) {
@@ -82,7 +96,8 @@ public class MaskingScriptService {
         e.setDescription(in.getDescription() == null || in.getDescription().isBlank() ? null : in.getDescription().trim());
         e.setLuaSource(in.getLuaSource());
         e.setVisibility("PRIVATE".equalsIgnoreCase(in.getVisibility()) ? "PRIVATE" : "GLOBAL");
-        e.setUpdatedAt(Instant.now());
+        // PostgreSQL timestamps have microsecond precision; return the same revision precision we persist.
+        e.setUpdatedAt(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS));
         MaskingScriptEntity saved = repo.save(e);
         audit.record(currentUser(), "MASKING_SCRIPT_SAVED", "MASKING", "MASKING_SCRIPT",
                 String.valueOf(saved.getId()), saved.getName(), "SUCCESS",

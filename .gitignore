@@ -39,6 +39,7 @@ docs/rfp/
 # Personal and presentation-only material is not part of the runnable product.
 *.ppt
 *.pptx
+!docs/client/SCENARA_TECHNICAL_SPECIFICATION.pptx
 *.doc
 *.docx
 *.pdf
@@ -80,3 +81,6 @@ docs/enterprise/qib-*
 /cmd
 /ver
 /where
+
+# Local source archives are not the portable source distribution.
+/_backups/

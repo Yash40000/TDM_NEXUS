@@ -78,6 +78,8 @@ public class SyntheticGenService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private BusinessEntityExecutionLogService executionLogs;
     @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private io.forgetdm.diagnostics.RunDiagnostics diagnostics;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
     private BusinessEntityExecutionOutputService executionOutputs;
     private static final long STREAMING_DB_ROW_THRESHOLD = 500_000L;
     private static final int MAX_STREAMING_FK_POOL_VALUES = 200_000;
@@ -360,9 +362,12 @@ public class SyntheticGenService {
 
     public Map<String, Object> generate(GenPlan plan) {
         String actor = requesterName();
+        String diagnosticId = "direct-" + UUID.randomUUID();
+        Long diagnosticOwner = io.forgetdm.security.AccessContext.current().map(io.forgetdm.security.AccessPrincipal::userId).orElse(null);
         GenPlan effectivePlan = plan;
         String planHash = sha256Hex(safePlanJson(plan));
         List<String> locks = new ArrayList<>();
+        if (diagnostics != null) diagnostics.emit("GENERATION", diagnosticId, diagnosticOwner, "PREFLIGHT_STARTED", "INFO", "VALIDATING", Map.of(), null);
         try {
             assertAuthorizedTargets(plan);
             enforceControlledTargetGovernance(plan, null);
@@ -373,11 +378,14 @@ public class SyntheticGenService {
             effectivePlan = materializeFreshIdentityRanges(plan);
             planHash = sha256Hex(safePlanJson(effectivePlan));
             auditDirectGeneration(effectivePlan, actor, planHash, "STARTED", "SUCCESS", null);
+            if (diagnostics != null) diagnostics.emit("GENERATION", diagnosticId, diagnosticOwner, "RUN_STARTED", "INFO", "RUNNING", Map.of("plannedRows", requestedRows(effectivePlan)), null);
             Map<String, Object> result = generate(effectivePlan, NO_PROGRESS);
             auditDirectGeneration(effectivePlan, actor, planHash, "COMPLETED", "SUCCESS", null);
+            if (diagnostics != null) diagnostics.emit("GENERATION", diagnosticId, diagnosticOwner, "RUN_FINISHED", "INFO", "COMPLETED", Map.of("plannedRows", requestedRows(effectivePlan)), null);
             return result;
         } catch (RuntimeException e) {
             auditDirectGeneration(effectivePlan, actor, planHash, "FAILED", "FAILURE", e);
+            if (diagnostics != null) diagnostics.emit("GENERATION", diagnosticId, diagnosticOwner, "RUN_EXCEPTION", "ERROR", "FAILED", Map.of(), e);
             throw e;
         } finally {
             releaseTargetLocks(locks);
@@ -798,6 +806,8 @@ public class SyntheticGenService {
                         job.result = partial.partialResult();
                     }
                     job.error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+                    if (diagnostics != null) diagnostics.emit("GENERATION", job.id, job.ownerUserId,
+                            "RUN_EXCEPTION", "ERROR", "FAILED", Map.of("phase", Objects.toString(job.stage, "execution")), e);
                     job.message = job.error;
                     job.stage = "Failed";
                     job.status = "FAILED";
@@ -2008,6 +2018,9 @@ public class SyntheticGenService {
     }
 
     private void updateJob(SyntheticJob job, int percent, String stage, String message) {
+        if (diagnostics != null && !java.util.Objects.equals(job.stage, stage))
+            diagnostics.emit("GENERATION", job.id, job.ownerUserId, "PHASE_STARTED", "INFO", job.status,
+                    Map.of("phase", stage == null ? "" : stage, "rowsProcessed", job.rowsDone, "plannedRows", job.plannedRows), null);
         job.percent = Math.max(job.percent, Math.max(0, Math.min(100, percent)));
         job.stage = stage == null || stage.isBlank() ? job.stage : stage;
         job.message = message == null || message.isBlank() ? job.stage : message;
@@ -2156,6 +2169,9 @@ public class SyntheticGenService {
     }
 
     private void executionLogSyntheticTerminal(SyntheticJob job) {
+        if (diagnostics != null && job != null) diagnostics.emit("GENERATION", job.id, job.ownerUserId,
+                "RUN_FINISHED", "FAILED".equals(job.status) ? "ERROR" : "INFO", job.status,
+                Map.of("rowsProcessed", job.rowsDone, "plannedRows", job.plannedRows), null);
         if (job == null || executionLogs == null || executionCorrelation(job) == null) return;
         String status = job.status == null ? "FAILED" : job.status.toUpperCase(Locale.ROOT);
         if (!executionLogTransitions.add(job.id + "|TERMINAL|" + status)) return;

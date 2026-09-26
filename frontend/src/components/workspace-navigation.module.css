@@ -1,0 +1,18 @@
+.row { display: flex; align-items: center; min-width: 0; gap: 2px; }
+.link { flex: 1; min-width: 0; }
+.pin { flex-shrink: 0; opacity: .6; }
+.row:hover .pin, .row:focus-within .pin, .pin[aria-pressed='true'] { opacity: 1; }
+.group { margin-top: 6px; }
+.groupButton { display: flex; width: 100%; align-items: center; justify-content: space-between; padding: 10px 8px; border-radius: 6px; color: var(--forge-muted); }
+.groupButton:hover, .result:hover { background: var(--forge-soft-panel); }
+.groupButton:focus-visible, .resultLink:focus-visible { outline: 2px solid var(--mantine-primary-color-filled); outline-offset: -2px; }
+.shortcuts { padding: 8px 0; border-bottom: 1px solid var(--forge-border); }
+.footer { flex-shrink: 0; border-top: 1px solid var(--forge-border); padding-top: 8px; margin-top: 6px; }
+.rail { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.rail .row { width: 46px; }
+.railButton { flex-shrink: 0; }
+.searchButton { flex-shrink: 0; padding-inline: 8px; }
+.hint { padding: 14px 8px; }
+.result { display: flex; align-items: center; border-radius: 8px; padding-right: 8px; }
+.resultLink { flex: 1; min-width: 0; display: flex; gap: 12px; align-items: center; padding: 12px; border-radius: 8px; }
+.resultLink > svg { flex-shrink: 0; color: var(--forge-muted); }

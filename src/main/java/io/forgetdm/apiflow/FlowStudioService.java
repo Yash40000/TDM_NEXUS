@@ -40,6 +40,8 @@ public class FlowStudioService {
     private final TransactionTemplate tx;
     private final FlowAiTaskService aiTasks;
     private final FlowAgentService agents;
+    @Autowired(required = false)
+    private io.forgetdm.diagnostics.RunDiagnostics diagnostics;
     @Value("${forgetdm.api-flow.agent-admin-approval-required:${FORGETDM_FLOW_AGENT_ADMIN_APPROVAL_REQUIRED:false}}")
     private boolean agentAdminApprovalRequired;
     private final String workerId = UUID.randomUUID().toString();
@@ -426,9 +428,13 @@ public class FlowStudioService {
             state.remove("cursor");
             finish(r,state,complete?"COMPLETED":"SHORTFALL", complete?"Requested records and configured response assertions verified":"Only " + index + " distinct matching records were available; no replacement records were generated");
         } catch(FlowHttpTransport.TransportFailure ex) {
+            if(diagnostics!=null) diagnostics.emit(r.kind.equals("AGENT")?"AGENT":"API_FLOW", r.id, r.owner,
+                    "TRANSPORT_EXCEPTION", "ERROR", ex.uncertain()?"UNKNOWN_OUTCOME":"FAILED", Map.of(), ex);
             finish(r,state,ex.uncertain()?"UNKNOWN_OUTCOME":"FAILED",ex.uncertain()?"The API outcome is uncertain. Do not replay this write; reconcile it with the application using this run ID.":"The API request failed its bounded transport policy. Review the connection and evidence.");
         } catch(RuntimeException ex) {
             finish(r,state,"FAILED",ex instanceof ApiException ? bounded(ex.getMessage(),800)+". Completed application operations were not rolled back.":"Execution stopped safely. Review the last step; completed application operations were not rolled back.");
+            if(diagnostics!=null) diagnostics.emit(r.kind.equals("AGENT")?"AGENT":"API_FLOW", r.id, r.owner,
+                    "RUN_EXCEPTION", "ERROR", "FAILED", Map.of(), ex);
         }
     }
     private List<JsonNode> mine(Run r,ObjectNode state,FlowConnectionCatalog.Connection c,Instant deadline,JsonNode step,ObjectNode prepared) {
@@ -835,12 +841,35 @@ public class FlowStudioService {
         if(jdbc.update("UPDATE api_flow_run SET state_cipher=?,state_iv=?,completed_records=?,lease_until=?,updated_at=? WHERE id=? AND status='RUNNING' AND worker_id=?",
                 encrypted.cipherTextBase64(),encrypted.ivHex(),count,ts(Instant.now().plusSeconds(120)),ts(Instant.now()),r.id,workerId)!=1)
             throw ApiException.conflict("Run ownership was lost; further API calls are blocked");
+        if (diagnostics != null) {
+            JsonNode steps = state.path("steps");
+            JsonNode last = steps.isEmpty() ? json.createObjectNode() : steps.get(steps.size()-1);
+            String signature = steps.size() + ":" + last.path("status").asText();
+            Map<String,Object> detail = new LinkedHashMap<>();
+            detail.put("nodeId", last.path("stepKey").asText());
+            detail.put("phase", last.path("type").asText());
+            detail.put("nodeStatus", last.path("status").asText());
+            detail.put("rowsProcessed", count);
+            detail.put("eventCount", steps.size());
+            detail.put("attempt", last.path("attempt").asInt());
+            detail.put("elapsedMs", last.path("durationMs").asLong());
+            String module = r.kind.equals("AGENT") ? "AGENT" : "API_FLOW";
+            if (!signature.equals(state.path("diagnosticCursor").asText())) {
+                diagnostics.emit(module, r.id, r.owner, "NODE_ACTIVITY", last.path("status").asText().equals("FAILED") ? "ERROR" : "INFO", "RUNNING", detail, null);
+                state.put("diagnosticCursor", signature);
+            }
+            diagnostics.emit(module, r.id, r.owner, "CHECKPOINT", "DEBUG", "RUNNING", detail, null);
+            diagnostics.emit(module, r.id, r.owner, "CHECKPOINT_TRACE", "TRACE", "RUNNING", detail, null);
+        }
     }
     private void finish(Run r,ObjectNode state,String status,String message) {
         CapsuleCrypto.Encrypted encrypted=crypto.encrypt(state.toString(),r.salt);
         int changed=jdbc.update("UPDATE api_flow_run SET state_cipher=?,state_iv=?,completed_records=?,status=?,message=?,finished_at=?,updated_at=?,lease_until=NULL WHERE id=? AND status='RUNNING' AND worker_id=?",
                 encrypted.cipherTextBase64(),encrypted.ivHex(),state.path("rows").size(),status,bounded(message,1000),ts(Instant.now()),ts(Instant.now()),r.id,workerId);
         if(changed==1) audit.log("api-flow-worker","API_FLOW_RUN_"+status,"API flow run " + r.id + ": " + status);
+        if(changed==1 && diagnostics!=null) diagnostics.emit(r.kind.equals("AGENT")?"AGENT":"API_FLOW", r.id, r.owner,
+                "RUN_FINISHED", status.equals("FAILED")||status.equals("UNKNOWN_OUTCOME")?"ERROR":"INFO", status,
+                Map.of("rowsProcessed", state.path("rows").size(), "plannedRows", r.count), null);
     }
     @Scheduled(fixedDelay=60000,initialDelay=60000)
     public void recoverExpiredLeases() {

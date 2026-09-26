@@ -281,6 +281,7 @@ public class DataSetService {
             assertProfileReferences(definition, p);
         }
         validatePhysicalSourceTables(definition, incoming);
+        validatePhysicalTargetTables(definition, incoming);
 
         profiles.deleteByDatasetId(datasetId);
         profiles.flush();          // flush deletes before re-inserting to avoid unique-constraint violations
@@ -303,6 +304,7 @@ public class DataSetService {
         validateProfile(p);
         assertProfileReferences(definition, p);
         validatePhysicalSourceTables(definition, List.of(p));
+        validatePhysicalTargetTables(definition, List.of(p));
         p.setDatasetId(datasetId);
         profiles.findByDatasetIdAndTableName(datasetId, p.getTableName())
                 .map(TableProfileEntity::getId).ifPresent(profiles::deleteById);
@@ -1075,7 +1077,40 @@ public class DataSetService {
             p.setQ2Mode(null);
             p.setQ2Override(null);
         }
-        if (p.getFilterExpr() != null) SubsetService.guardFilter(p.getFilterExpr());
+        p.setFilterExpr(normalizeTableCondition(p.getFilterExpr()));
+    }
+
+    static String normalizeTableCondition(String value) {
+        if (value == null || value.isBlank()) return null;
+        String expression = value.trim().replaceFirst("(?i)^where\\b\\s*", "").trim();
+        if (expression.isEmpty()) throw ApiException.bad("Add a condition after WHERE, or clear the filter");
+        if (expression.length() > 8000) throw ApiException.bad("Table condition must not exceed 8000 characters");
+        if (expression.matches("(?is)^(select|with|insert|update|delete|drop|alter|create|truncate|exec|call)\\b.*"))
+            throw ApiException.bad("Use a boolean SQL WHERE condition, not a complete SQL statement");
+        SubsetService.guardFilter(expression);
+        return expression;
+    }
+
+    /** Validate included destination mappings before replacing any saved profile rows. */
+    private void validatePhysicalTargetTables(DataSetDefinitionEntity definition, List<TableProfileEntity> incoming) {
+        if (definition.getTargetDataSourceId() == null || incoming.stream().noneMatch(TableProfileEntity::isIncluded)) return;
+        Long targetId = definition.getTargetDataSourceId();
+        DataSourceEntity target = dataSources.getTargetCapable(targetId);
+        String schema = blankToNull(definition.getTargetSchemaName());
+        List<String> names = dataSources.tables(targetId, schema).stream()
+                .map(row -> row.get("table")).filter(Objects::nonNull).map(Object::toString).distinct().toList();
+        for (TableProfileEntity profile : incoming) {
+            if (!profile.isIncluded()) continue;
+            String requested = notBlank(profile.getTargetTableName()) ? profile.getTargetTableName() : profile.getTableName();
+            List<String> matches = names.contains(requested) ? List.of(requested)
+                    : names.stream().filter(name -> name.equalsIgnoreCase(requested)).toList();
+            if (matches.size() != 1) throw ApiException.bad("Target table '" + requested + "' "
+                    + (matches.isEmpty() ? "was not found or is not visible" : "is ambiguous")
+                    + " in data source '" + target.getName() + "', schema '" + (schema == null ? "default" : schema)
+                    + "'. Choose an existing target table and check metadata privileges before saving Table Map.");
+            if (profile.getTargetTableName() != null || !matches.get(0).equals(profile.getTableName()))
+                profile.setTargetTableName(matches.get(0));
+        }
     }
 
     /**

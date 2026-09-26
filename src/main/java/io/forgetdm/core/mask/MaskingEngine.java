@@ -1606,12 +1606,17 @@ public class MaskingEngine {
     // LuaJ Globals are mutable. Use a fresh sandbox for every execution so script globals cannot leak.
     /** Sandbox: base/string/table/math only — no os, no io, no require, no file loading, no Java access. */
     private static org.luaj.vm2.Globals luaSandbox() {
+        return luaSandbox(null);
+    }
+
+    private static org.luaj.vm2.Globals luaSandbox(org.luaj.vm2.lib.DebugLib debug) {
         org.luaj.vm2.Globals g = new org.luaj.vm2.Globals();
         g.load(new org.luaj.vm2.lib.jse.JseBaseLib());
         g.load(new org.luaj.vm2.lib.PackageLib());            // required: other libs register into package.loaded
         g.load(new org.luaj.vm2.lib.StringLib());
         g.load(new org.luaj.vm2.lib.TableLib());
         g.load(new org.luaj.vm2.lib.jse.JseMathLib());
+        if (debug != null) g.load(debug);
         org.luaj.vm2.LoadState.install(g);
         org.luaj.vm2.compiler.LuaC.install(g);
         g.finder = filename -> null;                          // no filesystem lookups
@@ -1637,6 +1642,42 @@ public class MaskingEngine {
             return e.getMessage();
         }
     }
+
+    /** Author-only, non-persisting preview. Never replace the shared saved-script provider. */
+    public String previewScriptDraft(String source, String value, String param, MaskContext ctx) {
+        if (source == null || source.isBlank() || source.length() > 20_000)
+            throw new IllegalArgumentException("Draft source must contain 1–20,000 characters");
+        try {
+            final long deadline = System.nanoTime() + 1_000_000_000L;
+            org.luaj.vm2.Globals g = luaSandbox(new org.luaj.vm2.lib.DebugLib() {
+                private int instructions;
+                @Override public void onInstruction(int pc, org.luaj.vm2.Varargs v, int top) {
+                    if (++instructions > 100_000 || System.nanoTime() > deadline)
+                        throw new DraftBudgetExceeded();
+                }
+            });
+            g.set("debug", org.luaj.vm2.LuaValue.NIL);
+            // No dynamic chunks or protected-call escape around preview limits.
+            g.set("load", org.luaj.vm2.LuaValue.NIL);
+            g.set("loadstring", org.luaj.vm2.LuaValue.NIL);
+            g.set("print", org.luaj.vm2.LuaValue.NIL);
+            g.set("collectgarbage", org.luaj.vm2.LuaValue.NIL);
+            bindScriptGlobals(g, "SCRIPT", value, param, ctx);
+            org.luaj.vm2.LuaValue out = g.load(source, "draft").call();
+            if (!out.isnil() && !out.isstring() && !out.isnumber() && !out.isboolean())
+                throw new IllegalArgumentException("Draft must return a scalar value or nil");
+            String result = out.isnil() ? null : out.tojstring();
+            if (result != null && result.length() > 100_000)
+                throw new IllegalArgumentException("Preview output exceeds 100,000 characters");
+            return result;
+        } catch (DraftBudgetExceeded e) {
+            throw new IllegalArgumentException("Draft exceeded the preview execution budget (100,000 Lua instructions / 1 second)");
+        } catch (org.luaj.vm2.LuaError e) {
+            throw new IllegalArgumentException("Lua draft error: " + e.getMessage());
+        }
+    }
+
+    private static final class DraftBudgetExceeded extends Error { }
 
     /**
      * Run a user-defined masking script. The script sees: {@code value} (string), {@code param}

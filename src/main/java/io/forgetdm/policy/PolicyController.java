@@ -52,6 +52,16 @@ public class PolicyController {
                 .toList();
     }
 
+    /** Visible scalar policy references only, not a complete inventory of job/structured references. */
+    @GetMapping("/script-references")
+    public List<Map<String, Object>> scriptReferences(@RequestParam String name) {
+        Map<Long, String> visible = list(null, null).stream().collect(java.util.stream.Collectors.toMap(
+                MaskingPolicyEntity::getId, MaskingPolicyEntity::getName));
+        return rules.findScriptReferences(name.trim()).stream().filter(r -> visible.containsKey(r.getPolicyId()))
+                .map(r -> Map.<String, Object>of("policyId", r.getPolicyId(), "policyName", visible.get(r.getPolicyId()),
+                        "table", r.getTableName(), "column", r.getColumnName())).toList();
+    }
+
     @PostMapping public MaskingPolicyEntity create(@RequestBody MaskingPolicyEntity p) {
         p.setName(PolicyNameRules.normalize(p.getName()));
         references.dataSource(p.getDataSourceId());
@@ -236,8 +246,7 @@ public class PolicyController {
             try {
                 String masked = engine.withSeed(body.get("seed"))
                         .maskStructured(structuredConfig, value, new MaskContext(1));
-                return Map.of("original", value == null ? "" : value,
-                        "masked", masked == null ? "(null)" : masked);
+                return previewResponse(value, masked);
             } catch (IllegalArgumentException | IllegalStateException e) {
                 throw ApiException.bad("Invalid structured masking configuration: " + e.getMessage());
             }
@@ -251,13 +260,21 @@ public class PolicyController {
         try {
             String masked = engine.withSeed(body.get("seed")).mask(fn, body.getOrDefault("salt", previewSalt(fn)),
                     value, param1, param2, new MaskContext(1));
-            return Map.of("original", value == null ? "" : value, "masked", masked == null ? "(null)" : masked);
+            return previewResponse(value, masked);
         } catch (IllegalArgumentException | IllegalStateException e) {
             throw ApiException.bad("Invalid " + fn.name() + " configuration: " + e.getMessage());
         }
     }
 
     private static void validateFunction(String fn) { parseFunction(fn); }
+
+    // Preserve JSON null, empty strings and literal "(null)" as distinct values.
+    static Map<String, String> previewResponse(String original, String masked) {
+        Map<String, String> response = new java.util.LinkedHashMap<>();
+        response.put("original", original);
+        response.put("masked", masked);
+        return response;
+    }
 
     private static MaskFunction parseFunction(String fn) {
         try { return MaskFunction.valueOf(String.valueOf(fn).trim().toUpperCase(Locale.ROOT)); }

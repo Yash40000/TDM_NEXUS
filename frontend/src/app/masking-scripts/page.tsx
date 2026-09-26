@@ -1,5 +1,5 @@
-import { MaskingScriptsPage } from '@/features/masking/masking-scripts-page';
+import { redirectMasking } from '@/features/masking/legacy-workspace-redirect';
 
-export default function Page() {
-  return <MaskingScriptsPage />;
+export default function Page({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
+  return redirectMasking('scripts', searchParams);
 }

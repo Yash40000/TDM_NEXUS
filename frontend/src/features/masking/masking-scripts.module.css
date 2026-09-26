@@ -1,0 +1,29 @@
+.page { min-width: 0; }
+.toolbar { position: sticky; top: 0; z-index: 4; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; background: var(--forge-panel); border-bottom: 1px solid var(--forge-border); margin-bottom: 12px; }
+.workbench { display: grid; grid-template-columns: 220px minmax(320px, 1fr) minmax(290px, 360px); gap: 12px; align-items: start; margin-top: 12px; }
+.library, .editorPanel, .testPanel { min-width: 0; }
+.libraryList { max-height: 65vh; overflow: auto; }
+.libraryItem { display: block; width: 100%; padding: 10px; text-align: left; color: var(--forge-ink); background: transparent; border: 0; border-bottom: 1px solid var(--forge-border); cursor: pointer; overflow-wrap: anywhere; }
+.libraryItem[aria-pressed='true'] { background: var(--forge-accent-soft); box-shadow: inset 3px 0 var(--forge-blue); }
+.libraryItem:disabled { cursor: default; opacity: .65; }
+.references { margin-top: 14px; border-top: 1px solid var(--forge-border); padding-top: 10px; }
+.references summary { cursor: pointer; font-weight: 600; }
+.result { margin-top: 16px; border-top: 1px solid var(--forge-border); padding-top: 12px; }
+.editorActions { margin-top: 10px; padding: 10px 0; border-top: 1px solid var(--forge-border); }
+.codeShell { display: flex; border: 1px solid var(--forge-border); border-radius: 6px; height: clamp(250px, 43vh, 520px); overflow: hidden; background: var(--forge-field); }
+.expandedCode { height: max(250px, calc(100dvh - 340px)); }
+.expandedFeedback { max-height: 22vh; overflow: auto; margin-bottom: 8px; }
+.gutter { flex: 0 0 44px; padding: 10px 7px; text-align: right; overflow: hidden; user-select: none; color: var(--forge-muted); background: var(--forge-soft-panel); margin: 0; }
+.codeLayers { position: relative; flex: 1; min-width: 0; }
+.codeArea, .colorLayer { position: absolute; inset: 0; width: 100%; height: 100%; box-sizing: border-box; overflow: auto; resize: none; border: 0; outline-offset: -2px; padding: 10px; margin: 0; background: transparent; color: var(--forge-ink); white-space: pre; tab-size: 2; }
+.gutter, .codeArea, .colorLayer { font: 13px/20px Consolas, monospace; letter-spacing: normal; }
+.colorLayer { pointer-events: none; scrollbar-width: none; }
+.colorLayer::-webkit-scrollbar { display: none; }
+.highlightedInput { color: transparent; -webkit-text-fill-color: transparent; caret-color: var(--forge-ink); }
+.highlightedInput::selection { background: var(--forge-accent-soft); }
+.tokenKeyword { color: var(--forge-blue); }
+.tokenString { color: var(--forge-green); }
+.tokenComment { color: var(--forge-muted); font-style: italic; }
+.tokenNumber { color: var(--forge-purple, #b478ea); }
+@media(max-width: 1250px) { .workbench { grid-template-columns: 190px minmax(0, 1fr); } .testPanel { grid-column: 2; } }
+@media(max-width: 760px) { .workbench { grid-template-columns: minmax(0, 1fr); } .testPanel { grid-column: auto; } .libraryList { max-height: 170px; } .toolbar { position: static; } }

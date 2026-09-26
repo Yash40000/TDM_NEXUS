@@ -44,6 +44,8 @@ import java.util.concurrent.ExecutorService;
  */
 @Service
 public class MainframeMaskingService {
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private io.forgetdm.diagnostics.RunDiagnostics diagnostics;
 
     private final MainframeJobRepository jobs;
     private final MainframeJobFileRepository jobFiles;
@@ -148,6 +150,8 @@ public class MainframeMaskingService {
     void run(Long jobId) {
         MainframeJobEntity job = jobs.findById(jobId).orElse(null);
         if (job == null) return;
+        if (diagnostics != null) diagnostics.emit("MAINFRAME", String.valueOf(jobId), job.getOwnerUserId(),
+                "RUN_STARTED", "INFO", job.getStatus(), Map.of(), null);
         if (job.isCancelRequested() || "CANCELED".equals(job.getStatus())) {
             if (!"CANCELED".equals(job.getStatus())) {
                 job.setStatus("CANCELED");
@@ -186,11 +190,15 @@ public class MainframeMaskingService {
                 file.setFinishedAt(null);
                 file.setMessage("Masking in progress");
                 jobFiles.save(file);
+                if (diagnostics != null) diagnostics.emit("MAINFRAME", String.valueOf(jobId), job.getOwnerUserId(),
+                        "FILE_STARTED", "INFO", "RUNNING", Map.of("fileId", file.getId()), null);
                 long n = processFile(job, file);
                 file.setStatus("COMPLETED");
                 file.setRecordCount(n);
                 file.setFinishedAt(Instant.now());
                 file.setMessage("Masked " + n + " records");
+                if (diagnostics != null) diagnostics.emit("MAINFRAME", String.valueOf(jobId), job.getOwnerUserId(),
+                        "FILE_COMPLETED", "INFO", "RUNNING", Map.of("fileId", file.getId(), "rowsProcessed", n), null);
                 totalRecords += n; ok++;
             } catch (JobCanceled e) {
                 file.setStatus("CANCELED");
@@ -200,6 +208,8 @@ public class MainframeMaskingService {
                 cancelRunningJob(jobId, totalRecords, ok + failed);
                 return;
             } catch (Exception e) {
+                if (diagnostics != null) diagnostics.emit("MAINFRAME", String.valueOf(jobId), job.getOwnerUserId(),
+                        "FILE_FAILED", "ERROR", "FAILED", Map.of("fileId", file.getId()), e);
                 file.setStatus("FAILED");
                 file.setFinishedAt(Instant.now());
                 file.setMessage(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
@@ -445,6 +455,9 @@ public class MainframeMaskingService {
 
     private void auditTerminal(MainframeJobEntity job) {
         String status = job.getStatus() == null ? "FAILED" : job.getStatus().toUpperCase(Locale.ROOT);
+        if (diagnostics != null) diagnostics.emit("MAINFRAME", String.valueOf(job.getId()), job.getOwnerUserId(),
+                "RUN_FINISHED", status.contains("FAIL")||status.contains("ERROR")?"ERROR":"INFO", status,
+                Map.of("rowsProcessed", job.getRecordsProcessed()), null);
         audit.record(job.getCreatedBy(), "MAINFRAME_JOB_" + status, "MASKING", "MAINFRAME_JOB",
                 String.valueOf(job.getId()), job.getName(), "FAILED".equals(status) ? "FAILURE" : "SUCCESS",
                 "files=" + job.getFilesDone() + "/" + job.getFilesTotal() + " records=" + job.getRecordsProcessed(),

@@ -47,12 +47,14 @@ export function GuardrailsPanel({
   datasetId,
   coverage,
   drift,
-  loading
+  loading,
+  failed = false
 }: {
   datasetId: number;
   coverage?: PiiCoverage;
   drift?: DriftReport;
   loading: boolean;
+  failed?: boolean;
 }) {
   const [gapsOpen, setGapsOpen] = useState(false);
   const [gapSearch, setGapSearch] = useState('');
@@ -93,14 +95,14 @@ export function GuardrailsPanel({
                 Review {gapTotal} gap{gapTotal === 1 ? '' : 's'}
               </Button>
             ) : null}
-            <StatusPill value={gapTotal ? 'WARN' : 'READY'} />
+            {failed || !coverage ? <Badge color="gray">Not checked</Badge> : <StatusPill value={gapTotal ? 'WARN' : 'READY'} />}
           </Group>
         </Group>
-        <SimpleGrid cols={{ base: 1, sm: 3 }}>
+        {failed || !coverage ? <Text size="sm" c="dimmed">PII evidence is unavailable. Refresh the checks before relying on coverage.</Text> : <SimpleGrid cols={{ base: 1, sm: 3 }}>
           <MiniStat label="Approved" value={approvedPiiCount} />
           <MiniStat label="Protected" value={maskedPiiCount} />
           <MiniStat label="Unprotected" value={gapTotal} />
-        </SimpleGrid>
+        </SimpleGrid>}
       </Paper>
 
       {gapTotal ? (
@@ -187,12 +189,14 @@ export function SchemaDriftWorkspace({
   });
 
   useEffect(() => {
+    // Synchronize the schedule controls when refreshed server evidence arrives.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setScheduleEnabled(Boolean(drift?.schedule?.enabled));
     setScheduleCron(drift?.schedule?.cron || '0 0 2 * * *');
     setScheduleZone(drift?.schedule?.zone || 'UTC');
   }, [drift?.schedule?.enabled, drift?.schedule?.cron, drift?.schedule?.zone]);
 
-  const issues = drift?.issues || [];
+  const issues = useMemo(() => drift?.issues || [], [drift?.issues]);
   const filteredIssues = useMemo(() => {
     const query = search.trim().toLowerCase();
     return issues.filter((issue) => {
@@ -262,7 +266,7 @@ export function SchemaDriftWorkspace({
     }
   };
 
-  const status = drift?.status || 'BASELINE_REQUIRED';
+  const status = drift?.status || (drift?.baselineRequired ? 'BASELINE_REQUIRED' : 'NOT_CHECKED');
   const severityCounts = drift?.summary?.severityCounts || {};
 
   return (

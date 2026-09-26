@@ -6,14 +6,15 @@ import {
   ActionIcon,
   Badge,
   Button,
+  Checkbox,
   Drawer,
   Group,
   Loader,
   Modal,
   Paper,
-  Portal,
   Select,
   Stack,
+  Tabs,
   Text,
   TextInput,
   ThemeIcon,
@@ -33,7 +34,6 @@ import {
   IconSearch,
   IconShieldCheck,
   IconShieldSearch,
-  IconX
 } from '@tabler/icons-react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 
@@ -80,8 +80,9 @@ import {
   groupPiiTypes,
   orderPiiTypes,
 } from './utils';
+import styles from './discovery-review.module.css';
 
-type DiscoveryWorkspace = 'findings' | 'columns' | 'impact' | 'history';
+type DiscoveryWorkspace = 'overview' | 'findings' | 'columns' | 'impact' | 'history';
 type PolicyDrawer = 'browse' | 'create' | null;
 const DISCOVERY_MANAGE_REQUIRED = 'Discovery management permission is required.';
 
@@ -90,7 +91,11 @@ export function PiiDiscoveryPage() {
   const { can } = usePermissions();
   const canManage = can('discovery.manage');
   const completedJobRef = useRef<string | null>(null);
-  const [workspace, setWorkspace] = useState<DiscoveryWorkspace | null>(null);
+  const [workspace, setWorkspace] = useState<DiscoveryWorkspace>('findings');
+  const [scopeOpen, setScopeOpen] = useState(false);
+  const [findingTable, setFindingTable] = useState<string | null>(null);
+  const [selection, setSelection] = useState<{ scope: string; ids: number[] }>({ scope: '', ids: [] });
+  const [confirmation, setConfirmation] = useState<{ scope: string; ids: number[]; status: 'APPROVED' | 'REJECTED' } | null>(null);
   const [policyDrawer, setPolicyDrawer] = useState<PolicyDrawer>(null);
   const [selectedPolicyId, setSelectedPolicyId] = useState<number | null>(null);
   const [policySearch, setPolicySearch] = useState('');
@@ -113,13 +118,6 @@ export function PiiDiscoveryPage() {
   const [policyName, setPolicyName] = useState('');
   const [manualDrafts, setManualDrafts] = useState<Record<string, ManualDraft>>({});
 
-  useEffect(() => {
-    if (!workspace) return;
-    const previous = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => { document.body.style.overflow = previous; };
-  }, [workspace]);
-
   const dataSourcesQuery = useDataSources();
   const schemasQuery = useSchemas(dataSourceId);
   const tablesQuery = useTables(dataSourceId, schema);
@@ -128,7 +126,7 @@ export function PiiDiscoveryPage() {
   const jobsQuery = useDiscoveryJobs(dataSourceId, schema);
   const findingsQuery = useDiscoveryFindings(dataSourceId, schema, resultTypeScope);
   const columnReviewQuery = useDiscoveryColumnReview(dataSourceId, schema, reviewTable, resultTypeScope);
-  const graphQuery = useDiscoveryGraph(dataSourceId, schema, resultTypeScope);
+  const graphQuery = useDiscoveryGraph(dataSourceId, schema, resultTypeScope, workspace === 'impact');
   const policiesQuery = usePolicies();
   const policyRulesQuery = usePolicyRules(selectedPolicyId);
 
@@ -148,7 +146,6 @@ export function PiiDiscoveryPage() {
   const selectedPolicy = policies.find((policy) => policy.id === selectedPolicyId) || null;
   const policyRules = useMemo(() => policyRulesQuery.data || [], [policyRulesQuery.data]);
   const currentScanComplete = String(liveJob?.status || '').toUpperCase() === 'COMPLETED' && Number(liveJob?.totalTables || 0) > 0;
-  const hasReviewContext = currentScanComplete || Boolean(selectedPolicy);
   const refreshDiscoveryData = useCallback(
     () => queryClient.invalidateQueries({ queryKey: ['discovery'] }),
     [queryClient]
@@ -157,7 +154,6 @@ export function PiiDiscoveryPage() {
   useEffect(() => {
     if (!latestJob || latestJob.status !== 'COMPLETED' || completedJobRef.current === latestJob.jobId) return;
     completedJobRef.current = latestJob.jobId;
-    setResultTypeScope([...(latestJob.selectedTypes || [])]);
     void refreshDiscoveryData();
     notifications.show({
       color: 'green',
@@ -188,6 +184,8 @@ export function PiiDiscoveryPage() {
 
   const chooseDataSource = (source: DataSource) => {
     if (source.id !== dataSourceId) {
+      setFindingTable(null);
+      setSelection({ scope: '', ids: [] });
       setSelectedPolicyId(null);
       setSchema(null);
       setSelectedTables([]);
@@ -236,9 +234,8 @@ export function PiiDiscoveryPage() {
 
   const visibleFindings = useMemo(() => {
     const needle = search.trim().toLowerCase();
-    const selectedTableSet = new Set(selectedTables.map((table) => table.toLowerCase()));
     return findings.filter((finding) => {
-      if (selectedTableSet.size && !selectedTableSet.has(String(finding.tableName || '').toLowerCase())) return false;
+      if (findingTable && finding.tableName !== findingTable) return false;
       if (typeFilter && finding.piiType !== typeFilter) return false;
       if (statusFilter && finding.status !== statusFilter) return false;
       if (needle) {
@@ -248,7 +245,6 @@ export function PiiDiscoveryPage() {
           finding.dataType,
           finding.piiType,
           finding.suggestedFunction,
-          finding.sampleValue,
           finding.status
         ]
           .filter(Boolean)
@@ -258,7 +254,25 @@ export function PiiDiscoveryPage() {
       }
       return true;
     });
-  }, [findings, search, selectedTables, statusFilter, typeFilter]);
+  }, [findings, search, findingTable, statusFilter, typeFilter]);
+
+  // One filter boundary for rendered rows, selection, decisions and exports.
+  // Structured containers are reviewed leaf-by-leaf, never bulk-approved here.
+  const selectionScope = JSON.stringify([dataSourceId, schema, selectedPolicyId, findingTable, typeFilter, statusFilter, search, resultTypeScope]);
+  // Discard an old selection as soon as its filter boundary changes; never
+  // resurrect hidden IDs when a reviewer later returns to an earlier filter.
+  if (selection.scope && selection.scope !== selectionScope) {
+    setSelection({ scope: '', ids: [] });
+  }
+  if (confirmation && confirmation.scope !== selectionScope) {
+    setConfirmation(null);
+  }
+  const selectableFindings = visibleFindings.filter((row) => !row.contentFormat && !row.pathReviewRequired);
+  const selectedIds = selection.scope === selectionScope
+    ? selection.ids.filter((id) => selectableFindings.some((row) => row.id === id)) : [];
+  const reviewReady = findingsQuery.isSuccess && !findingsQuery.isFetching && !findingsQuery.isError;
+  const toggleFinding = (id: number, checked: boolean) => setSelection({ scope: selectionScope,
+    ids: checked ? [...new Set([...selectedIds, id])] : selectedIds.filter((value) => value !== id) });
 
   const resultTypes = [...new Set(findings.map((item) => item.piiType).filter(Boolean))].sort();
   const resultStatuses = [...new Set(findings.map((item) => item.status).filter(Boolean))].sort();
@@ -290,9 +304,10 @@ export function PiiDiscoveryPage() {
     },
     onSuccess: (job, variables) => {
       setSelectedPolicyId(null);
-      setResultTypeScope([...(job.selectedTypes || variables.piiTypes)]);
+      setResultTypeScope([]);
       completedJobRef.current = null;
-      setWorkspace(null);
+      setScopeOpen(false);
+      setWorkspace('overview');
       notifications.show({ color: 'blue', title: 'PII scan started', message: job.message || 'Live progress is open.' });
       void queryClient.invalidateQueries({ queryKey: keys.discovery.jobs(variables.sourceId, variables.schemaName) });
     },
@@ -309,18 +324,20 @@ export function PiiDiscoveryPage() {
   });
 
   const bulkMutation = useMutation({
-    mutationFn: async (status: 'APPROVED' | 'REJECTED') => {
+    mutationFn: async ({ status, ids }: { status: 'APPROVED' | 'REJECTED'; ids: number[] }) => {
       if (!canManage) throw new Error(DISCOVERY_MANAGE_REQUIRED);
-      if (!visibleFindings.length) return { count: 0 };
+      if (!ids.length) throw new Error('Select at least one finding.');
       return apiPost<{ count: number }>('/api/discovery/classifications/bulk', {
         status,
-        ids: visibleFindings.map((finding) => finding.id)
+        ids
       });
     },
-    onSuccess: (result, status) => {
+    onSuccess: (result, { status }) => {
+      setSelection({ scope: '', ids: [] });
+      setConfirmation(null);
       notifications.show({
         color: status === 'APPROVED' ? 'green' : 'red',
-        title: status === 'APPROVED' ? 'Visible findings approved' : 'Visible findings rejected',
+        title: status === 'APPROVED' ? 'Selected findings approved' : 'Selected findings marked not PII',
         message: `${result.count || 0} finding${result.count === 1 ? '' : 's'} updated.`
       });
       void refreshDiscoveryData();
@@ -400,6 +417,10 @@ export function PiiDiscoveryPage() {
       notifyError('Table catalog is still loading', new Error('Wait for the schema table list to finish loading, then start the scan.'));
       return;
     }
+    if (tablesQuery.isError || !tablesQuery.isSuccess) {
+      notifyError('Table catalog unavailable', new Error('Load the schema table list successfully before starting a scan.'));
+      return;
+    }
     if (tablesQuery.isSuccess && tableOptions.length === 0) {
       notifyError('Schema has no tables', new Error(`Schema ${schemaName} contains no scannable tables. Choose another schema or add tables first.`));
       return;
@@ -431,17 +452,6 @@ export function PiiDiscoveryPage() {
     if (unique.length === 1) setReviewTable(unique[0]);
   };
 
-  const handleUseScopeForResults = () => {
-    const types = applyTypedTypes();
-    setResultTypeScope(types);
-    setWorkspace('findings');
-    notifications.show({
-      color: 'blue',
-      title: 'Result scope applied',
-      message: types.length ? `Showing results for ${types.length} selected PII type${types.length === 1 ? '' : 's'}.` : 'Showing results for all PII types.'
-    });
-  };
-
   const handleSelectAllTypes = () => {
     setCustomScopeEdited(false);
     applyTypeSelection(piiTypes);
@@ -460,8 +470,8 @@ export function PiiDiscoveryPage() {
     setSelectedPolicyId(policy.id);
     setResultTypeScope([]);
     setPolicyDrawer(null);
-    setWorkspace(null);
-    notifications.show({ color: 'blue', title: 'Policy context selected', message: `${policy.name} is ready for findings and impact review.` });
+    setWorkspace('findings');
+    notifications.show({ color: 'blue', title: 'Policy context selected', message: `${policy.name} is ready for rules and relationship review.` });
   };
 
   const openCreatePolicy = () => {
@@ -479,8 +489,8 @@ export function PiiDiscoveryPage() {
   };
 
   const handleBulkUpdate = (status: 'APPROVED' | 'REJECTED') => {
-    if (!canManage) return;
-    bulkMutation.mutate(status);
+    if (!canManage || !reviewReady || !selectedIds.length) return;
+    setConfirmation({ scope: selectionScope, ids: [...selectedIds], status });
   };
 
   const handleFindingUpdate = (id: number, body: Record<string, string | null>) => {
@@ -506,23 +516,21 @@ export function PiiDiscoveryPage() {
   const groupedPiiTypes = groupPiiTypes(customTypeScope ? piiTypes : profileTypeScope, browseSearch);
 
   return (
-    <main className="forge-page pii-page">
+    <main className={`forge-page pii-page ${styles.page}`}>
         <Stack gap="md">
-          <Group justify="space-between" align="center" wrap="nowrap" className="pii-page-heading">
+          <Group justify="space-between" align="center" wrap="wrap" className="pii-page-heading">
             <Group gap="sm" wrap="nowrap">
               <ThemeIcon size={40} radius="md" variant="light"><IconShieldSearch size={21} /></ThemeIcon>
               <div>
                 <Group gap="xs"><Title order={1}>PII Discovery</Title>{discoveryJobLive(liveJob?.status) ? <Badge color="blue" variant="light">Scan active</Badge> : null}</Group>
-                <Text c="dimmed">Find, review, and protect sensitive data from one operational workspace.</Text>
+                <Text size="sm" c="dimmed">Discover sensitive fields. Review evidence. Build protection policies.</Text>
               </div>
             </Group>
           <Group gap="xs" className="pii-page-actions">
               {jobsQuery.isFetching || findingsQuery.isFetching ? <Loader size="sm" /> : null}
-              {jobs.length ? (
-                <Button size="xs" variant="subtle" leftSection={<IconHistory size={15} />} onClick={() => setWorkspace('history')}>
-                  Recent scans
-                </Button>
-              ) : null}
+              <Button size="sm" leftSection={<IconShieldSearch size={16} />} onClick={() => setScopeOpen(true)}>
+                {dataSourceId && schema ? 'Scan settings' : 'Choose scope'}
+              </Button>
               <Button
                 size="xs"
                 variant={selectedPolicy ? 'light' : 'subtle'}
@@ -567,8 +575,27 @@ export function PiiDiscoveryPage() {
             title="PII Discovery could not load all backend data"
           />
 
-          <Paper className="pii-command-card" p="sm">
-            <div className="pii-command-grid">
+          <Paper withBorder p="sm" className={styles.context}>
+            <Group justify="space-between" gap="sm">
+              <div>
+                <Text fw={700}>{selectedPolicy ? `Policy: ${selectedPolicy.name}` : dataSourceId && schema ? `${dataSourceInput} / ${schema}` : 'Choose a database and schema to begin'}</Text>
+                <Text size="xs" c="dimmed">{selectedPolicy ? 'Saved policy rules — not current discovery findings.' : 'Current classifications for this schema, not a historical scan snapshot. No findings does not mean no sensitive data.'}</Text>
+              </div>
+              <Group gap="xs">
+                {selectedPolicy ? <Button size="xs" variant="default" onClick={() => setSelectedPolicyId(null)}>Back to discovery</Button> : <>
+                  <Badge variant="light" color="yellow">{findingsQuery.isSuccess ? findings.filter(row => row.status !== 'APPROVED' && row.status !== 'REJECTED').length : '—'} to review</Badge>
+                  <Badge variant="light" color="green">{findingsQuery.isSuccess ? approved : '—'} approved</Badge>
+                  <Badge variant="light" color="gray">{findingsQuery.isSuccess ? findings.filter(row => row.status === 'REJECTED').length : '—'} not PII</Badge>
+                </>}
+                {canManage && !selectedPolicy ? <Button size="xs" variant="light" disabled={!currentScanComplete || approved === 0 || !reviewReady} onClick={openCreatePolicy}>Create policy</Button> : null}
+              </Group>
+            </Group>
+          </Paper>
+
+          <Drawer opened={scopeOpen} onClose={() => setScopeOpen(false)} title="Scan scope & settings" position="right" size="lg">
+          <Paper p="sm">
+            <Text size="sm" c="dimmed" mb="md">Choose the review scope here. Scanning starts only when you select Start scan.</Text>
+            <div className={styles.scopeGrid}>
               <BrowseField
                 label="Data source"
                 placeholder="Type source name/id"
@@ -577,7 +604,8 @@ export function PiiDiscoveryPage() {
                   setDataSourceInput(value);
                   const match = findDataSource(dataSources, value);
                   if (match) chooseDataSource(match);
-                  else if (value.trim()) {
+                  else {
+                    setSelectedPolicyId(null);
                     setDataSourceId(null);
                     setSchema(null);
                     setSelectedTables([]);
@@ -595,6 +623,7 @@ export function PiiDiscoveryPage() {
                 onChange={(value) => {
                   setSelectedPolicyId(null);
                   setSchema(value || null);
+                  setFindingTable(null);
                   setSelectedTables([]);
                   setTableFocusText('');
                   setReviewTable(null);
@@ -609,10 +638,11 @@ export function PiiDiscoveryPage() {
                 value={scanProfile}
                 onChange={changeScanProfile}
                 allowDeselect={false}
+                searchable
               />
               <BrowseField
                 label="Table focus"
-                placeholder="Blank means all. Example: customers, accounts"
+                placeholder="All tables (or type specific names)"
                 value={tableFocusText}
                 onChange={setTableFocusText}
                 onBlur={() => applyTypedTables()}
@@ -632,34 +662,22 @@ export function PiiDiscoveryPage() {
                 readOnly={!customTypeScope}
               />
             </div>
-            <div className="pii-command-footer">
-              <div className="pii-scope-line">
-                <InlineScope
-                  label="Table"
-                  values={selectedTables}
-                  emptyLabel="all tables"
-                  maxVisible={3}
-                  onClear={() => applyTableSelection([])}
-                />
-                <InlineScope
-                  label="PII"
-                  values={profileTypeScope}
-                  emptyLabel="all types"
-                  maxVisible={5}
-                  onClear={customTypeScope ? handleClearTypeScope : undefined}
-                />
-                <Badge size="sm" variant="light" title={selectedScanProfile.detail}>{selectedScanProfile.label}</Badge>
-                <span className="pii-reviewing-text">Reviewing {reviewScopeLabel}</span>
+            <div className={styles.scopeFooter}>
+              <div className={styles.scopeSummary}>
+                <Text size="sm" fw={700}>Scan summary</Text>
+                <Text size="sm">{selectedTables.length ? `${selectedTables.length} selected tables: ${selectedTables.join(', ')}` : tablesQuery.isSuccess ? `All ${tableOptions.length} tables in this schema` : 'All tables (catalog not loaded)'}</Text>
+                <Text size="sm" c="dimmed">{selectedScanProfile.label} · {profileTypeScope.length ? `${profileTypeScope.length} PII types` : 'All PII types'}</Text>
               </div>
-              <Group gap={6} className="pii-command-actions">
-                <Button size="xs" variant="default" onClick={handleUseScopeForResults}>
-                  Use type scope for results
+              <Group gap="xs" className={styles.scopeActions}>
+                <Button size="xs" variant="default" disabled={!dataSourceId || !schema} onClick={() => { setScopeOpen(false); setWorkspace('findings'); }}>
+                  Review existing findings
                 </Button>
                 {canManage ? (
                   <Button
                     size="xs"
                     leftSection={<IconShieldSearch size={14} />}
                     loading={startScanMutation.isPending}
+                    disabled={!dataSourceId || !schema || tablesQuery.isError || tablesQuery.isFetching || discoveryJobLive(liveJob?.status)}
                     onClick={handleStartScan}
                   >
                     Start scan
@@ -668,10 +686,21 @@ export function PiiDiscoveryPage() {
               </Group>
             </div>
           </Paper>
+          </Drawer>
 
-          <section className="pii-live-command-center">
+          <Tabs value={workspace} onChange={(value) => setWorkspace(value as DiscoveryWorkspace)}>
+            <Tabs.List aria-label="Discovery views">
+              <Tabs.Tab value="findings" leftSection={<IconSearch size={15} />}>{selectedPolicy ? 'Policy rules' : 'Findings'}</Tabs.Tab>
+              <Tabs.Tab value="columns" leftSection={<IconDatabase size={15} />}>All columns</Tabs.Tab>
+              <Tabs.Tab value="impact" leftSection={<IconMap size={15} />}>Relationships &amp; PII coverage</Tabs.Tab>
+              <Tabs.Tab value="overview" leftSection={<IconShieldSearch size={15} />}>Scan progress</Tabs.Tab>
+              <Tabs.Tab value="history" leftSection={<IconHistory size={15} />}>Scan history</Tabs.Tab>
+            </Tabs.List>
+          </Tabs>
+
+          {workspace === 'overview' ? <section className="pii-live-command-center" aria-label="Scan progress">
             <LiveScanPanel job={liveJob} actions={<>
-                <Button size="xs" variant="light" leftSection={<IconSearch size={14} />} rightSection={<Badge size="xs" variant="filled">{selectedPolicy ? policyRules.length : findings.length}</Badge>} disabled={!hasReviewContext} onClick={() => setWorkspace('findings')}>
+                <Button size="xs" variant="light" leftSection={<IconSearch size={14} />} rightSection={<Badge size="xs" variant="filled">{selectedPolicy ? policyRules.length : findings.length}</Badge>} disabled={!dataSourceId || !schema} onClick={() => setWorkspace('findings')}>
                   Findings
                 </Button>
                 <Button size="xs" variant="default" leftSection={<IconDatabase size={14} />} onClick={() => setWorkspace('columns')}>
@@ -682,18 +711,16 @@ export function PiiDiscoveryPage() {
                     Create policy
                   </Button>
                 ) : null}
-                <Button size="xs" variant="default" leftSection={<IconMap size={14} />} disabled={!hasReviewContext} onClick={() => setWorkspace('impact')}>
-                  Impact map
+                <Button size="xs" variant="default" leftSection={<IconMap size={14} />} disabled={!dataSourceId || !schema} onClick={() => setWorkspace('impact')}>
+                  Relationships &amp; PII coverage
                 </Button>
               </>} />
-          </section>
+          </section> : null}
 
-          {workspace ? (
-            <Portal>
-            <div className="pii-focus-workspace" role="dialog" aria-modal="true" aria-label={`${workspaceTitle(workspace)} workspace`}>
-              <header className="pii-focus-workspace-head">
+          {workspace !== 'overview' ? (
+            <section className={styles.workspace} aria-label={`${workspaceTitle(workspace)} workspace`}>
+              <header className={styles.workspaceHead}>
                 <Group gap="sm" wrap="nowrap">
-                  <ThemeIcon size={38} radius="md" variant="light">{workspaceIcon(workspace)}</ThemeIcon>
                   <div>
                     <Group gap="xs"><Text fw={800}>{workspaceTitle(workspace)}</Text><Badge variant="light">{workspace === 'history' ? `${jobs.length} runs` : selectedPolicy ? `${policyRules.length} policy rules` : `${findings.length} findings`}</Badge></Group>
                     <Text size="xs" c="dimmed">{dataSourceInput || 'No source'} / {schema || 'No schema'} - {reviewScopeLabel}</Text>
@@ -705,7 +732,7 @@ export function PiiDiscoveryPage() {
                       size="xs"
                       variant="default"
                       leftSection={<IconDownload size={15} />}
-                      disabled={selectedPolicy ? !policyRules.length : !visibleFindings.length}
+                      disabled={selectedPolicy ? !policyRules.length || policyRulesQuery.isError : !visibleFindings.length || !reviewReady}
                       onClick={() => selectedPolicy
                         ? downloadPolicyRulesCsv(selectedPolicy, policyRules)
                         : downloadFindingsCsv(dataSourceInput, schema, visibleFindings)}
@@ -713,17 +740,9 @@ export function PiiDiscoveryPage() {
                       Download CSV
                     </Button>
                   ) : null}
-                  <Button
-                    size="xs"
-                    variant="default"
-                    leftSection={<IconX size={15} />}
-                    onClick={() => setWorkspace(null)}
-                  >
-                    Close
-                  </Button>
                 </Group>
               </header>
-              <div className={`pii-focus-workspace-body${workspace === 'findings' && !selectedPolicy ? ' is-findings' : ''}`}>
+              <div className={styles.workspaceBody}>
 
             {workspace === 'findings' && selectedPolicy ? (
               <PolicyRulesWorkspace policy={selectedPolicy} rules={policyRules} loading={policyRulesQuery.isLoading || policyRulesQuery.isFetching} />
@@ -733,31 +752,34 @@ export function PiiDiscoveryPage() {
               <Paper className="pii-panel pii-findings-panel" p={0}>
                 <div className="pii-panel-head">
                   <div>
-                    <Text fw={760}>Findings review</Text>
+                    <Text fw={760}>{visibleFindings.length} matching findings · {selectedIds.length} selected</Text>
                     <Text size="sm" c="dimmed">
-                      Approve true PII, reject false positives, and tune suggested masking rules in place.
+                      Select fields to review. XML/JSON containers require individual logical-field decisions.
                     </Text>
                   </div>
                   {canManage ? (
                     <Group gap="xs">
-                      <Button size="xs" variant="default" onClick={() => handleBulkUpdate('APPROVED')} loading={bulkMutation.isPending}>
-                        Approve visible
+                      <Button size="xs" variant="default" disabled={!selectedIds.length || !reviewReady} onClick={() => handleBulkUpdate('APPROVED')} loading={bulkMutation.isPending}>
+                        Approve selected ({selectedIds.length})
                       </Button>
-                      <Button size="xs" variant="light" color="red" onClick={() => handleBulkUpdate('REJECTED')} loading={bulkMutation.isPending}>
-                        Reject visible
+                      <Button size="xs" variant="light" color="red" disabled={!selectedIds.length || !reviewReady} onClick={() => handleBulkUpdate('REJECTED')} loading={bulkMutation.isPending}>
+                        Mark selected not PII ({selectedIds.length})
                       </Button>
                     </Group>
                   ) : null}
                 </div>
-                <div className="pii-filter-row">
+                <div className={styles.filters}>
+                  <Select aria-label="Filter findings by table" placeholder="All tables" data={[...new Set(findings.map(row => row.tableName))].sort()} value={findingTable} onChange={setFindingTable} searchable clearable nothingFoundMessage="No matching table" />
                   <TextInput
                     leftSection={<IconSearch size={15} />}
-                    placeholder="Search table, column, type, sample..."
+                    aria-label="Search findings"
+                    placeholder="Search field, type or masking rule"
                     value={search}
                     onChange={(event) => setSearch(event.currentTarget?.value || '')}
                     spellCheck={false}
                   />
                   <Select
+                    aria-label="Filter findings by PII type"
                     placeholder="Any PII type"
                     data={resultTypes.map((type) => ({ value: type, label: type }))}
                     value={typeFilter}
@@ -766,25 +788,35 @@ export function PiiDiscoveryPage() {
                     searchable
                   />
                   <Select
+                    aria-label="Filter findings by status"
                     placeholder="Any status"
                     data={resultStatuses.map((status) => ({ value: status, label: status }))}
                     value={statusFilter}
                     onChange={setStatusFilter}
                     clearable
                   />
+                  <Button size="xs" variant="subtle" onClick={() => { setFindingTable(null); setSearch(''); setStatusFilter(null); setTypeFilter(null); setSelection({ scope: '', ids: [] }); }}>Reset filters</Button>
                 </div>
-                <FindingsWorkspaceTable
+                {canManage && reviewReady && selectableFindings.length ? <Group px="md" py="xs" justify="space-between">
+                  <Checkbox label={`Select all ${selectableFindings.length} matching non-structured findings`} checked={selectedIds.length === selectableFindings.length} indeterminate={selectedIds.length > 0 && selectedIds.length < selectableFindings.length} onChange={(event) => setSelection({ scope: selectionScope, ids: event.currentTarget.checked ? selectableFindings.map(row => row.id) : [] })} />
+                  {selectedIds.length ? <Button size="compact-xs" variant="subtle" onClick={() => setSelection({ scope: '', ids: [] })}>Clear selection</Button> : null}
+                </Group> : null}
+                {findingsQuery.isLoading ? <Text p="md" role="status">Loading findings…</Text> : findingsQuery.isError ? <Text p="md" c="red" role="alert">Findings could not be loaded. Retry using Refresh; review actions are disabled.</Text> : !dataSourceId || !schema ? <Text p="xl" c="dimmed">Choose a data source and schema to review existing findings or start a scan.</Text> : <FindingsWorkspaceTable
+                  key={`${dataSourceId}/${schema}`}
                   rows={visibleFindings}
                   functions={maskFunctions}
-                  updating={updateFindingMutation.isPending}
+                  updating={updateFindingMutation.isPending || bulkMutation.isPending || !reviewReady}
                   canManage={canManage}
                   onUpdate={handleFindingUpdate}
-                />
+                  selectedIds={selectedIds}
+                  onSelect={toggleFinding}
+                />}
               </Paper>
             ) : null}
 
             {workspace === 'columns' ? (
               <ColumnReviewWorkspace
+                key={`${dataSourceId}/${schema}`}
                 selectedTable={reviewTable}
                 tableOptions={tableOptions}
                 onTableChange={setReviewTable}
@@ -798,23 +830,44 @@ export function PiiDiscoveryPage() {
                 onUpdate={handleFindingUpdate}
                 onManual={handleManualClassification}
                 manualPending={manualMutation.isPending}
+                onReviewStructured={(row) => { setSelectedPolicyId(null); setFindingTable(row.tableName); setSearch(row.columnName); setStatusFilter(null); setTypeFilter(null); setWorkspace('findings'); }}
               />
             ) : null}
 
             {workspace === 'impact' ? (
               <Stack gap="md">
+                <Paper p="sm" withBorder>
+                  <Text size="sm" fw={700}>Catalog relationships, not a validated masking-impact plan</Text>
+                  <Text size="sm" c="dimmed">Database-declared foreign keys for this source/schema, with {selectedPolicy ? 'saved policy rules' : 'current discovery classifications'}. Connections show table relationships, not which records a run will change.</Text>
+                  <details><summary>What this view does and does not verify</summary>
+                    <Text size="sm">This view does not validate referential integrity after masking, cross-application identity consistency, manual Entity Architecture links, or relationships inside Temenos XML. Classification counts are not XML/JSON leaf counts or a scan-coverage percentage. Zero findings does not mean a table is safe or fully scanned.</Text>
+                  </details>
+                </Paper>
+                {graphQuery.isError || policyRulesQuery.isError ? <Text role="alert" c="red" p="md">Relationship data could not be loaded. Refresh to retry; no coverage conclusion is available.</Text> : <>
                 <ImpactDiagramPanel graph={effectiveGraph} loading={graphQuery.isLoading || graphQuery.isFetching || policyRulesQuery.isFetching} />
-                <ImpactMapPanel graph={effectiveGraph} loading={graphQuery.isLoading || graphQuery.isFetching || policyRulesQuery.isFetching} />
+                <details><summary>Table-level classification details</summary><ImpactMapPanel graph={effectiveGraph} loading={graphQuery.isLoading || graphQuery.isFetching || policyRulesQuery.isFetching} /></details>
+                </>}
               </Stack>
             ) : null}
 
             {workspace === 'history' ? <ScanHistoryPanel history={jobs} /> : null}
 
               </div>
-            </div>
-            </Portal>
+            </section>
           ) : null}
         </Stack>
+
+        <Modal opened={Boolean(confirmation)} onClose={() => { if (!bulkMutation.isPending) setConfirmation(null); }} title="Confirm classification changes" centered>
+          {confirmation ? <Stack>
+            <Text>{confirmation.status === 'APPROVED' ? 'Approve' : 'Mark as not PII'} {confirmation.ids.length} selected finding{confirmation.ids.length === 1 ? '' : 's'}?</Text>
+            <Text size="sm" c="dimmed">Only the selected non-structured fields listed below will change. This does not execute masking or create a policy.</Text>
+            <div className={styles.confirmList}>{findings.filter(row => confirmation.ids.includes(row.id)).map(row => <Text size="sm" key={row.id}>{row.tableName}.{row.columnName}</Text>)}</div>
+            <Group justify="flex-end">
+              <Button variant="default" disabled={bulkMutation.isPending} onClick={() => setConfirmation(null)}>Cancel</Button>
+              <Button loading={bulkMutation.isPending} disabled={!reviewReady || confirmation.scope !== selectionScope || confirmation.ids.some(id => !selectedIds.includes(id))} onClick={() => { if (confirmation.scope === selectionScope && reviewReady && confirmation.ids.every(id => selectedIds.includes(id))) bulkMutation.mutate({ status: confirmation.status, ids: [...confirmation.ids] }); }}>Confirm changes</Button>
+            </Group>
+          </Stack> : null}
+        </Modal>
 
         <Drawer
           opened={policyDrawer === 'browse'}
@@ -826,7 +879,7 @@ export function PiiDiscoveryPage() {
         >
           <Stack gap="md">
             <Text size="sm" c="dimmed">
-              Select an existing policy to review its governed rules and relationship impact without running another scan.
+              Select an existing policy to review its saved rules alongside catalog relationships without running another scan.
             </Text>
             {selectedPolicy ? (
               <Paper className="pii-policy-context" p="sm">
@@ -966,6 +1019,7 @@ export function PiiDiscoveryPage() {
                     onClick={() => {
                       setSelectedPolicyId(null);
                       setSchema(item.value);
+                      setFindingTable(null);
                       setSelectedTables([]);
                       setTableFocusText('');
                       setReviewTable(null);
@@ -1084,17 +1138,9 @@ export function PiiDiscoveryPage() {
 function workspaceTitle(workspace: DiscoveryWorkspace) {
   if (workspace === 'findings') return 'Findings review';
   if (workspace === 'columns') return 'Column review';
-  if (workspace === 'impact') return 'PII impact map';
+  if (workspace === 'impact') return 'Relationships & PII coverage';
   if (workspace === 'history') return 'Discovery run history';
   return 'PII Discovery';
-}
-
-function workspaceIcon(workspace: DiscoveryWorkspace) {
-  if (workspace === 'findings') return <IconSearch size={19} />;
-  if (workspace === 'columns') return <IconDatabase size={19} />;
-  if (workspace === 'impact') return <IconMap size={19} />;
-  if (workspace === 'history') return <IconHistory size={19} />;
-  return <IconShieldSearch size={19} />;
 }
 
 function BrowseField({
@@ -1140,44 +1186,6 @@ function BrowseField({
           <IconSearch size={15} />
         </ActionIcon>
       </Tooltip>
-    </div>
-  );
-}
-
-function InlineScope({
-  label,
-  values,
-  emptyLabel,
-  maxVisible,
-  onClear
-}: {
-  label: string;
-  values: string[];
-  emptyLabel: string;
-  maxVisible: number;
-  onClear?: () => void;
-}) {
-  const visible = values.slice(0, maxVisible);
-  return (
-    <div className="pii-inline-scope">
-      <Text size="xs" fw={850} c="dimmed">
-        {label}:
-      </Text>
-      {values.length ? (
-        <Group gap={4} wrap="nowrap" className="pii-inline-chips">
-          {visible.map((value) => (
-            <Badge key={value} variant="light" color="blue" className="pii-selection-chip">
-              {value}
-            </Badge>
-          ))}
-          {values.length > visible.length ? <Badge variant="outline">+{values.length - visible.length}</Badge> : null}
-          {onClear ? <button type="button" className="pii-inline-clear" onClick={onClear}>clear</button> : null}
-        </Group>
-      ) : (
-        <Text size="xs" fw={700}>
-          {emptyLabel}
-        </Text>
-      )}
     </div>
   );
 }
@@ -1275,7 +1283,7 @@ function graphWithPolicyRules(graph: DiscoveryGraph, rules: MaskingRule[]): Disc
   const nodes = (graph.nodes || []).map((node) => {
     const key = String(node.label || node.id || '').trim().toLowerCase();
     const tableRules = rulesByTable.get(key);
-    if (!tableRules) return node;
+    if (!tableRules) return { ...node, piiCount: 0, piiColumns: [] };
     seen.add(key);
     return {
       ...node,
@@ -1311,7 +1319,7 @@ function graphWithPolicyRules(graph: DiscoveryGraph, rules: MaskingRule[]): Disc
     });
   }
 
-  return { ...graph, nodes };
+  return { ...graph, nodes, coverageKind: 'policy' };
 }
 
 function downloadFindingsCsv(sourceName: string, schema: string | null, findings: DiscoveryFinding[]) {

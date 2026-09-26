@@ -176,6 +176,7 @@ public class AccessControlFilter extends OncePerRequestFilter {
         }
         if (path.equals("/api/audit/verify") ||
                 ("POST".equals(m) && path.equals("/api/audit/reanchor"))) return "admin.all";
+        if (path.startsWith("/api/diagnostics")) return read ? "audit.read" : "admin.all";
         if (path.startsWith("/api/audit")) return "audit.read";
         if (path.startsWith("/api/dashboard")) return "dashboard.read";
         if (path.startsWith("/api/datasources")) return read ? "datasource.read" : "datasource.manage";

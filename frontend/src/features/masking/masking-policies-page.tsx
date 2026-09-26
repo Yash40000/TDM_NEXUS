@@ -12,6 +12,8 @@ import { usePermissions } from '@/lib/use-permissions';
 import { NameInput } from '@/components/name-input';
 import { QueryErrorBanner } from '@/components/query-error-banner';
 import { keys } from '@/lib/keys';
+import { studioHandoffKey, useStudioHandoff } from './studio-handoff';
+import { useMaskingWorkspace } from './workspace-context';
 import type { MaskingPolicy, MaskingRule } from '@/lib/types';
 import { EmptyPanel, InlineDanger, isLookupOptionsFunction, LookupOptionsBuilder, MaskingHeader, ParamControl } from './components';
 import { useDataSources, useDiscoveryFindings, useMaskingFunctions, useMaskingLookupReferences, useMaskingScripts, useMaskingValueLists, usePolicies, usePolicyRules } from './hooks';
@@ -63,11 +65,15 @@ type StructuredRuleEditor = {
   param2: string;
 };
 
-export function MaskingPoliciesPage() {
+export function MaskingPoliciesPage({ embedded = false }: { embedded?: boolean }) {
+  const workspace = useMaskingWorkspace();
+  const active = !workspace || workspace.tab === 'policies';
+  const Container = embedded ? 'section' : 'main';
   const queryClient = useQueryClient();
   const { confirm, confirmElement } = useConfirm();
   const { can } = usePermissions();
   const canManage = can('policy.manage');
+  const studioHandoff = useStudioHandoff();
   const policiesQuery = usePolicies();
   const functionsQuery = useMaskingFunctions();
   const scriptsQuery = useMaskingScripts();
@@ -324,11 +330,12 @@ export function MaskingPoliciesPage() {
   };
 
   return (
-    <main className="forge-page masking-page">
+    <Container className={embedded ? 'masking-page' : 'forge-page masking-page'}>
       {confirmElement}
-      <MaskingHeader
+      {!embedded && <MaskingHeader
+        compact={embedded}
         eyebrow="Mask"
-        title="Masking Policies"
+        title={embedded ? 'Policies' : 'Masking Policies'}
         description="Govern reusable masking rules for discovery, DataScope, and provision runs."
         action={
           <Group gap="xs">
@@ -346,8 +353,11 @@ export function MaskingPoliciesPage() {
             ) : null}
           </Group>
         }
-      />
+      />}
 
+      {canManage && studioHandoff.data ? <Paper withBorder p="sm" mb="md">
+        <Group justify="space-between"><div><Text fw={700}>Tested configuration ready: {studioHandoff.data.functionName}</Text><Text size="sm" c="dimmed">Open or create a policy, then choose Use tested configuration in its editor. Nothing has been saved. Samples and preview seed were not transferred; configure execution seed/key domains separately.</Text></div><Button size="xs" variant="subtle" onClick={() => queryClient.setQueryData(studioHandoffKey, null)}>Discard tested configuration</Button></Group>
+      </Paper> : null}
       <QueryErrorBanner
         errors={[policiesQuery.error, functionsQuery.error, scriptsQuery.error, valueListsQuery.error, lookupReferencesQuery.error, dataSourcesQuery.error, rulesQuery.error, findingsQuery.error]}
         onRetry={() => Promise.all([policiesQuery.refetch(), functionsQuery.refetch(), scriptsQuery.refetch(), valueListsQuery.refetch(), lookupReferencesQuery.refetch(), dataSourcesQuery.refetch(), rulesQuery.refetch(), findingsQuery.refetch()])}
@@ -355,20 +365,23 @@ export function MaskingPoliciesPage() {
       />
 
       <Paper className="forge-card masking-panel" p={0}>
-        <div className="masking-panel-head">
+        <div className="masking-panel-head" style={{ flexWrap: 'wrap', gap: 10 }}>
           <div>
             <Group gap="xs">
               <Text fw={800}>Policy inventory</Text>
               <Badge variant="light">{filteredPolicies.length}</Badge>
             </Group>
-            <Text size="sm" c="dimmed">Open a policy only when its rules need attention.</Text>
+            {!embedded && <Text size="sm" c="dimmed">Open a policy only when its rules need attention.</Text>}
           </div>
+          <Group gap="xs" style={{ flex: 1, justifyContent: 'flex-end', minWidth: 0 }}>
           <TextInput
             placeholder="Search name, schema, or description"
             value={policySearch}
             onChange={(event) => setPolicySearch(safeInputValue(event))}
-            w={360}
+            style={{ flex: 1, minWidth: 180, maxWidth: 360 }}
           />
+          {embedded && <><ActionIcon size="lg" variant="default" aria-label="Refresh policies" onClick={() => policiesQuery.refetch()}><IconRefresh size={17} /></ActionIcon>{canManage && <Button leftSection={<IconPlus size={16} />} onClick={() => setCreateOpened(true)}>New policy</Button>}</>}
+          </Group>
         </div>
         {filteredPolicies.length ? (
           <div className="forge-grid-panel">
@@ -421,7 +434,7 @@ export function MaskingPoliciesPage() {
         )}
       </Paper>
 
-      <Drawer opened={canManage && createOpened} onClose={() => setCreateOpened(false)} position="right" size="lg" title="New masking policy">
+      <Drawer opened={active && canManage && createOpened} onClose={() => setCreateOpened(false)} position="right" size="lg" title="New masking policy">
         <Stack gap="md">
           <Text size="sm" c="dimmed">
             Bind to a data source and schema when the policy is application-specific, or leave both blank to keep it reusable.
@@ -448,7 +461,7 @@ export function MaskingPoliciesPage() {
         </Stack>
       </Drawer>
 
-      <Modal opened={editorOpened && Boolean(selectedPolicy)} onClose={() => setEditorOpened(false)} fullScreen withCloseButton={false}>
+      <Modal opened={active && editorOpened && Boolean(selectedPolicy)} onClose={() => setEditorOpened(false)} fullScreen withCloseButton={false}>
         <Paper className="masking-panel masking-policy-editor" p={0}>
           {selectedPolicy ? (
             <>
@@ -463,6 +476,7 @@ export function MaskingPoliciesPage() {
                   </Text>
                 </div>
                 <Group gap="xs">
+                  {workspace && <><Button variant="light" onClick={() => workspace.navigate('functions')}>Browse & test functions</Button><Button variant="light" onClick={() => workspace.navigate('scripts')}>Open custom scripts</Button></>}
                   {canManage ? <InlineDanger onClick={() => void removePolicy(selectedPolicy)}>Delete policy</InlineDanger> : null}
                   <Button variant="default" leftSection={<IconX size={16} />} onClick={() => setEditorOpened(false)}>
                     Close workspace
@@ -477,6 +491,12 @@ export function MaskingPoliciesPage() {
                 <Tabs.Panel value="rules" p="md">
                   {canManage ? (
                   <>
+                  {studioHandoff.data ? <Group mb="md" justify="space-between"><Text size="sm">Apply {studioHandoff.data.functionName} to the unsaved rule form below.</Text><Button size="xs" variant="light" disabled={!functions.includes(studioHandoff.data.functionName)} onClick={() => {
+                    const tested = studioHandoff.data;
+                    if (!tested || !functions.includes(tested.functionName)) return;
+                    setRuleDraft(current => ({ ...current, functionName: tested.functionName, param1: tested.param1, param2: tested.param2 }));
+                    queryClient.setQueryData(studioHandoffKey, null);
+                  }}>Use tested configuration</Button></Group> : null}
                   <SimpleGrid cols={{ base: 1, md: isLookupOptionsFunction(effectiveRuleFunction) ? 4 : 6 }} spacing="sm" className="masking-rule-add-grid">
                     <TextInput label="Schema" value={effectiveRuleSchema} placeholder="optional" onChange={(event) => setRuleDraft({ ...ruleDraft, schemaName: safeInputValue(event) })} {...technicalInputProps} />
                     <TextInput label="Table" value={ruleDraft.tableName} onChange={(event) => setRuleDraft({ ...ruleDraft, tableName: safeInputValue(event) })} {...technicalInputProps} />
@@ -700,7 +720,7 @@ export function MaskingPoliciesPage() {
       </Modal>
 
       <Drawer
-        opened={Boolean(structuredEditor)}
+        opened={active && Boolean(structuredEditor)}
         onClose={() => setStructuredEditor(null)}
         position="right"
         size="lg"
@@ -788,7 +808,7 @@ export function MaskingPoliciesPage() {
           );
         })() : null}
       </Drawer>
-    </main>
+    </Container>
   );
 }
 

@@ -1,10 +1,12 @@
 'use client';
 
 import { Fragment, useMemo, useState, type ReactNode } from 'react';
+import { catalogCycleLabel, coverageColumns, coverageCounts, coverageLabel } from './coverage';
 import {
   ActionIcon,
   Badge,
   Button,
+  Checkbox,
   Group,
   Loader,
   Modal,
@@ -690,20 +692,34 @@ export function ColumnReviewPanel({
   );
 }
 
+// Presentation privacy only: the existing discovery.read API still supplies samples.
+// Never persist reveal state, and reset it when the sample or scope changes.
+function SamplePreview({ value, label }: { value?: string | null; label: string }) {
+  const [revealed, setRevealed] = useState(false);
+  if (!value) return null;
+  return <div>
+    <Button size="compact-xs" variant="subtle" color="gray" aria-label={`${revealed ? 'Hide' : 'Reveal'} sample for ${label}`} onClick={() => setRevealed(current => !current)}>{revealed ? 'Hide sample' : 'Reveal sample'}</Button>
+    {revealed ? <Text size="xs" c="dimmed" style={{ overflowWrap: 'anywhere', maxHeight: 100, overflow: 'auto' }}>{value}</Text> : null}
+  </div>;
+}
+
 export function FindingsWorkspaceTable({
   rows,
   functions,
   updating,
   canManage,
-  onUpdate
+  onUpdate,
+  selectedIds,
+  onSelect
 }: {
   rows: DiscoveryFinding[];
   functions: string[];
   updating: boolean;
   canManage: boolean;
   onUpdate: (id: number, body: Record<string, string | null>) => void;
+  selectedIds: number[];
+  onSelect: (id: number, checked: boolean) => void;
 }) {
-  const [tableFilter, setTableFilter] = useState<string | null>(null);
   const [expandedStructured, setExpandedStructured] = useState<Set<number>>(() => new Set());
   const [editing, setEditing] = useState<{
     row: DiscoveryFinding;
@@ -714,16 +730,6 @@ export function FindingsWorkspaceTable({
     param1: string;
     param2: string;
   } | null>(null);
-  const tableOptions = useMemo(
-    () => Array.from(new Set(rows.map((row) => row.tableName).filter(Boolean)))
-      .sort((left, right) => left.localeCompare(right))
-      .map((table) => ({ value: table, label: table })),
-    [rows]
-  );
-  const visibleRows = useMemo(
-    () => tableFilter ? rows.filter((row) => row.tableName === tableFilter) : rows,
-    [rows, tableFilter]
-  );
 
   if (!rows.length) {
     return <div className="pii-empty-state"><ThemeIcon variant="light" color="gray" size={40}><IconSearch size={22} /></ThemeIcon><div><Text fw={760}>No findings match this view</Text><Text c="dimmed" size="sm">Run a scan or loosen the current table, type, status, or search filters.</Text></div></div>;
@@ -763,37 +769,23 @@ export function FindingsWorkspaceTable({
   };
 
   return <>
-    <div className="pii-review-toolbar">
-      <div>
-        <Text fw={760}>Discovered fields</Text>
-        <Text size="xs" c="dimmed">{visibleRows.length} of {rows.length} findings shown</Text>
-      </div>
-      <Select
-        aria-label="Filter findings by table"
-        placeholder="All tables"
-        leftSection={<IconDatabase size={15} />}
-        data={tableOptions}
-        value={tableFilter}
-        onChange={setTableFilter}
-        searchable
-        clearable
-        nothingFoundMessage="No matching table"
-        className="pii-table-filter"
-      />
-    </div>
     <div className="pii-review-list pii-findings-list">
       <div className="pii-review-list-head"><span>Table</span><span>Column</span><span>Classification</span><span>Masking</span><span>Status</span><span>Decision</span></div>
-      {visibleRows.map((row) => {
+      {rows.map((row) => {
         const structuredFields = parseStructuredReview(row.structuredReview, row.logicalPaths, row.status);
         const isStructured = Boolean(row.contentFormat && structuredFields.length);
         const structuredOpen = expandedStructured.has(row.id);
         const structuredCounts = countStructuredStatuses(structuredFields);
         return <Fragment key={row.id}>
         <div className="pii-review-list-row">
-          <Text size="sm" fw={700} className="pii-review-table" title={row.tableName}>{row.tableName}</Text>
+          <Group gap="xs" wrap="nowrap">
+            {canManage && !row.contentFormat && !row.pathReviewRequired ? <Checkbox aria-label={`Select ${row.tableName}.${row.columnName}`} checked={selectedIds.includes(row.id)} disabled={updating} onChange={(event) => onSelect(row.id, event.currentTarget.checked)} /> : null}
+            <Text size="sm" fw={700} className="pii-review-table" title={row.tableName}>{row.tableName}</Text>
+          </Group>
           <div className="pii-review-primary">
             <Text size="sm" fw={760} className="pii-review-column" title={row.columnName}>{row.columnName}</Text>
-            <Text size="xs" c="dimmed" className="pii-review-sample">{row.dataType || 'type unknown'}{row.sampleValue ? ` - sample ${row.sampleValue}` : ''}</Text>
+            <Text size="xs" c="dimmed">{row.dataType || 'type unknown'}</Text>
+            <SamplePreview key={`${row.id}:${row.sampleValue}`} value={row.sampleValue} label={`${row.tableName}.${row.columnName}`} />
             {row.contentFormat ? <Group gap={5} wrap="wrap" className="pii-structured-evidence">
               <Badge size="xs" variant="light" color={row.pathReviewRequired ? 'yellow' : 'teal'}>{row.contentFormat}</Badge>
               {structuredFields.length ? <Button
@@ -809,12 +801,12 @@ export function FindingsWorkspaceTable({
           <div><Badge color={isStructured ? 'teal' : 'blue'} variant="light">{isStructured ? 'STRUCTURED DATA' : row.piiType}</Badge><Confidence value={row.confidence} /></div>
           <div className="pii-review-mask">{isStructured ? <><Text size="sm" fw={700}>Configured by logical field</Text><Text size="xs" c="dimmed">Expand to review {structuredFields.length} independent rules</Text></> : <><Text size="sm" fw={700}>{row.suggestedFunction || 'Not configured'}</Text><Text size="xs" c="dimmed" truncate="end">{[row.suggestedParam1, row.suggestedParam2].filter(Boolean).join(' / ') || 'No parameters'}</Text>{canManage ? <Button size="compact-xs" variant="subtle" onClick={() => openEditor(row)}>Configure</Button> : null}</>}</div>
           <div><StatusIcon status={row.status} />{row.pathReviewRequired ? <Tooltip label="Review the detected leaf paths. Approval compiles them into one path-aware masking rule."><Badge mt={4} size="xs" color="yellow" variant="light">Path review</Badge></Tooltip> : null}</div>
-          {canManage ? (
+          {canManage && !row.contentFormat && !row.pathReviewRequired ? (
             <Group gap={5} wrap="nowrap" justify="flex-end">
               <Tooltip label={isStructured ? 'Approve every logical field' : 'Approve as PII'}><ActionIcon aria-label={`Approve ${row.tableName}.${row.columnName} as PII`} variant="light" color="green" disabled={updating} onClick={() => { if (canManage) onUpdate(row.id, { status: 'APPROVED' }); }}><IconCircleCheck size={17} /></ActionIcon></Tooltip>
               <Tooltip label={isStructured ? 'Reject every logical field' : 'Mark as not PII'}><ActionIcon aria-label={`Mark ${row.tableName}.${row.columnName} as not PII`} variant="subtle" color="red" disabled={updating} onClick={() => { if (canManage) onUpdate(row.id, { status: 'REJECTED' }); }}><IconX size={17} /></ActionIcon></Tooltip>
             </Group>
-          ) : <span />}
+          ) : canManage && structuredFields.length ? <Button size="compact-xs" variant="light" aria-label="Review fields" onClick={() => toggleStructured(row.id)}>Review</Button> : <span />}
         </div>
         {structuredOpen && structuredFields.length ? <div className="pii-structured-path-panel">
           <div className="pii-structured-path-head">
@@ -856,7 +848,6 @@ export function FindingsWorkspaceTable({
         </div> : null}
         </Fragment>;
       })}
-      {!visibleRows.length ? <div className="pii-empty-small">No findings match the selected table.</div> : null}
     </div>
 
     <Modal
@@ -1002,6 +993,7 @@ export function ColumnReviewWorkspace({
   onUpdate,
   onManual,
   manualPending,
+  onReviewStructured,
   canManage
 }: {
   selectedTable: string | null;
@@ -1016,6 +1008,7 @@ export function ColumnReviewWorkspace({
   onUpdate: (id: number, body: Record<string, string | null>) => void;
   onManual: (row: DiscoveryColumnReviewRow, draft: ManualDraft) => void;
   manualPending: boolean;
+  onReviewStructured: (row: DiscoveryColumnReviewRow) => void;
   canManage: boolean;
 }) {
   const [editing, setEditing] = useState<{ key: string; row: DiscoveryColumnReviewRow; draft: ManualDraft; hasFinding: boolean } | null>(null);
@@ -1044,7 +1037,7 @@ export function ColumnReviewWorkspace({
   return <Paper className="pii-panel" p={0}>
     <div className="pii-panel-head">
       <div><Text fw={760}>Full column review</Text><Text size="sm" c="dimmed">Review every column in one table. Detailed PII and masking parameters open only when needed.</Text></div>
-      <Select placeholder="Pick one table" data={tableOptions} value={selectedTable} onChange={onTableChange} searchable clearable w={280} />
+      <Select aria-label="Column review table" placeholder="Pick one table" data={tableOptions} value={selectedTable} onChange={onTableChange} searchable clearable w={280} />
     </div>
     {!selectedTable ? <div className="pii-empty-state"><ThemeIcon variant="light" color="gray" size={40}><IconDatabase size={22} /></ThemeIcon><div><Text fw={760}>Pick a table</Text><Text c="dimmed" size="sm">Choose one table to review all columns and add precise manual classifications.</Text></div></div>
       : loading ? <div className="pii-empty-state"><Loader size="sm" /><Text>Loading columns...</Text></div>
@@ -1052,12 +1045,13 @@ export function ColumnReviewWorkspace({
           <div className="pii-review-list-head"><span>Column</span><span>Classification</span><span>Masking</span><span>Status</span><span>Action</span></div>
           {rows.map((row, index) => {
             const hasFinding = Boolean(row.classificationId);
+            const structured = hasFinding && Boolean(row.contentFormat || row.pathReviewRequired);
             return <div className="pii-review-list-row" key={reviewKey(row, index)}>
-              <div className="pii-review-primary"><Text size="sm" fw={760}>{row.columnName}</Text><Text size="xs" c="dimmed" className="pii-review-sample">{row.dataType || 'type unknown'}{row.nullable ? ' - nullable' : ''}{row.sampleValue ? ` - sample ${row.sampleValue}` : ''}</Text></div>
-              <div>{hasFinding ? <Badge color="blue" variant="light">{row.piiType}</Badge> : <Text size="sm" c="dimmed">Not classified</Text>}</div>
-              <div className="pii-review-mask"><Text size="sm" fw={700}>{row.suggestedFunction || (hasFinding ? 'Not configured' : 'Configure to classify')}</Text>{canManage ? <Button size="compact-xs" variant="subtle" onClick={() => openEditor(row, index)}>Configure</Button> : null}</div>
-              <StatusBadge status={row.status || (hasFinding ? 'SUGGESTED' : 'NOT_PII')} />
-              {canManage ? <Group gap={5} wrap="nowrap" justify="flex-end">{hasFinding && row.classificationId ? <><Button size="compact-xs" variant="light" onClick={() => { if (canManage) onUpdate(row.classificationId as number, { status: 'APPROVED' }); }}>Approve</Button><Button size="compact-xs" variant="subtle" color="red" onClick={() => { if (canManage) onUpdate(row.classificationId as number, { status: 'REJECTED' }); }}>Not PII</Button></> : <Button size="compact-xs" onClick={() => openEditor(row, index)}>Mark PII</Button>}</Group> : <span />}
+              <div className="pii-review-primary"><Text size="sm" fw={760}>{row.columnName}</Text><Text size="xs" c="dimmed" className="pii-review-sample">{row.dataType || 'type unknown'}{row.nullable ? ' - nullable' : ''}</Text><SamplePreview key={`${row.tableName}:${row.columnName}:${row.sampleValue}`} value={row.sampleValue} label={`${row.tableName}.${row.columnName}`} /></div>
+              <div>{hasFinding ? <Badge color="blue" variant="light">{structured ? 'STRUCTURED DATA' : row.piiType}</Badge> : <Text size="sm" c="dimmed">Not classified</Text>}</div>
+              <div className="pii-review-mask"><Text size="sm" fw={700}>{structured ? 'Configured by logical field' : row.suggestedFunction || (hasFinding ? 'Not configured' : 'Configure to classify')}</Text>{canManage && !structured ? <Button size="compact-xs" variant="subtle" onClick={() => openEditor(row, index)}>Configure</Button> : null}</div>
+              <StatusBadge status={row.status || (hasFinding ? 'SUGGESTED' : 'UNCLASSIFIED')} />
+              {structured ? <Button size="compact-xs" variant="light" onClick={() => onReviewStructured(row)}>Review fields</Button> : canManage ? <Group gap={5} wrap="nowrap" justify="flex-end">{hasFinding && row.classificationId ? <><Button size="compact-xs" variant="light" onClick={() => { if (canManage) onUpdate(row.classificationId as number, { status: 'APPROVED' }); }}>Approve</Button><Button size="compact-xs" variant="subtle" color="red" onClick={() => { if (canManage) onUpdate(row.classificationId as number, { status: 'REJECTED' }); }}>Not PII</Button></> : <Button size="compact-xs" onClick={() => openEditor(row, index)}>Mark PII</Button>}</Group> : <span />}
             </div>;
           })}
         </div>}
@@ -1111,18 +1105,18 @@ export function ImpactMapPanel({
   graph,
   loading
 }: {
-  graph: { nodes?: DiscoveryGraphNode[]; edges?: Array<Record<string, unknown>>; traversalMode?: string | null; cycles?: unknown[] };
+  graph: DiscoveryGraph;
   loading: boolean;
 }) {
   const nodes = graph.nodes || [];
   const edges = graph.edges || [];
-  const piiNodes = nodes.filter((node) => Number(node.piiCount || 0) > 0).sort((a, b) => Number(b.piiCount || 0) - Number(a.piiCount || 0));
+  const piiNodes = nodes.filter((node) => (node.piiColumns || []).length > 0).sort((a, b) => coverageColumns(b).length - coverageColumns(a).length);
   if (loading) {
     return (
       <Paper className="pii-panel" p="xl">
         <Group>
           <Loader size="sm" />
-          <Text>Building impact map...</Text>
+          <Text>Loading catalog relationships...</Text>
         </Group>
       </Paper>
     );
@@ -1132,13 +1126,13 @@ export function ImpactMapPanel({
       <Paper className="pii-panel" p="md">
         <Group justify="space-between" align="flex-start" mb="md">
           <div>
-            <Text fw={760}>PII table impact</Text>
+            <Text fw={760}>Table classification summary</Text>
             <Text size="sm" c="dimmed">
-              Tables with discovered PII, sorted by risk concentration.
+              {graph.coverageKind === 'policy' ? 'Saved rule counts, not evidence of masking execution.' : 'Sorted by approved and pending classifications. This is not a risk score.'}
             </Text>
           </div>
-          <Badge variant="light" color={graph.traversalMode === 'CYCLE_GUARDED' ? 'yellow' : 'green'}>
-            {graph.traversalMode || 'UNKNOWN'}
+          <Badge variant="light" color={graph.traversalMode === 'CYCLE_GUARDED' ? 'yellow' : 'gray'}>
+            {catalogCycleLabel(graph.traversalMode)}
           </Badge>
         </Group>
         <div className="pii-impact-node-grid">
@@ -1148,25 +1142,26 @@ export function ImpactMapPanel({
                 <Group justify="space-between" gap="sm">
                   <Text fw={760}>{node.label || node.id}</Text>
                   <Badge color="blue" variant="light">
-                    {node.piiCount || 0} PII
+                    {coverageLabel(node, graph.coverageKind === 'policy')}
                   </Badge>
                 </Group>
+                {graph.coverageKind !== 'policy' ? <Text size="xs" c="dimmed">{coverageCounts(node).rejected} rejected classifications excluded from PII totals</Text> : null}
                 <Stack gap={4} mt="sm">
-                  {(node.piiColumns || []).slice(0, 6).map((column) => (
+                  {coverageColumns(node).slice(0, 6).map((column) => (
                     <Text key={`${node.id}-${column.column}-${column.piiType}`} size="xs" className="pii-mono-line">
-                      {column.column} - {column.piiType} - {column.function || 'mask TBD'}
+                      {column.column} - {column.piiType} - {column.function || 'mask TBD'} - {column.status || 'Needs review'}
                     </Text>
                   ))}
-                  {(node.piiColumns || []).length > 6 ? (
+                  {coverageColumns(node).length > 6 ? (
                     <Text size="xs" c="dimmed">
-                      +{(node.piiColumns || []).length - 6} more
+                      +{coverageColumns(node).length - 6} more
                     </Text>
                   ) : null}
                 </Stack>
               </div>
             ))
           ) : (
-            <div className="pii-empty-small">No PII-bearing tables in the current review scope.</div>
+            <div className="pii-empty-small">No classifications or rules returned. Scan coverage has not been established.</div>
           )}
         </div>
       </Paper>
@@ -1175,7 +1170,7 @@ export function ImpactMapPanel({
           <div>
             <Text fw={760}>Relationship edges</Text>
             <Text size="sm" c="dimmed">
-              Parent-to-child joins used to understand downstream exposure.
+              Database-declared parent-to-child foreign keys, not proven PII propagation.
             </Text>
           </div>
           <Badge variant="light" color="gray">
@@ -1207,14 +1202,14 @@ const ERD_NODE_W = 214;
 const ERD_COL_GAP = 124;
 const ERD_ROW_GAP = 28;
 const ERD_PAD = 28;
-const ERD_HDR = 34;
+const ERD_HDR = 56;
 const ERD_LINE = 16;
 const ERD_MAX_COLS = 5;
 
 type ErdPos = { x: number; y: number; h: number };
 
 function erdNodeHeight(node: DiscoveryGraphNode) {
-  const count = (node.piiColumns || []).length;
+  const count = coverageColumns(node).length;
   const shown = Math.min(count, ERD_MAX_COLS) + (count > ERD_MAX_COLS ? 1 : 0);
   return ERD_HDR + (shown === 0 ? 26 : shown * (ERD_LINE * 2 + 4) + 12);
 }
@@ -1312,7 +1307,7 @@ export function ImpactDiagramPanel({ graph, loading }: { graph: DiscoveryGraph; 
   if (!nodes.length) {
     return (
       <Paper className="pii-panel" p="xl">
-        <div className="pii-empty-small">No tables in the current review scope — run a scan first.</div>
+        <div className="pii-empty-small">No catalog tables returned. Check the selected source/schema and metadata access; this is not evidence that the schema has no PII.</div>
       </Paper>
     );
   }
@@ -1321,19 +1316,19 @@ export function ImpactDiagramPanel({ graph, loading }: { graph: DiscoveryGraph; 
   const selectedNode = nodes.find((node) => node.id === selected) || null;
   const childrenOf = (table: string) => edges.filter((edge) => edge.from === table && edge.to !== table);
   const parentsOf = (table: string) => edges.filter((edge) => edge.to === table && edge.from !== table);
-  const piiOf = (table: string) => nodes.find((node) => node.id === table)?.piiColumns || [];
+  const piiOf = (table: string) => coverageColumns(nodes.find((node) => node.id === table) || { id: table });
 
   return (
     <Paper className="pii-panel pii-diagram-panel" p="md">
       <Group justify="space-between" align="flex-start" mb="sm">
         <div>
-          <Text fw={760}>Relationship impact diagram</Text>
+          <Text fw={760}>Catalog relationship diagram</Text>
           <Text size="sm" c="dimmed">
-            Tables laid out parents-first by FK depth. Click a table to trace what masking it touches upstream and downstream.
+            Click a table to highlight its catalog-connected parents and children. Highlighting does not mean those records will be masked.
           </Text>
         </div>
-        <Badge variant="light" color={graph.traversalMode === 'CYCLE_GUARDED' ? 'yellow' : 'green'}>
-          {graph.traversalMode || 'UNKNOWN'}
+        <Badge variant="light" color={graph.traversalMode === 'CYCLE_GUARDED' ? 'yellow' : 'gray'}>
+          {catalogCycleLabel(graph.traversalMode)}
         </Badge>
       </Group>
 
@@ -1407,7 +1402,7 @@ export function ImpactDiagramPanel({ graph, loading }: { graph: DiscoveryGraph; 
           {nodes.map((node) => {
             const p = layout.pos[node.id];
             if (!p) return null;
-            const cols = node.piiColumns || [];
+            const cols = coverageColumns(node);
             const shown = cols.slice(0, ERD_MAX_COLS);
             const state = node.id === selected ? 'is-selected' : descendants.has(node.id) ? 'is-descendant' : ancestors.has(node.id) ? 'is-ancestor' : '';
             const dim = selected && !inFocus(node.id) ? ' is-dim' : '';
@@ -1417,6 +1412,7 @@ export function ImpactDiagramPanel({ graph, loading }: { graph: DiscoveryGraph; 
                 key={node.id}
                 className={`pii-erd-node ${state}${cycle}${dim}`}
                 role="button"
+                aria-label={`${node.label || node.id}: ${coverageLabel(node, graph.coverageKind === 'policy')}`}
                 tabIndex={0}
                 onClick={() => setSelected((prev) => (prev === node.id ? null : node.id))}
                 onKeyDown={(event) => {
@@ -1431,17 +1427,17 @@ export function ImpactDiagramPanel({ graph, loading }: { graph: DiscoveryGraph; 
                 <text className="pii-erd-title" x={p.x + 12} y={p.y + 21}>
                   {node.label || node.id}
                 </text>
-                <text className="pii-erd-count" x={p.x + ERD_NODE_W - 12} y={p.y + 21} textAnchor="end">
-                  {cols.length} PII
+                <text className="pii-erd-count" x={p.x + 12} y={p.y + 42}>
+                  {coverageLabel(node, graph.coverageKind === 'policy')}
                 </text>
                 {cols.length === 0 ? (
                   <text className="pii-erd-nopii" x={p.x + 12} y={p.y + ERD_HDR + 18}>
-                    no PII detected
+                    {graph.coverageKind === 'policy' ? 'no rules in selected policy' : 'no active classifications'}
                   </text>
                 ) : (
                   shown.map((column, i) => {
                     const cy = p.y + ERD_HDR + 10 + i * (ERD_LINE * 2 + 4);
-                    const mark = column.status === 'APPROVED' ? ' ✓' : column.status === 'REJECTED' ? ' ✕' : '';
+                    const mark = graph.coverageKind === 'policy' ? ' · saved rule' : String(column.status || '').toUpperCase() === 'APPROVED' ? ' · approved' : ' · review';
                     return (
                       <g key={`${node.id}-${column.column}-${i}`}>
                         <text className="pii-erd-col" x={p.x + 12} y={cy + ERD_LINE - 4}>
@@ -1456,7 +1452,7 @@ export function ImpactDiagramPanel({ graph, loading }: { graph: DiscoveryGraph; 
                 )}
                 {cols.length > ERD_MAX_COLS ? (
                   <text className="pii-erd-colfn" x={p.x + 12} y={p.y + ERD_HDR + 10 + ERD_MAX_COLS * (ERD_LINE * 2 + 4) + ERD_LINE - 4}>
-                    + {cols.length - ERD_MAX_COLS} more PII column(s)
+                    + {cols.length - ERD_MAX_COLS} more classification(s)
                   </text>
                 ) : null}
               </g>
@@ -1468,11 +1464,12 @@ export function ImpactDiagramPanel({ graph, loading }: { graph: DiscoveryGraph; 
       {selectedNode ? (
         <div className="pii-diagram-detail">
           <Group justify="space-between" mb="xs">
-            <Text fw={760}>Rule impact — {selectedNode.label || selectedNode.id}</Text>
+            <Text fw={760}>Catalog connections — {selectedNode.label || selectedNode.id}</Text>
             <Button size="compact-xs" variant="subtle" onClick={() => setSelected(null)}>
               Clear
             </Button>
           </Group>
+          <Text size="sm" c="dimmed" mb="sm">{coverageLabel(selectedNode, graph.coverageKind === 'policy')}{graph.coverageKind !== 'policy' ? ` · ${coverageCounts(selectedNode).rejected} rejected (excluded)` : ''}. This does not confirm masking execution or relationship integrity.</Text>
           <div className="pii-diagram-detail-grid">
             <div className="pii-impact-node">
               <Text size="xs" fw={800} tt="uppercase" c="dimmed" mb={6}>
@@ -1488,13 +1485,13 @@ export function ImpactDiagramPanel({ graph, loading }: { graph: DiscoveryGraph; 
                 </Stack>
               ) : (
                 <Text size="xs" c="dimmed">
-                  No PII detected on this table itself.
+                  No active classifications or rules returned. Scan coverage is unknown.
                 </Text>
               )}
             </div>
             <div className="pii-impact-node">
               <Text size="xs" fw={800} tt="uppercase" c="dimmed" mb={6}>
-                Children reached via FK
+                Catalog-linked child tables
               </Text>
               {childrenOf(selectedNode.id).length ? (
                 <Stack gap={8}>
@@ -1511,7 +1508,7 @@ export function ImpactDiagramPanel({ graph, loading }: { graph: DiscoveryGraph; 
                         ))
                       ) : (
                         <Text size="xs" c="dimmed">
-                          No PII findings on this child.
+                          No active classifications returned; coverage is unknown.
                         </Text>
                       )}
                     </div>

@@ -15,6 +15,7 @@ test('findings workspace and CSV agree with the current rescan results', async (
   await page.getByLabel('Password').fill(password);
   await page.getByRole('button', { name: 'Sign in' }).click();
   await expect(page.getByRole('heading', { name: 'PII Discovery' })).toBeVisible();
+  await page.getByRole('button', { name: 'Choose scope', exact: true }).click();
 
   const sourceInput = page.getByRole('textbox', { name: 'Data source', exact: true });
   const schemaInput = page.getByRole('textbox', { name: 'Schema', exact: true });
@@ -43,8 +44,8 @@ test('findings workspace and CSV agree with the current rescan results', async (
   }, { id: dataSourceId, schemaName: schema });
   expect(apiRows.length).toBeGreaterThan(0);
 
-  await page.getByRole('button', { name: /^Findings/ }).click();
-  await expect(page.getByRole('dialog', { name: 'Findings review workspace' })).toBeVisible();
+  await page.getByRole('tab', { name: 'Findings', exact: true }).click();
+  await expect(page.getByRole('region', { name: 'Findings review workspace' })).toBeVisible();
   await expect(page.locator('.pii-review-list-row')).toHaveCount(apiRows.length);
   for (const row of apiRows) {
     const renderedRow = page.locator('.pii-review-list-row').filter({ hasText: row.columnName });

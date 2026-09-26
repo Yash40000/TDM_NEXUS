@@ -83,12 +83,13 @@ class SyntheticDirectGenerationAuditTest {
         ArgumentCaptor<String> action = ArgumentCaptor.forClass(String.class);
         ArgumentCaptor<String> outcome = ArgumentCaptor.forClass(String.class);
         ArgumentCaptor<String> metadata = ArgumentCaptor.forClass(String.class);
-        verify(audit, times(2)).record(anyString(), action.capture(), eq("GENERATE"), eq("SYNTHETIC_DIRECT_RUN"),
+        // Access is rejected during preflight, before generation starts. Do not fabricate a STARTED audit.
+        verify(audit, times(1)).record(anyString(), action.capture(), eq("GENERATE"), eq("SYNTHETIC_DIRECT_RUN"),
                 anyString(), eq("aud-direct-fail"), outcome.capture(), anyString(), metadata.capture());
 
-        assertEquals(List.of("SYNTHETIC_DIRECT_GENERATION_STARTED", "SYNTHETIC_DIRECT_GENERATION_FAILED"), action.getAllValues());
-        assertEquals(List.of("SUCCESS", "FAILURE"), outcome.getAllValues());
-        String failedMetadata = metadata.getAllValues().get(1);
+        assertEquals(List.of("SYNTHETIC_DIRECT_GENERATION_FAILED"), action.getAllValues());
+        assertEquals(List.of("FAILURE"), outcome.getAllValues());
+        String failedMetadata = metadata.getAllValues().get(0);
         assertFalse(failedMetadata.contains("SECRET_PARAM"), failedMetadata);
         Map<?, ?> parsed = JSON.readValue(failedMetadata, Map.class);
         assertEquals("FAILED", parsed.get("status"));

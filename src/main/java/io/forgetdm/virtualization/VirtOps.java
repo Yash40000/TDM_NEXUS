@@ -16,6 +16,8 @@ import java.util.function.Supplier;
  */
 @Component
 public class VirtOps {
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private io.forgetdm.diagnostics.RunDiagnostics diagnostics;
 
     private static final int MAX_KEEP = 50;
 
@@ -33,6 +35,7 @@ public class VirtOps {
 
     private static final class Op {
         final String id, kind, label;
+        Long owner;
         volatile String status = "RUNNING", message = "Starting…", error;
         volatile Object result;
         final long startedAt = System.currentTimeMillis();
@@ -53,6 +56,8 @@ public class VirtOps {
     public String run(String kind, String label, Supplier<Object> work) {
         String id = UUID.randomUUID().toString();
         Op op = new Op(id, kind, label);
+        op.owner = io.forgetdm.security.AccessContext.current().map(io.forgetdm.security.AccessPrincipal::userId).orElse(null);
+        diagnostic(op, "OPERATION_STARTED", "INFO", null);
         ops.put(id, op);
         order.addLast(id);
         prune();
@@ -75,8 +80,10 @@ public class VirtOps {
                     op.error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                     op.message = "Failed";
                 }
+                diagnostic(op, "OPERATION_EXCEPTION", wasCancel ? "WARN" : "ERROR", e);
             } finally {
                 op.finishedAt = System.currentTimeMillis();
+                diagnostic(op, "OPERATION_FINISHED", "FAILED".equals(op.status) ? "ERROR" : "INFO", null);
                 current.remove();
                 futures.remove(id);
                 cancelHooks.remove(id);
@@ -97,6 +104,7 @@ public class VirtOps {
         Op op = ops.get(id);
         if (op == null || !"RUNNING".equals(op.status)) return false;
         cancelled.add(id);
+        diagnostic(op, "CANCEL_REQUESTED", "WARN", null);
         op.message = "Cancelling…";
         Runnable hook = cancelHooks.get(id);
         if (hook != null) {
@@ -118,6 +126,7 @@ public class VirtOps {
         closeLastStage(op, "DONE");
         op.stages.add(new Stage(name));
         op.message = name;
+        diagnostic(op, "STAGE_STARTED", "INFO", null);
     }
 
     public Map<String, Object> view(String id) {
@@ -133,6 +142,10 @@ public class VirtOps {
     }
 
     // ---------------------------------------------------------------- helpers
+    private void diagnostic(Op op, String type, String level, Throwable error) {
+        if (diagnostics != null) diagnostics.emit("VIRTUALIZATION", op.id, op.owner, type, level, op.status,
+                Map.of("phase", op.message, "eventCount", op.stages.size(), "elapsedMs", System.currentTimeMillis() - op.startedAt), error);
+    }
 
     private static void closeLastStage(Op op, String status) {
         if (op.stages.isEmpty()) return;

@@ -21,7 +21,6 @@ import {
   Stack,
   Text,
   TextInput,
-  Textarea,
   Tooltip
 } from '@mantine/core';
 import { useDisclosure } from '@mantine/hooks';
@@ -69,6 +68,7 @@ import {
   technicalInputProps,
   type TableMapDefaults
 } from '../utils';
+import { TableConditionEditor } from './table-condition-editor';
 import { ColumnMapDrawer } from './column-map-drawer';
 import { DataSourceBrowseModal, SchemaBrowseModal } from './browse-modals';
 
@@ -85,7 +85,8 @@ export function TableMapWorkspace({
   dataSources,
   policies,
   loading,
-  onDirtyChange
+  onDirtyChange,
+  section = 'all'
 }: {
   blueprint: DataSetDefinition;
   rows: TableProfile[];
@@ -94,6 +95,7 @@ export function TableMapWorkspace({
   policies: MaskingPolicy[];
   loading: boolean;
   onDirtyChange?: (dirty: boolean) => void;
+  section?: 'scope' | 'destination' | 'all';
 }) {
   const queryClient = useQueryClient();
   const { can } = usePermissions();
@@ -102,6 +104,7 @@ export function TableMapWorkspace({
   const [defaults, setDefaults] = useState<TableMapDefaults>(blueprintDefaults);
   const [draftRows, setDraftRows] = useState<TableProfile[]>(rows);
   const [dirty, setDirty] = useState(false);
+  const [conditionIndex, setConditionIndex] = useState<number | null>(null);
   const [sourceReferenceDrafts, setSourceReferenceDrafts] = useState<Record<number, string>>({});
   const [selectedCatalogTables, setSelectedCatalogTables] = useState<string[]>([]);
   const [sourceBrowseOpened, sourceBrowse] = useDisclosure(false);
@@ -215,6 +218,12 @@ export function TableMapWorkspace({
   const sourceSchemasQuery = useSchemas(commonSourceId);
   const targetSchemasQuery = useSchemas(commonTargetId);
   const sourceTablesQuery = useTables(commonSourceId, defaults.sourceSchemaName);
+  const targetTablesQuery = useTables(commonTargetId, defaults.targetSchemaName);
+  const targetNames = [...new Set((targetTablesQuery.data || []).map(row => catalogName(row, 'table')).filter(Boolean))];
+  const targetTableError = (name: string) => !commonTargetId ? 'Choose a target database to verify this mapping.'
+    : targetTablesQuery.isError ? 'Target metadata unavailable. Retry before saving.'
+      : targetTablesQuery.isPending || targetTablesQuery.isFetching ? 'Checking target tables…'
+        : !targetNames.includes(name) && !targetNames.some(table => equalsIgnoreCase(table, name)) ? 'Table not found or not visible in the selected target schema.' : null;
 
   const sourceDefaultError =
     defaults.sourceDataSourceId.trim() && !commonSourceId ? 'Unknown source DB. Type a valid id/name or use Browse.' : null;
@@ -254,6 +263,12 @@ export function TableMapWorkspace({
       if (targetSchemaDefaultError) throw new Error(targetSchemaDefaultError);
       if (driverMissing) throw new Error('Driver table is not in this profile anymore. Pick another driver before saving.');
       if (firstSourceReferenceError) throw new Error(firstSourceReferenceError);
+      if (commonTargetId && resolvedDraftRows.some(isProfileIncluded)) {
+        const checked = await targetTablesQuery.refetch();
+        if (checked.error || !checked.data) throw new Error('Target metadata could not be verified. Check connection access and retry.');
+        const missing = resolvedDraftRows.filter(isProfileIncluded).filter(row => !catalogHasName(checked.data!, 'table', row.targetTableName || row.tableName));
+        if (missing.length) throw new Error('Target table not found or not visible: ' + missing.map(row => row.targetTableName || row.tableName).join(', ') + '. Choose existing tables before saving.');
+      }
       await apiPut<DataSetDefinition>(`/api/datasets/${blueprint.id}`, definitionPayload(blueprint, defaults, dataSources));
       return apiPut<TableProfile[]>(`/api/datasets/${blueprint.id}/profiles`, normalizeProfilesForSave(resolvedDraftRows, effectiveBlueprint));
     },
@@ -264,6 +279,8 @@ export function TableMapWorkspace({
       await queryClient.invalidateQueries({ queryKey: keys.datascope.blueprints });
       await queryClient.invalidateQueries({ queryKey: keys.datascope.blueprint(blueprint.id) });
       await queryClient.invalidateQueries({ queryKey: keys.datascope.profiles(blueprint.id) });
+      await queryClient.invalidateQueries({ queryKey: keys.datascope.piiCoverage(blueprint.id) });
+      await queryClient.invalidateQueries({ queryKey: keys.datascope.drift(blueprint.id) });
       setDirty(false); // the refetch has caught up, so future server changes may resync this clean draft
     },
     onError: (error) => {
@@ -400,7 +417,7 @@ export function TableMapWorkspace({
 
   const renderSaveButton = () => canManage ? (
     <Button loading={saveWorkspace.isPending} disabled={!canManage || !!duplicates.size} onClick={() => saveWorkspace.mutate()}>
-      Save table map
+      Save scope & mappings
     </Button>
   ) : null;
 
@@ -420,9 +437,9 @@ export function TableMapWorkspace({
     </Tooltip>
   );
 
-  const renderConnectionDefaults = () => (
-    <div className="ds-profile-path">
-      <div className="ds-profile-endpoint">
+  const renderConnectionDefaults = (showAll = false) => (
+    <div className="ds-profile-path" style={section !== 'all' && !showAll ? { gridTemplateColumns: 'minmax(0, 1fr)' } : undefined}>
+      {(section !== 'destination' || showAll) && <div className="ds-profile-endpoint">
         <Group gap={7} mb={6}>
           <IconDatabase size={15} />
           <Text size="xs" fw={750} tt="uppercase" c="dimmed">
@@ -457,11 +474,11 @@ export function TableMapWorkspace({
             {browseButton('Browse source schemas', sourceSchemaBrowse.open, !commonSourceId, sourceSchemasQuery.isFetching)}
           </Group>
         </div>
-      </div>
+      </div>}
 
-      <IconArrowRight className="ds-profile-path-arrow" size={20} aria-hidden />
+      {(section === 'all' || showAll) && <IconArrowRight className="ds-profile-path-arrow" size={20} aria-hidden />}
 
-      <div className="ds-profile-endpoint">
+      {(section !== 'scope' || showAll) && <div className="ds-profile-endpoint">
         <Group gap={7} mb={6}>
           <IconDatabase size={15} />
           <Text size="xs" fw={750} tt="uppercase" c="dimmed">
@@ -496,7 +513,7 @@ export function TableMapWorkspace({
             {browseButton('Browse target schemas', targetSchemaBrowse.open, !commonTargetId, targetSchemasQuery.isFetching)}
           </Group>
         </div>
-      </div>
+      </div>}
     </div>
   );
 
@@ -551,8 +568,8 @@ export function TableMapWorkspace({
             onChange={(event) => updateDefault({ driverFilter: event.currentTarget.value })}
           />
           <NumberInput
-            label="Maximum seed rows"
-            description="Optional limit on starting rows."
+            label="Default driver row limit"
+            description="Limits starting records; related tables can add more rows."
             min={1}
             value={defaults.maxDriverRows === '' ? '' : Number(defaults.maxDriverRows)}
             disabled={!canManage || !defaults.driverTable.trim()}
@@ -599,11 +616,12 @@ export function TableMapWorkspace({
       <Stack gap="md">
         <Group justify="space-between" align="flex-start">
           <div>
-            <Text fw={850}>Table Profile Setup</Text>
+            <Text fw={850}>{section === 'destination' ? 'Destination & masking' : 'Scope & filters'}</Text>
             <Text size="sm" c="dimmed">
-              Choose the source path and add only the tables that belong in this DataScope. Table Map becomes available after the first table is added.
+              {section === 'destination' ? 'Choose where data lands. Open table mappings for per-table policies and column rules.' : 'Choose your source, included tables, and the records that start the subset.'}
             </Text>
           </div>
+          {renderSaveButton()}
         </Group>
 
         {duplicates.size ? (
@@ -617,10 +635,7 @@ export function TableMapWorkspace({
             <Group justify="space-between" align="flex-start">
               <div>
                 <Group gap="xs">
-                  <Badge size="sm" variant="filled" color="blue">
-                    1
-                  </Badge>
-                  <Text fw={800}>Choose source and target</Text>
+                  <Text fw={800}>{section === 'destination' ? 'Destination connection' : section === 'scope' ? 'Source connection' : 'Source and target'}</Text>
                 </Group>
                 <Text size="sm" c="dimmed">
                   Tables inherit this path by default. You can override it later for any individual table.
@@ -628,18 +643,17 @@ export function TableMapWorkspace({
               </div>
             </Group>
             {renderConnectionDefaults()}
-            {renderSubsetControls()}
+            {section !== 'destination' ? renderSubsetControls() : null}
           </Stack>
         </Paper>
 
-        <Paper className="forge-card" p="md">
+        {section !== 'destination' && <details className="ds-scale-controls" open={!draftRows.length}>
+          <summary><span>Browse & add tables</span><Text component="span" size="xs" c="dimmed">{draftRows.length} already in this scope · expand when you need more</Text></summary>
+          <Paper className="forge-card" p="md" mt="sm">
           <Stack gap="sm">
             <Group justify="space-between" align="flex-start">
               <div>
                 <Group gap="xs">
-                  <Badge size="sm" variant="filled" color="blue">
-                    2
-                  </Badge>
                   <Text fw={800}>Add tables to profile</Text>
                 </Group>
                 <Text size="sm" c="dimmed">
@@ -693,16 +707,13 @@ export function TableMapWorkspace({
               />
             )}
           </Stack>
-        </Paper>
+        </Paper></details>}
 
         {draftRows.length ? (
           <section className="ds-profile-map-step">
             <Group justify="space-between" align="center" wrap="wrap">
             <div>
               <Group gap="xs">
-                <Badge size="sm" variant="filled" color="blue">
-                  3
-                </Badge>
                 <Text fw={800}>Table map</Text>
               </Group>
               <Text size="sm" c="dimmed">
@@ -715,22 +726,34 @@ export function TableMapWorkspace({
         ) : null}
       </Stack>
 
+      {conditionIndex !== null && resolvedDraftRows[conditionIndex] ? <TableConditionEditor
+        key={conditionIndex}
+        table={resolvedDraftRows[conditionIndex].tableName}
+        sourceId={resolvedDraftRows[conditionIndex].sourceDataSourceId || commonSourceId}
+        schema={resolvedDraftRows[conditionIndex].sourceSchemaName || defaults.sourceSchemaName}
+        kind={String(dataSources.find(ds => ds.id === (resolvedDraftRows[conditionIndex].sourceDataSourceId || commonSourceId))?.kind || '').toUpperCase()}
+        initialValue={draftRows[conditionIndex].filterExpr || draftRows[conditionIndex].filterSql || ''}
+        readOnly={!canManage} onClose={() => setConditionIndex(null)}
+        onApply={condition => { patchRow(conditionIndex, { filterExpr: emptyToNull(condition), filterSql: null }); setConditionIndex(null); }}
+      /> : null}
+
       <Modal opened={mapOpened} onClose={mapDrawer.close} title="Table Map" fullScreen>
         <Stack gap="md">
           <Paper className="forge-card" p="md">
             <Group justify="space-between" align="flex-start">
               <div>
-                <Text fw={850}>Optim-style table map</Text>
+                <Text fw={850}>Detailed table mappings</Text>
                 <Text size="sm" c="dimmed">
                   One row per profiled table. For another system, enter the source as DB_ALIAS,SCHEMA.TABLE; invalid aliases, schemas, and tables are rejected when this map is saved.
                 </Text>
               </div>
               <Group gap="xs">
+                <Button size="sm" variant="subtle" loading={targetTablesQuery.isFetching} disabled={!commonTargetId} onClick={() => void targetTablesQuery.refetch()}>Refresh target tables</Button>
                 {renderSaveButton()}
               </Group>
             </Group>
             <Stack gap="sm" mt="sm">
-              {renderConnectionDefaults()}
+              {renderConnectionDefaults(true)}
             </Stack>
           </Paper>
 
@@ -752,7 +775,7 @@ export function TableMapWorkspace({
                       <th>Target table</th>
                       <th>Policy</th>
                       <th>Row limit</th>
-                      <th>Filter / condition</th>
+                      <th>Selection condition</th>
                       <th>Strategy</th>
                       <th title="Q1 child-to-parent: pull this table's parent rows? Global = the Q1 default above; Yes/No forces it; Defer = pull parents only after the primary closure finishes (tames FK cycles).">
                         Q1 parents
@@ -809,14 +832,17 @@ export function TableMapWorkspace({
                             />
                           </td>
                           <td>
-                            <TextInput
-                              {...technicalInputProps}
-                               error={duplicate ? 'Already used' : null}
-                               value={target}
-                               disabled={!canManage}
-                              onChange={(event) => {
-                                const value = event.currentTarget.value;
-                                patchRow(idx, { targetTableName: value && !equalsIgnoreCase(value, profile.tableName) ? value : null });
+                            <Select
+                              aria-label={`Target table for ${profile.tableName}`}
+                              searchable
+                              placeholder="Search target tables"
+                              data={targetNames.includes(target) ? targetNames : [{ value: target, label: target, disabled: true }, ...targetNames.map(name => ({ value: name, label: name }))]}
+                              error={duplicate ? 'Already used' : targetTableError(target)}
+                              value={target}
+                              disabled={!canManage || !commonTargetId || targetTablesQuery.isFetching}
+                              allowDeselect={false}
+                              onChange={(value) => {
+                                if (value) patchRow(idx, { targetTableName: !equalsIgnoreCase(value, profile.tableName) ? value : null });
                               }}
                             />
                           </td>
@@ -838,17 +864,14 @@ export function TableMapWorkspace({
                             />
                           </td>
                           <td>
-                            <Textarea
-                              {...technicalInputProps}
-                              className="ds-filter-condition"
-                              placeholder="status = 'ACTIVE'"
-                              autosize
-                              minRows={1}
-                               maxRows={3}
-                               value={profile.filterExpr || profile.filterSql || ''}
-                               disabled={!canManage}
-                              onChange={(event) => patchRow(idx, { filterExpr: emptyToNull(event.currentTarget.value) })}
-                            />
+                            <Stack gap={4} style={{ minWidth: 155, maxWidth: 230 }}>
+                              <Button size="compact-sm" variant="light" aria-label={`Edit selection condition for ${profile.tableName}`} onClick={() => setConditionIndex(idx)}>
+                                {profile.filterExpr || profile.filterSql ? 'Edit SQL condition' : 'Add condition'}
+                              </Button>
+                              <Text size="xs" c="dimmed" lineClamp={2} style={{ overflowWrap: 'anywhere' }}>
+                                {profile.filterExpr || profile.filterSql || 'No extra condition'}
+                              </Text>
+                            </Stack>
                           </td>
                           <td>
                             <Select

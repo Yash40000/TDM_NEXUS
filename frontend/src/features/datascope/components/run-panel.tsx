@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState, type SetStateAction } from 'react';
 import {
   Alert,
   Badge,
@@ -70,7 +70,7 @@ const emptyProvisionForm = (blueprint: DataSetDefinition): ProvisionForm => ({
   loadAction: 'REPLACE',
   targetPrep: 'DELETE',
   maskingSeed: '',
-  maxRows: '',
+  maxRows: blueprint.maxDriverRows ? String(blueprint.maxDriverRows) : '',
   batchSize: '',
   fetchRows: '2000',
   checkpointRows: '100000',
@@ -97,7 +97,12 @@ export function RunPanel({
   dataSources,
   drift,
   savedJobs,
-  initialSection = 'build'
+  initialSection = 'build',
+  section,
+  onSectionChange,
+  embedded = false,
+  configurationDirty = false,
+  onDirtyChange
 }: {
   blueprint: DataSetDefinition;
   profiles: TableProfile[];
@@ -106,6 +111,11 @@ export function RunPanel({
   drift?: DriftReport;
   savedJobs: SavedDataScopeJob[];
   initialSection?: RunPanelSection;
+  section?: RunPanelSection;
+  onSectionChange?: (section: RunPanelSection) => void;
+  embedded?: boolean;
+  configurationDirty?: boolean;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
   const queryClient = useQueryClient();
   const { confirm, confirmElement } = useConfirm();
@@ -114,39 +124,64 @@ export function RunPanel({
   const canProvisionRun = can('provision.run');
   const canOverrideDrift = can('provision.approve');
   const canConfigure = canManage || canProvisionRun;
-  const [form, setForm] = useState<ProvisionForm>(() => emptyProvisionForm(blueprint));
-  const [previewRows, setPreviewRows] = useState('');
-  const [plan, setPlan] = useState<SubsetPlan | null>(null);
+  const [form, setFormState] = useState<ProvisionForm>(() => emptyProvisionForm(blueprint));
+  const [dirty, setDirty] = useState(false);
+  const [previewResult, setPreviewResult] = useState<{ signature: string; value: SubsetPlan } | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [configurationRevision, setConfigurationRevision] = useState(0);
+  useEffect(() => {
+    // Invalidate retained/in-flight previews even when a relationship-only save leaves profiles unchanged.
+    if (configurationDirty) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setConfigurationRevision((revision) => revision + 1);
+    }
+  }, [configurationDirty]);
+  const signature = JSON.stringify({ blueprint, profiles, form, configurationRevision });
+  const plan = !configurationDirty && previewResult?.signature === signature ? previewResult.value : null;
+  const setForm = (value: SetStateAction<ProvisionForm>) => {
+    setDirty(true);
+    setPreviewResult(null);
+    setPreviewError(null);
+    setFormState(value);
+  };
+  useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
   const [saveOpened, setSaveOpened] = useState(false);
   const [saveName, setSaveName] = useState('');
   const [saveDescription, setSaveDescription] = useState('');
   const [driftOverrideOpened, setDriftOverrideOpened] = useState(false);
   const [driftOverrideReason, setDriftOverrideReason] = useState('');
   const [busyAction, setBusyAction] = useState<'launch' | 'save' | null>(null);
-  const [activeSection, setActiveSection] = useState<RunPanelSection>(initialSection);
+  const [localSection, setLocalSection] = useState<RunPanelSection>(initialSection);
+  const activeSection = section || localSection;
+  const setActiveSection = (value: RunPanelSection) => { setLocalSection(value); onSectionChange?.(value); };
   const selectedTarget = dataSources.find((source) => source.id === (blueprint.targetDataSourceId || blueprint.dataSourceId));
   const oracleTarget = String(selectedTarget?.kind || '').toUpperCase() === 'ORACLE';
 
   const previewPlan = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
       if (!canManage) throw new Error('DataScope management permission is required to preview a subset plan.');
-      return apiPost<SubsetPlan>(`/api/datasets/${blueprint.id}/preview`, {
-        maxDriverRows: numberOrNull(previewRows) || 0
+      if (configurationDirty) throw new Error('Save scope and relationship edits first.');
+      setPreviewError(null);
+      const value = await apiPost<SubsetPlan>(`/api/datasets/${blueprint.id}/preview`, {
+        maxDriverRows: numberOrNull(form.maxRows) || 0
       });
+      return { signature, value };
     },
-    onSuccess: (result) => setPlan(result),
+    onSuccess: (result) => setPreviewResult(result),
     onError: (error) => {
-      setPlan(null);
+      setPreviewResult(null);
+      setPreviewError(error.message);
       notifications.show({ color: 'red', title: 'Plan preview failed', message: error.message });
     }
   });
 
   /** Port of the classic console's payload builder, guardrails included. Returns null when aborted. */
   const buildPayload = async (approvedDriftOverride?: string, forLaunch = false) => {
+    if (configurationDirty) { notifications.show({ color: 'yellow', title: 'Save configuration first', message: 'Save scope and relationship edits before saving a job or launching.' }); return null; }
     const inPlace = form.loadAction === 'IN_PLACE';
     const sourceOverrides = profiles.some((p) => p.sourceDataSourceId || p.sourceSchemaName);
     if (!inPlace && !blueprint.driverTable && !sourceOverrides) {
-      notifications.show({ color: 'red', title: 'Driver required', message: 'Select and save a driver table first (Table profiles tab).' });
+      notifications.show({ color: 'red', title: 'Driver required', message: 'Select and save a driver table in Scope & filters first.' });
       return null;
     }
     if (inPlace && sourceOverrides) {
@@ -159,7 +194,7 @@ export function RunPanel({
       return null;
     }
     if (!inPlace && !blueprint.targetDataSourceId) {
-      notifications.show({ color: 'red', title: 'Target required', message: 'Set a target data source in the Table profiles defaults first.' });
+      notifications.show({ color: 'red', title: 'Target required', message: 'Set and save a target in Destination & masking first.' });
       return null;
     }
     const included = profiles.filter(isProfileIncluded);
@@ -331,6 +366,8 @@ export function RunPanel({
       await queryClient.invalidateQueries({ queryKey: keys.datascope.jobs });
       setDriftOverrideOpened(false);
       setDriftOverrideReason('');
+      setDirty(false);
+      setActiveSection('history');
     } catch (error) {
       notifications.show({ color: 'red', title: 'Could not launch provision', message: (error as Error).message });
     } finally {
@@ -349,8 +386,8 @@ export function RunPanel({
         color: 'red',
         title: 'Schema review required',
         message: drift?.baselineRequired
-          ? 'Capture an accepted schema baseline in Guardrails before provisioning.'
-          : 'Blocking schema drift must be corrected or accepted in Guardrails by an authorized reviewer.'
+          ? 'Capture an accepted schema baseline in Checks before provisioning.'
+          : 'Blocking schema drift must be corrected or accepted in Checks by an authorized reviewer.'
       });
       return;
     }
@@ -378,6 +415,7 @@ export function RunPanel({
       });
       notifications.show({ color: 'green', title: 'DataScope job saved', message: saveName.trim() });
       setSaveOpened(false);
+      setDirty(false);
       await queryClient.invalidateQueries({ queryKey: keys.datascope.savedJobs });
     } catch (error) {
       notifications.show({ color: 'red', title: 'Could not save job', message: (error as Error).message });
@@ -422,11 +460,11 @@ export function RunPanel({
       {confirmElement}
 
       <Tabs value={activeSection} onChange={(value) => setActiveSection((value || 'build') as RunPanelSection)} keepMounted>
-        <Tabs.List className="forge-tabs-list datascope-run-tabs">
+        {!embedded && <Tabs.List className="forge-tabs-list datascope-run-tabs">
           <Tabs.Tab value="build" leftSection={<IconAdjustments size={15} />}>Build &amp; launch</Tabs.Tab>
           <Tabs.Tab value="history" leftSection={<IconHistory size={15} />}>Run history</Tabs.Tab>
           <Tabs.Tab value="saved" leftSection={<IconDeviceFloppy size={15} />}>Saved jobs {savedJobs.length ? `(${savedJobs.length})` : ''}</Tabs.Tab>
-        </Tabs.List>
+        </Tabs.List>}
 
         <Tabs.Panel value="build" pt="md">
           <Stack gap="md">
@@ -437,24 +475,27 @@ export function RunPanel({
             <div>
               <Text fw={800}>Dry-run plan preview</Text>
               <Text size="sm" c="dimmed">
-                Walks the FK closure and counts rows per table WITHOUT writing anything — see exactly what a run would move.
+                Counts selected records and related rows without writing data. Live data can change before execution.
               </Text>
             </div>
             <Group align="flex-end" gap="xs">
               <NumberInput
-                label="Cap driver rows"
+                label="Run driver row limit"
+                description="Used for preview and execution. Blank adds no run-level cap; table limits still apply. Related rows can increase the total."
                 placeholder="optional"
                 min={1}
-                 w={140}
-                 value={previewRows === '' ? '' : Number(previewRows)}
+                 w={260}
+                 maw="100%"
+                 value={form.maxRows === '' ? '' : Number(form.maxRows)}
                  disabled={!canManage}
-                onChange={(value) => setPreviewRows(value === '' || value === null ? '' : String(value))}
+                onChange={(value) => setForm({ ...form, maxRows: value === '' || value === null ? '' : String(value) })}
               />
-              <Button leftSection={<IconTestPipe size={16} />} loading={previewPlan.isPending} disabled={!canManage} onClick={() => previewPlan.mutate()}>
+              <Button leftSection={<IconTestPipe size={16} />} loading={previewPlan.isPending} disabled={!canManage || configurationDirty} onClick={() => previewPlan.mutate()}>
                 Preview plan
               </Button>
             </Group>
           </Group>
+          {previewError ? <Alert color="red" withCloseButton onClose={() => setPreviewError(null)} title="Preview failed">{previewError}</Alert> : null}
           {plan ? (
             <>
               <Group gap="xs">
@@ -502,14 +543,14 @@ export function RunPanel({
         <Stack gap="sm">
           <Group justify="space-between" align="flex-start">
             <div>
-              <Text fw={800}>Provision run designer</Text>
+              <Text fw={800}>Run settings</Text>
               <Text size="sm" c="dimmed">
                 {sourceName(blueprint.dataSourceId, dataSources)} → {inPlace ? 'same database (in-place)' : sourceName(blueprint.targetDataSourceId, dataSources)}.
                 Launch goes through the maker-checker gate when governance requires approval.
               </Text>
             </div>
           </Group>
-          <SimpleGrid cols={{ base: 1, sm: 2, lg: 4 }}>
+          <SimpleGrid cols={{ base: 1, sm: 2 }}>
             <NameInput label="Run name" value={form.name} disabled={!canConfigure} onChange={(value) => setForm({ ...form, name: value })} />
             <Select
               label="Default masking policy"
@@ -553,14 +594,23 @@ export function RunPanel({
               disabled={!canConfigure}
               onChange={(e) => setForm({ ...form, maskingSeed: e.currentTarget.value })}
             />
-            <NumberInput
-              label="Max driver rows"
-              placeholder="optional cap"
-              min={1}
-              value={form.maxRows === '' ? '' : Number(form.maxRows)}
+
+
+            {['INSERT_UPDATE', 'UPDATE'].includes(form.loadAction) ? (            <TextInput
+              {...technicalInputProps}
+              label="Merge key columns"
+              placeholder="for insert/update, e.g. id"
+              value={form.keyColumns}
               disabled={!canConfigure}
-              onChange={(value) => setForm({ ...form, maxRows: value === '' || value === null ? '' : String(value) })}
-            />
+              onChange={(e) => setForm({ ...form, keyColumns: e.currentTarget.value })}
+            />) : null}
+          </SimpleGrid>
+          <details className="ds-scale-controls">
+            <summary>
+              <span>Advanced loading options</span>
+              <Text component="span" size="xs" c="dimmed">Bounded streaming, checkpoints, backpressure, and native loading</Text>
+            </summary>
+            <SimpleGrid cols={{ base: 1, sm: 2, lg: 3 }} mt="sm">
             <NumberInput
               label="Batch size"
               placeholder="engine default"
@@ -569,21 +619,6 @@ export function RunPanel({
               disabled={!canConfigure}
               onChange={(value) => setForm({ ...form, batchSize: value === '' || value === null ? '' : String(value) })}
             />
-            <TextInput
-              {...technicalInputProps}
-              label="Merge key columns"
-              placeholder="for insert/update, e.g. id"
-              value={form.keyColumns}
-              disabled={!canConfigure}
-              onChange={(e) => setForm({ ...form, keyColumns: e.currentTarget.value })}
-            />
-          </SimpleGrid>
-          <details className="ds-scale-controls">
-            <summary>
-              <span>Enterprise scale controls</span>
-              <Text component="span" size="xs" c="dimmed">Bounded streaming, checkpoints, backpressure, and native loading</Text>
-            </summary>
-            <SimpleGrid cols={{ base: 1, sm: 2, lg: oracleTarget ? 3 : 5 }} mt="sm">
               <NumberInput
                 label="Source fetch rows"
                 description="Rows requested per server cursor fetch."
@@ -674,6 +709,7 @@ export function RunPanel({
               </Group>
             </Alert>
           ) : null}
+          {oracleTarget || form.exchange ? <details className="ds-scale-controls"><summary>Oracle partition exchange</summary><Stack gap="sm" mt="sm">
           <Checkbox
             label="Oracle partition exchange (load+mask into a staging table, then swap it into the target partition)"
             checked={form.exchange}
@@ -707,14 +743,15 @@ export function RunPanel({
               />
             </SimpleGrid>
           ) : null}
+          </Stack></details> : null}
           <Group className="ds-provision-run-actions" justify="flex-end" gap="xs">
-            <Button variant="light" disabled={!canManage || !!busyAction} onClick={openSaveModal}>
+            <Button variant="light" disabled={!canManage || !!busyAction || configurationDirty} onClick={openSaveModal}>
               Save as job
             </Button>
             <Button
               leftSection={<IconPlayerPlay size={16} />}
               loading={busyAction === 'launch'}
-              disabled={!canProvisionRun || busyAction === 'save'}
+              disabled={!canProvisionRun || busyAction === 'save' || configurationDirty}
               onClick={requestLaunch}
             >
               Launch provision

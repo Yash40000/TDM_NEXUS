@@ -3,7 +3,6 @@
 import { useEffect, useMemo } from 'react';
 import type { ReactNode } from 'react';
 import {
-  ActionIcon,
   AppShell as MantineAppShell,
   Avatar,
   Burger,
@@ -12,176 +11,24 @@ import {
   Group,
   Loader,
   Menu,
-  NavLink,
   Stack,
   Text,
-  Tooltip,
   useComputedColorScheme,
   useMantineColorScheme
 } from '@mantine/core';
-import { useDisclosure, useLocalStorage } from '@mantine/hooks';
-import {
-  IconChevronDown,
-  IconBook2,
-  IconDatabase,
-  IconDatabaseSearch,
-  IconTable,
-  IconDatabaseExport,
-  IconDatabaseImport,
-  IconDeviceDesktop,
-  IconFlask,
-  IconFileCode,
-  IconFileExport,
-  IconForms,
-  IconId,
-  IconLayoutDashboard,
-  IconListDetails,
-  IconLockAccess,
-  IconLogout,
-  IconMoon,
-  IconPalette,
-  IconBallFootball,
-  IconApi,
-  IconChecklist,
-  IconPlugConnected,
-  IconScript,
-  IconShieldCheck,
-  IconShieldSearch,
-  IconCode,
-  IconArrowsExchange,
-  IconArrowsDiff,
-  IconGitMerge,
-  IconRobot,
-  IconFileTextShield,
-  IconServerCog,
-  IconSparkles,
-  IconWand,
-  IconTopologyComplex,
-  IconLayoutSidebarLeftCollapse,
-  IconLayoutSidebarLeftExpand,
-  IconSun
-} from '@tabler/icons-react';
+import { useDisclosure, useLocalStorage, useMediaQuery } from '@mantine/hooks';
+import { IconChevronDown, IconDeviceDesktop, IconLockAccess, IconLogout, IconMoon, IconPalette, IconBallFootball, IconSun } from '@tabler/icons-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 
 import { apiFetch, apiPost } from '@/lib/api';
 import { keys } from '@/lib/keys';
 import { FORGE_THEME_KEY, forgeThemes, isForgeTheme, themeFor, type ForgeTheme } from '@/lib/themes';
 
+import { navigationGroups, overviewItem, permissionForPath, type PermissionRequirement } from './navigation-model';
+import { WorkspaceNavigation } from './workspace-navigation';
+
 const SHELL_COLLAPSED_KEY = 'forgetdm.shell.collapsed';
-
-type PermissionRequirement = {
-  mode: 'ALL' | 'ANY';
-  permissions: readonly string[];
-};
-
-const requireAll = (...permissions: string[]): PermissionRequirement => ({ mode: 'ALL', permissions });
-const requireAny = (...permissions: string[]): PermissionRequirement => ({ mode: 'ANY', permissions });
-
-type NavigationItem = {
-  label: string;
-  href: string;
-  icon: typeof IconId;
-  /** ALL protects ordinary routes; ANY exposes a composite page when at least one slice is usable. */
-  permission: PermissionRequirement;
-};
-
-type NavigationGroup = {
-  label: string;
-  items: NavigationItem[];
-};
-
-const overviewItem: NavigationItem = {
-  label: 'Dashboard',
-  href: '/',
-  icon: IconLayoutDashboard,
-  permission: requireAll('dashboard.read')
-};
-
-// Follow the operating workflow: connect, protect, build, deliver, operate, administer.
-const navigationGroups: NavigationGroup[] = [
-  {
-    label: 'Data foundation',
-    items: [
-      { label: 'Data Sources', href: '/datasources', icon: IconPlugConnected, permission: requireAll('datasource.read') },
-      { label: 'Data Explorer', href: '/data-explorer', icon: IconTable, permission: requireAll('query.run') },
-      { label: 'Data Topology', href: '/topology', icon: IconTopologyComplex, permission: requireAll('topology.read') },
-      { label: 'Entity Architecture', href: '/entity-architecture', icon: IconGitMerge, permission: requireAll('datascope.read') },
-      { label: 'Business Entities', href: '/business-entities', icon: IconId, permission: requireAll('datascope.read') },
-      { label: 'Scenara Data Store', href: '/intelligence-store', icon: IconDatabaseSearch, permission: requireAll('assistant.use') }
-    ]
-  },
-  {
-    label: 'Discover & protect',
-    items: [
-      { label: 'PII Discovery', href: '/pii-discovery', icon: IconShieldSearch, permission: requireAll('discovery.read') },
-      { label: 'Temenos Masking', href: '/temenos-masking', icon: IconShieldSearch, permission: requireAll('discovery.read') },
-      { label: 'Masking Studio', href: '/masking-studio', icon: IconCode, permission: requireAll('policy.read') },
-      { label: 'Masking Scripts', href: '/masking-scripts', icon: IconScript, permission: requireAll('policy.read') },
-      { label: 'Masking Policies', href: '/masking-policies', icon: IconShieldCheck, permission: requireAll('policy.read') },
-      { label: 'Unstructured Masking', href: '/unstructured-masking', icon: IconFileTextShield, permission: requireAll('unstructured.read') }
-    ]
-  },
-  {
-    label: 'Design & generate',
-    items: [
-      {
-        label: 'Design Catalogue',
-        href: '/data-catalog',
-        icon: IconBook2,
-        permission: requireAll('policy.read', 'synthetic.read', 'datascope.read', 'provision.read')
-      },
-      { label: 'Mapping Designer', href: '/mapping-designer', icon: IconArrowsExchange, permission: requireAll('mapping.read') },
-      { label: 'API Flow Studio', href: '/flow-studio', icon: IconApi, permission: requireAll('datascope.read') },
-      { label: 'Agent Studio', href: '/agent-studio', icon: IconRobot, permission: requireAll('datascope.read') },
-      { label: 'Test Studio', href: '/test-studio', icon: IconFlask, permission: requireAll('provision.read') },
-      { label: 'Test project library', href: '/test-library', icon: IconApi, permission: requireAll('datascope.read') },
-      { label: 'Synthetic Data', href: '/synthetic', icon: IconFlask, permission: requireAll('synthetic.read') }
-    ]
-  },
-  {
-    label: 'Provision & deliver',
-    items: [
-      { label: 'Request Data', href: '/test-data', icon: IconWand, permission: requireAll('provision.read') },
-      { label: 'DataScope', href: '/datascope', icon: IconDatabase, permission: requireAll('datascope.read') },
-      {
-        label: 'Auto Provision',
-        href: '/auto-provision',
-        icon: IconRobot,
-        permission: requireAny('assistant.use', 'mapping.read')
-      },
-      { label: 'Scenario Fabric', href: '/scenario-fabric', icon: IconSparkles, permission: requireAll('scenario.read') },
-      { label: 'Self-Service', href: '/self-service', icon: IconForms, permission: requireAny('provision.read', 'datascope.manage', 'assistant.use') },
-      { label: 'Virtualization', href: '/virtualization', icon: IconDatabaseExport, permission: requireAll('virtualization.read') },
-      { label: 'Change Data Capture', href: '/cdc', icon: IconDatabaseImport, permission: requireAll('virtualization.read') }
-    ]
-  },
-  {
-    label: 'Mainframe',
-    items: [
-      { label: 'Copybook Studio', href: '/copybook-studio', icon: IconFileCode, permission: requireAll('mainframe.read') },
-      { label: 'Mainframe Files', href: '/mainframe-files', icon: IconServerCog, permission: requireAll('mainframe.read') },
-      { label: 'File Generator', href: '/mf-file-generator', icon: IconFileExport, permission: requireAll('mainframe.read') }
-    ]
-  },
-  {
-    label: 'Operations & governance',
-    items: [
-      { label: 'Schema Drift', href: '/schema-drift', icon: IconArrowsDiff, permission: requireAll('datascope.read') },
-      { label: 'Automation', href: '/automation', icon: IconApi, permission: requireAll('integration.read') },
-      { label: 'Validation', href: '/validation', icon: IconChecklist, permission: requireAll('validation.read') },
-      { label: 'Compliance', href: '/compliance', icon: IconShieldCheck, permission: requireAll('compliance.read') },
-      { label: 'Audit Trail', href: '/audit', icon: IconListDetails, permission: requireAll('audit.read') }
-    ]
-  },
-  {
-    label: 'Administration',
-    items: [{ label: 'Access Control', href: '/access-control', icon: IconLockAccess, permission: requireAll('security.admin') }]
-  }
-];
-
-const navigationItems = [overviewItem, ...navigationGroups.flatMap((group) => group.items)];
 
 export function ForgeAppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
@@ -194,10 +41,14 @@ export function ForgeAppShell({ children }: { children: ReactNode }) {
     defaultValue: 'default'
   });
   const forgeTheme = isForgeTheme(storedForgeTheme) ? storedForgeTheme : 'default';
-  const [navCollapsed, setNavCollapsed] = useLocalStorage<boolean>({
+  const [standardCollapsed, setNavCollapsed] = useLocalStorage<boolean>({
     key: SHELL_COLLAPSED_KEY,
     defaultValue: false
   });
+  const [canvasCompact, setCanvasCompact] = useLocalStorage<boolean>({ key: 'scenara.navigation.canvasCompact', defaultValue: true });
+  const desktop = useMediaQuery('(min-width: 62em)');
+  const canvasPage = ['/entity-architecture', '/flow-studio', '/agent-studio', '/mapping-designer'].some(path => pathname === path || pathname.startsWith(path + '/'));
+  const navCollapsed = !!desktop && (canvasPage ? canvasCompact : standardCollapsed);
   const [mobileOpened, mobileNav] = useDisclosure(false);
   const meQuery = useQuery({
     queryKey: keys.auth.me,
@@ -239,7 +90,8 @@ export function ForgeAppShell({ children }: { children: ReactNode }) {
   };
 
   const toggleNav = () => {
-    setNavCollapsed((current) => !current);
+    if (canvasPage) setCanvasCompact(current => !current);
+    else setNavCollapsed(current => !current);
   };
 
   useEffect(() => {
@@ -392,43 +244,16 @@ export function ForgeAppShell({ children }: { children: ReactNode }) {
         </Group>
       </MantineAppShell.Header>
       <MantineAppShell.Navbar p={navCollapsed ? 8 : 'sm'} className="forge-shell-navbar">
-        <Group justify={navCollapsed ? 'center' : 'space-between'} mb="xs" className="forge-nav-toolbar">
-          {navCollapsed ? null : (
-            <Text size="xs" fw={800} c="dimmed" tt="uppercase">
-              Navigation
-            </Text>
-          )}
-          <Tooltip label={navCollapsed ? 'Expand sidebar' : 'Shrink sidebar'} position="right">
-            <ActionIcon variant="subtle" color="gray" aria-label={navCollapsed ? 'Expand sidebar' : 'Shrink sidebar'} onClick={toggleNav}>
-              {navCollapsed ? <IconLayoutSidebarLeftExpand size={18} /> : <IconLayoutSidebarLeftCollapse size={18} />}
-            </ActionIcon>
-          </Tooltip>
-        </Group>
-        <div className="forge-nav-scroll">
-          {canAccess(overviewItem.permission) ? (
-            <NavigationLink item={overviewItem} pathname={pathname} collapsed={navCollapsed} onNavigate={mobileNav.close} />
-          ) : null}
-          {visibleNavigationGroups.map((group) => (
-            <section className="forge-nav-group" key={group.label} aria-label={group.label}>
-              {navCollapsed ? (
-                <div className="forge-nav-group-divider" aria-hidden="true" />
-              ) : (
-                <Text className="forge-nav-group-label" component="div">
-                  {group.label}
-                </Text>
-              )}
-              {group.items.map((item) => (
-                <NavigationLink
-                  key={item.href}
-                  item={item}
-                  pathname={pathname}
-                  collapsed={navCollapsed}
-                  onNavigate={mobileNav.close}
-                />
-              ))}
-            </section>
-          ))}
-        </div>
+        <WorkspaceNavigation
+          key={user.username || 'current-user'}
+          userKey={user.username || 'current-user'}
+          pathname={pathname}
+          groups={visibleNavigationGroups}
+          home={canAccess(overviewItem.permission) ? overviewItem : undefined}
+          collapsed={navCollapsed}
+          onToggle={toggleNav}
+          onNavigate={mobileNav.close}
+        />
       </MantineAppShell.Navbar>
       <MantineAppShell.Main>{canAccessPage ? children : <AccessDenied />}</MantineAppShell.Main>
     </MantineAppShell>
@@ -447,45 +272,6 @@ function AccessDenied() {
       </Stack>
     </Center>
   );
-}
-
-function NavigationLink({
-  item,
-  pathname,
-  collapsed,
-  onNavigate
-}: {
-  item: NavigationItem;
-  pathname: string;
-  collapsed: boolean;
-  onNavigate: () => void;
-}) {
-  const active = matchesNavigationPath(pathname, item.href);
-
-  return (
-    <Tooltip label={item.label} position="right" disabled={!collapsed} withinPortal>
-      <NavLink
-        className={collapsed ? 'forge-nav-link is-collapsed' : 'forge-nav-link'}
-        component={Link}
-        href={item.href}
-        label={collapsed ? '' : item.label}
-        leftSection={<item.icon size={18} />}
-        active={active}
-        aria-current={active ? 'page' : undefined}
-        onClick={onNavigate}
-      />
-    </Tooltip>
-  );
-}
-
-function matchesNavigationPath(pathname: string, href: string) {
-  return href === '/' ? pathname === '/' : pathname === href || pathname.startsWith(`${href}/`);
-}
-
-function permissionForPath(pathname: string): PermissionRequirement {
-  const item = navigationItems.find((candidate) => matchesNavigationPath(pathname, candidate.href));
-  // AccessControlFilter defaults otherwise-unmapped GET routes to dashboard.read.
-  return item?.permission ?? overviewItem.permission;
 }
 
 function sectionForPath(pathname: string) {

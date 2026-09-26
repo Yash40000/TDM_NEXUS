@@ -102,11 +102,11 @@ export function useDiscoveryColumnReview(
   });
 }
 
-export function useDiscoveryGraph(dataSourceId: number | null, schema: string | null, typeScope: string[]) {
+export function useDiscoveryGraph(dataSourceId: number | null, schema: string | null, typeScope: string[], enabled = true) {
   const typeKey = normalizeTypeKey(typeScope);
   return useQuery({
     queryKey: keys.discovery.graph(dataSourceId, schema, typeKey),
-    enabled: Boolean(dataSourceId) && Boolean(schema),
+    enabled: enabled && Boolean(dataSourceId) && Boolean(schema),
     queryFn: () => {
       if (!dataSourceId || !schema) return Promise.resolve({});
       return apiFetch<DiscoveryGraph>(

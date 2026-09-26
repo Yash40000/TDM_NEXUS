@@ -73,6 +73,7 @@ export type DiscoveryColumnReviewRow = {
 };
 
 export type DiscoveryGraph = {
+  coverageKind?: 'policy' | 'discovery';
   schema?: string | null;
   traversalMode?: string | null;
   nodes?: DiscoveryGraphNode[];

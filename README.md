@@ -1,8 +1,16 @@
 # Scenara — Intelligent Test Data & Automation
 
-Private source repository: [Yash40000/scenara](https://github.com/Yash40000/scenara).
+Private source repository: [Yash40000/scenara-platform](https://github.com/Yash40000/scenara-platform).
 Download the complete source from **Code → Download ZIP** on the `main` branch.
 Local secrets, compiled output and saved metadata-database contents are not included.
+
+## Technical specification and client onboarding
+
+- [Technical slide deck](docs/client/SCENARA_TECHNICAL_SPECIFICATION.pptx) — 34 slides covering architecture, database adapters, masking/generation, AI, security, deployment and acceptance.
+- [Detailed technical specification](docs/client/SCENARA_TECHNICAL_SPECIFICATION.md) — setup commands, configuration, evidence boundaries, source references and remaining qualification work.
+- [Deck source](scripts/docs/build-technical-deck.cjs) — reproducible editable PowerPoint with detailed speaker notes. Install `pptxgenjs` in a separate build directory and set `NODE_PATH` to its `node_modules` before running it.
+
+These documents describe source capabilities, not a production certification. Saved client architectures, API/agent flows and run histories live in the metadata database; portable demo installers are included, but local database backups and credentials are not.
 
 Scenara is the new product name for ForgeTDM. This is a branding change, not a data or configuration migration. Existing `FORGETDM_*` environment variables, `forgetdm` database/package/artifact names, API routes, authentication, browser storage keys, repository URLs and installation paths remain supported and unchanged. Existing saved jobs and historical records are not renamed. The legacy `Managed ForgeTDM artifact` receiver value remains valid for API compatibility.
 
@@ -11,6 +19,27 @@ in-flight masking), CA TDM / Broadcom (deterministic seedlist masking, Find & Re
 IBM Optim (semantic coherence, compare/validate), GenRocket (intelligent synthetic
 generators) and Delphix (self-service provisioning workflow) — in one Java 21 / Java 25 /
 Spring Boot 3 application with a PostgreSQL config database and an embedded web console.
+
+## Persistent run diagnostics
+
+Open **Operations & governance → Run Diagnostics** for retained execution events,
+searchable errors, developer details, bounded JSON exports and temporary per-run
+Debug/Trace settings. The updated backend applies migration **V116**; operational
+logs are retained for 45 days. See [coverage, permissions, limits and deployment](docs/enterprise/PERSISTENT_RUN_DIAGNOSTICS.md).
+
+## Operations dashboard
+
+The home page now separates live recorded operations, searchable saved work, and
+admin diagnostics health. Click status tiles to filter runs and **Inspect** to
+open the exact timeline. Failed or unavailable data is never presented as a healthy
+zero. See [scope, permissions and deployment](docs/enterprise/OPERATIONS_DASHBOARD.md).
+
+## Workspace navigation
+
+Use **Find a page** or **Ctrl+K** to search page names and common tasks. Sidebar
+groups collapse, stars pin favorites, and recent pages provide quick return links.
+Canvas editors default to a compact desktop rail; expand it whenever needed.
+Existing routes and permissions are preserved. See [navigation behavior and browser-local preferences](docs/enterprise/WORKSPACE_NAVIGATION.md).
 
 ## Test Studio
 

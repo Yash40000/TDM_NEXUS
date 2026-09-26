@@ -72,7 +72,7 @@ export function DataScopePage() {
     if (workspaceDirty) {
       const discard = await confirm({
         title: 'Discard unsaved DataScope changes?',
-        message: 'Switching blueprints will discard unsaved profile, map, or relationship edits in this workspace.',
+        message: 'Switching blueprints will discard unsaved scope, mapping, relationship, or run settings in this workspace.',
         okText: 'Discard and switch',
         danger: true
       });
@@ -92,15 +92,14 @@ export function DataScopePage() {
             <span className="datascope-page-icon"><IconDatabase size={20} /></span>
             <div>
               <Group gap="xs">
-                <Title order={1} size="h2">DataScope</Title>
-                {selectedBlueprint ? <Badge variant="light">{selectedBlueprint.name}</Badge> : null}
+                <Title order={1} size="h3">DataScope</Title>
               </Group>
-              <Text c="dimmed" size="sm">Design governed relational subsets and copybook-driven mainframe file scopes.</Text>
+              <Text c="dimmed" size="xs">Choose the data you need, protect it, and deliver a verified subset.</Text>
             </div>
           </Group>
           <Group gap="xs" className="datascope-page-actions">
             <Button variant="subtle" leftSection={<IconHistory size={16} />} onClick={() => setHistoryOpened(true)}>
-              Run history
+              All runs
             </Button>
             <Button variant="subtle" leftSection={<IconFolderOpen size={16} />} onClick={() => setLibraryOpened(true)}>
               Blueprints <Badge size="xs" variant="light">{blueprintsQuery.data?.length || 0}</Badge>
@@ -150,6 +149,7 @@ export function DataScopePage() {
               isProfilesLoading={profilesQuery.isFetching}
               isMainframeAssetsLoading={mainframeAssetsQuery.isFetching}
               isGuardrailsLoading={piiCoverageQuery.isFetching || driftQuery.isFetching}
+              guardrailsFailed={piiCoverageQuery.isError || driftQuery.isError}
               onOpenLibrary={() => setLibraryOpened(true)}
               onOpenCreate={canManage ? () => setCreateOpened(true) : undefined}
               onDeleted={() => {

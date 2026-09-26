@@ -103,6 +103,8 @@ public class ProvisioningService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private BusinessEntityExecutionLogService executionLogs;
     @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private io.forgetdm.diagnostics.RunDiagnostics diagnostics;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
     private BusinessEntityExecutionOutputService executionOutputs;
     private final ObjectMapper json = new ObjectMapper();
     private final ConcurrentMap<Long, Future<?>> runningJobs = new ConcurrentHashMap<>();
@@ -843,6 +845,8 @@ public class ProvisioningService {
                 Thread.interrupted();
             } else {
                 job.setStatus("FAILED");
+                if (diagnostics != null) diagnostics.emit("PROVISION", String.valueOf(job.getId()), job.getOwnerUserId(),
+                        "RUN_EXCEPTION", "ERROR", "FAILED", Map.of("phase", Objects.toString(jobPhaseMap.get(job.getId()), "execution")), e);
                 job.setMessage(e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
                 markRunningTablesFailed(job);
             }
@@ -892,6 +896,15 @@ public class ProvisioningService {
     private void appendExecutionLog(ProvisionJobEntity job, String table, String scope, String eventType,
                                     String level, String status, String message, String errorCode,
                                     Map<String, ?> context) {
+        if (diagnostics != null && job != null && job.getId() != null) {
+            Map<String, Object> detail = new LinkedHashMap<>();
+            if (context != null) detail.putAll(context);
+            detail.put("table", table);
+            detail.put("phase", jobPhaseMap.get(job.getId()));
+            // A completed table is not a completed application run.
+            detail.put("nodeStatus", status);
+            diagnostics.emit("PROVISION", String.valueOf(job.getId()), job.getOwnerUserId(), eventType, level, job.getStatus(), detail, null);
+        }
         BusinessEntityExecutionLogService logger = executionLogs;
         if (logger == null || job == null || job.getId() == null) return;
         ExecutionLogContext correlation = executionLogContext(job);

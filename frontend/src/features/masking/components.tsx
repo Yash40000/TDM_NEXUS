@@ -11,21 +11,23 @@ export function MaskingHeader({
   title,
   eyebrow,
   description,
-  action
+  action,
+  compact = false
 }: {
   title: string;
   eyebrow: string;
   description: string;
   action?: ReactNode;
+  compact?: boolean;
 }) {
   return (
-    <div className="masking-page-head">
+    <div className="masking-page-head" style={compact ? { marginBottom: 12, padding: 0 } : undefined}>
       <div>
-        <Text size="xs" tt="uppercase" fw={850} c="dimmed">
+        {!compact && <Text size="xs" tt="uppercase" fw={850} c="dimmed">
           {eyebrow}
-        </Text>
-        <h1>{title}</h1>
-        <Text c="dimmed" maw={820}>
+        </Text>}
+        {compact ? <h2 style={{ fontSize: 18, margin: 0 }}>{title}</h2> : <h1>{title}</h1>}
+        <Text c="dimmed" maw={820} size={compact ? 'sm' : undefined}>
           {description}
         </Text>
       </div>
@@ -262,10 +264,9 @@ export function LookupOptionsBuilder({
     () => Array.from(new Set([...sourceRows, ...COMMON_SOURCE_COLUMNS].filter(Boolean))).sort(),
     [sourceRows]
   );
-  const lookupColumnChoices = useMemo(
-    () => Array.from(new Set([...lookupValueNames, ...COMMON_LOOKUP_VALUE_COLUMNS].filter(Boolean))).sort(),
-    [lookupValueNames]
-  );
+  const lookupColumnChoices = Array.from(
+    new Set([...lookupValueNames, ...COMMON_LOOKUP_VALUE_COLUMNS].filter(Boolean))
+  ).sort();
   const tableOptions = (lookupReferences || [])
     .filter((ref) => ref.toLowerCase().startsWith(`@lookup:${mode}:`))
     .map((ref) => stripLookupPrefix(ref));
@@ -674,12 +675,13 @@ export function FunctionCard({
 }
 
 export function PreviewResult({ original, masked }: { original?: string | null; masked?: string | null }) {
-  if (original == null && masked == null) return null;
+  if (original === undefined && masked === undefined) return null;
+  const display = (value: string | null | undefined) => value === undefined ? '(not returned)' : value === null ? '(null)' : value === '' ? '(empty string)' : JSON.stringify(value);
   return (
     <div className="masking-preview-result">
-      <code style={{ whiteSpace: 'pre-wrap' }}>{original || '(empty)'}</code>
+      <div style={{ minWidth: 0 }}><Text size="xs" fw={700}>Original</Text><code style={{ display: 'block', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{display(original)}</code></div>
       <IconArrowRight size={18} />
-      <code className="is-masked" style={{ whiteSpace: 'pre-wrap' }}>{masked || '(null)'}</code>
+      <div style={{ minWidth: 0 }}><Text size="xs" fw={700}>Masked</Text><code className="is-masked" style={{ display: 'block', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{display(masked)}</code></div>
     </div>
   );
 }

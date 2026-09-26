@@ -63,6 +63,8 @@ public class TemenosExecutionService {
     private record Stored(Summary summary, long owner, long sourceId, String salt, String manifestCipher, String manifestIv, String stagingCipher, String stagingIv) {}
 
     private final JdbcTemplate jdbc;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private io.forgetdm.diagnostics.RunDiagnostics diagnostics;
     private final ObjectMapper json;
     private final TemenosWorkspaceService workspaces;
     private final DataSourceService sources;
@@ -149,6 +151,7 @@ public class TemenosExecutionService {
     private void extract(String id, String workspaceId, AccessPrincipal actor) {
         try {
             if (!transition(id, "QUEUED", "RUNNING", "Reading a consistent source snapshot; nothing is written to the source.")) return;
+            if (diagnostics != null) diagnostics.emit("TEMENOS", id, null, "EXTRACTION_STARTED", "INFO", "RUNNING", Map.of(), null);
             var initial = owned(id);
             var frozen = manifest(initial);
             var definition = frozen.definition();
@@ -185,11 +188,14 @@ public class TemenosExecutionService {
                     throw ApiException.conflict("Staged snapshot is incomplete");
             });
             audit.log(actor.username(), "TEMENOS_EXECUTION_READY", "execution=" + id + "; rows=" + result.records().size() + "; chunks=" + chunks.size());
+            if (diagnostics != null) diagnostics.emit("TEMENOS", id, null, "EXTRACTION_COMPLETED", "INFO", "READY",
+                    Map.of("rowsProcessed", result.records().size(), "chunk", chunks.size()), null);
         } catch (Exception e) {
             // No source exception text: drivers and masking validators can include source values.
             if (e instanceof SourceChangedException) fail(id, "SOURCE_CHANGED", "Source connection identity changed after queueing or during extraction. Output was withheld. Review the source registration; a new attempt must extract a new snapshot.");
             else fail(id, "EXTRACTION_FAILED", "Extraction or encrypted staging failed. Check reviewed mappings, source access and backend health. No partial output is available; retry starts a new source snapshot.");
             audit.log(actor.username(), "TEMENOS_EXECUTION_FAILED", "execution=" + id + "; partial output withheld; source unchanged");
+            if (diagnostics != null) diagnostics.emit("TEMENOS", id, null, "EXTRACTION_EXCEPTION", "ERROR", "FAILED", Map.of(), e);
         } finally { release(id); }
     }
 
@@ -396,6 +402,7 @@ public class TemenosExecutionService {
             throw ApiException.conflict("Delivery outcome no longer matches the active claim; reconcile before retrying");
         delivering.remove(id);
         audit.log(actor.username(), "TEMENOS_DELIVERY_" + state, "execution=" + id);
+        if (diagnostics != null) diagnostics.emit("TEMENOS", id, null, "DELIVERY_FINISHED", state.equals("UNCERTAIN") ? "ERROR" : "INFO", state, Map.of(), null);
     }
 
     @EventListener(ApplicationReadyEvent.class)

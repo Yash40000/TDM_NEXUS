@@ -63,7 +63,7 @@ export function BlueprintList({
           placeholder="All statuses"
           data={[
             { value: '', label: 'All statuses' },
-            { value: 'ready', label: 'Driver ready' },
+            { value: 'ready', label: 'Driver set' },
             { value: 'needs', label: 'Needs driver' }
           ]}
           value={statusFilter}
@@ -83,7 +83,7 @@ export function BlueprintList({
               <strong>{row.name}</strong>
               <small>{sourceName(row.dataSourceId, dataSources)}{row.schemaName ? ` / ${row.schemaName}` : ''}</small>
             </span>
-            <Badge size="xs" variant="light" color={row.driverTable ? 'green' : 'yellow'}>{row.driverTable ? 'Ready' : 'Setup'}</Badge>
+            <Badge size="xs" variant="light" color="gray">{row.scopeKind === 'MAINFRAME' ? 'File scope' : row.driverTable ? 'Driver set' : 'Needs setup'}</Badge>
             <IconChevronRight size={15} />
           </button>
         ))}

@@ -75,6 +75,8 @@ public class BusinessEntityExecutionLogService {
     private final JdbcTemplate jdbc;
     private final ObjectMapper json;
     private final BusinessEntityExecutionLogWriter writer;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private io.forgetdm.diagnostics.RunDiagnostics diagnostics;
 
     public BusinessEntityExecutionLogService(JdbcTemplate jdbc, ObjectMapper json,
                                              BusinessEntityExecutionLogWriter writer) {
@@ -92,6 +94,19 @@ public class BusinessEntityExecutionLogService {
                        String table, String eventType, String level, String status, String message,
                        String errorCode, Map<String, ?> context) {
         if (entityId == null || executionPlanId == null) return;
+        if (diagnostics != null) {
+            Map<String, Object> diagnosticContext = new LinkedHashMap<>();
+            if (context != null) diagnosticContext.putAll(context);
+            diagnosticContext.put("entityId", entityId);
+            diagnosticContext.put("executionPlanId", executionPlanId);
+            diagnosticContext.put("executionRunId", executionRunId);
+            diagnosticContext.put("engineRunId", engineRunId);
+            diagnosticContext.put("applicationSlice", applicationSlice);
+            diagnosticContext.put("table", table);
+            diagnosticContext.put("engine", engine);
+            // Entity logs retain their existing resource-scoped endpoint. The aggregate copy is admin-only.
+            diagnostics.emit("ENTITY", String.valueOf(executionPlanId), null, eventType, level, status, diagnosticContext, null);
+        }
         try {
             String safeLevel = canonical(level, LEVELS, "INFO");
             String safeErrorCode = identifier(errorCode, 120);
