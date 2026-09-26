@@ -11,6 +11,7 @@ import io.forgetdm.businessentity.BusinessEntityExecutionOutputService;
 import io.forgetdm.businessentity.BusinessEntityFilterValidator;
 import io.forgetdm.businessentity.BusinessEntityMemberEntity;
 import io.forgetdm.businessentity.BusinessEntityService;
+import io.forgetdm.businessentity.CrossApplicationTopology;
 import io.forgetdm.businessentity.EntityArchitectureService;
 import io.forgetdm.common.ApiException;
 import io.forgetdm.datasource.DataSourceEntity;
@@ -142,7 +143,7 @@ public class RequirementFulfillmentService {
             compiled = new CompiledCriteria(null, List.of());
         } else {
             rejectGeneratedFields(version);
-            requireCoordinatedExecutableScope(entity);
+            requireCoordinatedExecutableScope(entity, version.workspace());
             requireSupportedKeyAndFilterTopology(version.workspace());
             rejectUnsafeApprovedPii(version.workspace(), entity);
             compiled = compileCriteria(version.workspace(), entity,
@@ -556,21 +557,42 @@ public class RequirementFulfillmentService {
     }
 
     /**
-     * Today the DataScope engine plans each dataset independently. Silently applying max-N to several
-     * applications would create unrelated records, not one cross-application business entity. Until a raw-key
-     * in-memory coordinator can propagate the selected root keys across data sources, fail before creating any
-     * execution plan and route the topology to human review.
+     * A multi-application entity is extracted as one coordinated run: the root application selects the approved
+     * root records once and their keys are passed to every linked application (see
+     * {@code CrossApplicationKeyCoordinator}). That only represents one business entity when every application is
+     * reachable from the root through enabled single-column relationships and the linked keys are transformed the
+     * same way on both sides. Anything else fails here, before an execution plan exists, and goes to human review.
      */
-    private void requireCoordinatedExecutableScope(BusinessEntityService.BusinessEntityDetail entity) {
+    private void requireCoordinatedExecutableScope(BusinessEntityService.BusinessEntityDetail entity,
+                                                   EntityArchitectureService.WorkspaceRequest workspace) {
         Long primary = entity.entity().getPrimaryDatasetId();
         Set<Long> datasetIds = entity.members().stream().filter(BusinessEntityMemberEntity::isIncludeInSubset)
                 .map(member -> member.getDatasetId() == null ? primary : member.getDatasetId())
                 .filter(Objects::nonNull).collect(java.util.stream.Collectors.toCollection(LinkedHashSet::new));
-        if (datasetIds.size() > 1) {
-            throw ApiException.conflict("This approved Entity Architecture spans " + datasetIds.size()
-                    + " independently planned DataScope applications. Self-service extraction is blocked until "
-                    + "a deterministic cross-application root-key path is approved and the coordinated key "
-                    + "manifest bridge is enabled; independent max-N extracts would not represent the same entity.");
+        if (datasetIds.size() <= 1) return;
+        Map<String, String> appToUnit = new LinkedHashMap<>();
+        for (BusinessEntityMemberEntity member : entity.members()) {
+            if (!member.isIncludeInSubset() || member.getApplicationId() == null || member.getApplicationId().isBlank()) continue;
+            Long datasetId = member.getDatasetId() == null ? primary : member.getDatasetId();
+            if (datasetId != null) appToUnit.putIfAbsent(member.getApplicationId().trim(), String.valueOf(datasetId));
+        }
+        List<String> units = datasetIds.stream().map(String::valueOf).toList();
+        String rootApp = workspace == null || workspace.root() == null ? null : workspace.root().sliceId();
+        List<CrossApplicationTopology.Link> links = CrossApplicationTopology.linksFromRecords(
+                workspace == null ? List.of() : workspace.relationships());
+        CrossApplicationTopology.Analysis analysis =
+                CrossApplicationTopology.analyze(rootApp, appToUnit, units, links, Map.of());
+        List<String> problems = new ArrayList<>(analysis.blockers());
+        if (!analysis.linked()) {
+            problems.add("This approved Entity Architecture spans " + datasetIds.size() + " DataScope applications "
+                    + "but no enabled relationship links them; independent extracts would not represent the same entity.");
+        } else {
+            problems.addAll(CrossApplicationTopology.maskingConflicts(analysis.crossLinks(),
+                    CrossApplicationTopology.fieldRuleMaps(workspace == null ? List.of() : workspace.fieldRules())));
+        }
+        if (!problems.isEmpty()) {
+            throw ApiException.conflict("Self-service extraction across applications needs review: "
+                    + String.join(" ", problems));
         }
     }
 

@@ -234,6 +234,18 @@ public class SchemaDriftService {
     }
 
     /** Compare live source and target structures with the active baseline and retain the evidence. */
+    /** Optional: drops cached subset catalog facts when a source schema is seen to change. */
+    private io.forgetdm.subset.SubsetService subsets;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setSubsets(io.forgetdm.subset.SubsetService subsets) {
+        this.subsets = subsets;
+    }
+
+    private void invalidateSubsetCatalog(DataSetDefinitionEntity definition) {
+        if (subsets != null && definition != null) subsets.invalidateCatalog(definition.getDataSourceId());
+    }
+
     public Map<String, Object> check(long datasetId, String triggerType) {
         DataSetDefinitionEntity definition = definition(datasetId);
         BaselineRow baseline = activeBaseline(datasetId);
@@ -244,6 +256,7 @@ public class SchemaDriftService {
         List<DriftIssue> issues = compare(datasetId, definition, expected, actual);
         int blocking = (int) issues.stream().filter(issue -> BLOCKING_SEVERITIES.contains(issue.severity())).count();
         String status = blocking > 0 ? "BLOCKED" : issues.isEmpty() ? "READY" : "WARN";
+        if (!issues.isEmpty()) invalidateSubsetCatalog(definition);
         String snapshotJson = write(actual);
         String fingerprint = fingerprint(actual);
         Map<String, Object> summary = summary(issues, expected, actual);

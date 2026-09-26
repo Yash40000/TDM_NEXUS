@@ -65,6 +65,8 @@ public class BusinessEntityEnterpriseService {
     private BusinessEntityTargetColumnMappingService targetColumnMappingService;
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private BusinessEntityExecutionOutputService executionOutputService;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private CrossApplicationKeyCoordinator keyCoordinator;
 
     private record DataScopeFanOutSlice(String sliceKey,
                                         String label,
@@ -2005,9 +2007,30 @@ public class BusinessEntityEnterpriseService {
         result.put("fanOut", true);
         result.put("sliceCount", slices.size());
         result.put("slices", slices.stream().map(this::slicePlan).toList());
+        // Build every application's job spec first, then coordinate keys across the linked applications. Both
+        // steps can refuse the launch; nothing has been submitted at that point.
+        List<Map<String, Object>> specs = new ArrayList<>();
+        for (int i = 0; i < slices.size(); i++) {
+            specs.add(dataScopeSliceSpec(detail, plan, request, slices.get(i), fanOutId, i + 1, slices.size()));
+        }
+        CrossApplicationKeyCoordinator.Outcome coordination = coordinateApplicationKeys(plan, slices, specs);
+        if (coordination.mode() != CrossApplicationKeyCoordinator.Mode.NOT_APPLICABLE) {
+            result.put("keyCoordination", coordination.evidence());
+            Long entityId = detail.entity().getId();
+            executionLog(entityId, num(plan.get("id")), null, "DATASCOPE_FANOUT", fanOutId, "COORDINATOR", null, null,
+                    "KEY_MANIFEST_FROZEN", "INFO", "LAUNCHING",
+                    coordination.mode() == CrossApplicationKeyCoordinator.Mode.KEYS
+                            ? "Root keys selected once and frozen for " + slices.size() + " linked application(s)"
+                            : "Linked key columns share one masking salt across " + slices.size() + " application(s)",
+                    null, Map.of("mode", coordination.mode().name(),
+                            "manifestId", coordination.manifestId() == null ? "" : coordination.manifestId()));
+            audit.log("system", "BUSINESS_ENTITY_KEY_MANIFEST_FROZEN", "plan=" + plan.get("id")
+                    + " mode=" + coordination.mode() + " manifest=" + coordination.manifestId());
+        }
         try {
             for (int i = 0; i < slices.size(); i++) {
-                childRuns.add(launchDataScopeSlice(detail, plan, request, slices.get(i), fanOutId, i + 1, slices.size(), "DATASCOPE"));
+                childRuns.add(submitDataScopeSlice(detail, plan, request, slices.get(i), specs.get(i),
+                        fanOutId, i + 1, slices.size(), "DATASCOPE"));
             }
             result.put("runs", childRuns);
             result.put("status", aggregateFanOutStatus(childRuns));
@@ -2059,8 +2082,66 @@ public class BusinessEntityEnterpriseService {
                                                      int sliceNo,
                                                      int sliceCount,
                                                      String engineName) {
+        Map<String, Object> spec = dataScopeSliceSpec(detail, plan, request, slice, fanOutId, sliceNo, sliceCount);
+        return submitDataScopeSlice(detail, plan, request, slice, spec, fanOutId, sliceNo, sliceCount, engineName);
+    }
+
+    /**
+     * Coordinate keys across the relational applications of a fan-out launch. Applies only when the frozen plan
+     * carries a published architecture with enabled relationships between different applications; otherwise
+     * every application keeps its own DataScope selection (single-application and legacy entities).
+     */
+    private CrossApplicationKeyCoordinator.Outcome coordinateApplicationKeys(Map<String, Object> plan,
+                                                                            List<DataScopeFanOutSlice> slices,
+                                                                            List<Map<String, Object>> specs) {
+        CrossApplicationKeyCoordinator.Outcome none =
+                new CrossApplicationKeyCoordinator.Outcome(CrossApplicationKeyCoordinator.Mode.NOT_APPLICABLE, null, Map.of());
+        Map<String, Object> frozenPlan = readJsonObject(plan.get("planJson"));
+        if (!Boolean.TRUE.equals(frozenPlan.get("architectureConfigured")) || slices.size() < 2) return none;
+        String rootApp = frozenPlan.get("architectureRoot") instanceof Map<?, ?> root && root.get("sliceId") != null
+                ? blank(String.valueOf(root.get("sliceId"))) : null;
+        List<CrossApplicationTopology.Link> links =
+                CrossApplicationTopology.linksFromMaps(asMapList(frozenPlan.get("relationships")));
+        Map<String, String> appToUnit = new LinkedHashMap<>();
+        List<CrossApplicationKeyCoordinator.Unit> units = new ArrayList<>();
+        for (int i = 0; i < slices.size(); i++) {
+            DataScopeFanOutSlice slice = slices.get(i);
+            for (BusinessEntityMemberEntity member : slice.members()) {
+                String app = blank(member.getApplicationId());
+                if (app != null) appToUnit.putIfAbsent(app, slice.sliceKey());
+            }
+            units.add(new CrossApplicationKeyCoordinator.Unit(slice.sliceKey(), slice.dataset().getId(), slice.label(),
+                    specs.get(i), "IN_PLACE".equals(slice.loadAction())));
+        }
+        if (rootApp == null || appToUnit.isEmpty()) return none;
+        List<CrossApplicationTopology.Link> active = links.stream().filter(link -> {
+            String parent = link.parentApp() == null ? null : appToUnit.get(link.parentApp());
+            String child = link.childApp() == null ? null : appToUnit.get(link.childApp());
+            return parent != null && child != null && !parent.equals(child);
+        }).toList();
+        if (active.isEmpty()) {
+            if (new HashSet<>(appToUnit.values()).size() > 1) {
+                throw ApiException.conflict(slices.size() + " applications run in this plan but no enabled "
+                        + "relationship links them, so each would select its own unrelated records. Link the "
+                        + "applications to the root entity, or run them as separate plans. Nothing was submitted.");
+            }
+            return none;
+        }
+        if (keyCoordinator == null) {
+            throw ApiException.conflict("This entity links several applications, but cross-application key "
+                    + "coordination is not available on this server. The launch was stopped before any application ran.");
+        }
+        return keyCoordinator.coordinate(rootApp, appToUnit, units, links, asMapList(frozenPlan.get("fieldRules")));
+    }
+
+    private Map<String, Object> dataScopeSliceSpec(BusinessEntityService.BusinessEntityDetail detail,
+                                                   Map<String, Object> plan,
+                                                   LaunchRequest request,
+                                                   DataScopeFanOutSlice slice,
+                                                   String fanOutId,
+                                                   int sliceNo,
+                                                   int sliceCount) {
         DataSetDefinitionEntity def = slice.dataset();
-        DataSourceEntity target = slice.target();
         NativeLoadStrategy strategy = slice.strategy();
         Map<String, Object> frozenPlan = readJsonObject(plan.get("planJson"));
         boolean requirementFulfillment = frozenPlan.get("requirementContract") instanceof Map<?, ?>;
@@ -2139,6 +2220,23 @@ public class BusinessEntityEnterpriseService {
             spec.put("outputTargetType", slice.targetType());
             spec.put("outputConfiguration", slice.outputConfiguration());
         }
+        return spec;
+    }
+
+    private Map<String, Object> submitDataScopeSlice(BusinessEntityService.BusinessEntityDetail detail,
+                                                     Map<String, Object> plan,
+                                                     LaunchRequest request,
+                                                     DataScopeFanOutSlice slice,
+                                                     Map<String, Object> spec,
+                                                     String fanOutId,
+                                                     int sliceNo,
+                                                     int sliceCount,
+                                                     String engineName) {
+        DataSetDefinitionEntity def = slice.dataset();
+        DataSourceEntity target = slice.target();
+        NativeLoadStrategy strategy = slice.strategy();
+        Map<String, Object> frozenPlan = readJsonObject(plan.get("planJson"));
+        boolean requirementFulfillment = frozenPlan.get("requirementContract") instanceof Map<?, ?>;
 
         ProvisionJobEntity job = new ProvisionJobEntity();
         String suffix = sliceCount > 1 ? " / " + slice.label() + " (" + sliceNo + "/" + sliceCount + ")" : "";
@@ -3739,11 +3837,66 @@ public class BusinessEntityEnterpriseService {
                     ? "Enter the exact number of rows to generate for every included architecture table."
                     : "Exactly " + maxRows + " row(s) will be generated for every included architecture table; source row counts are not used."));
         } else if (isDataScopeOperation(operation)) {
+            Map<String, Object> crossApplication = crossApplicationPreflight(detail, operation, applicationSlices, architecture);
+            boolean linked = crossApplication != null && "PASSED".equals(crossApplication.get("status"));
+            if (crossApplication != null) checks.add(crossApplication);
             checks.add(preflight("ROOT_RECORD_LIMIT", "PASSED", maxRows == null
                     ? "No explicit root-record limit is configured; every eligible driver row may be selected."
+                    : linked
+                    ? "At most " + maxRows + " root record(s) are selected in the root application; linked "
+                    + "applications deliver the records related to them."
                     : "At most " + maxRows + " eligible driver record(s) will seed each application DataScope."));
         }
         return List.copyOf(checks);
+    }
+
+    /**
+     * Preflight for coordinated cross-application extraction: every relational application of the plan must be
+     * reachable from the root application through enabled relationships, and linked keys must be transformed the
+     * same way on both sides. Null when the plan has fewer than two relational applications or no architecture.
+     */
+    private Map<String, Object> crossApplicationPreflight(BusinessEntityService.BusinessEntityDetail detail,
+                                                          String operation,
+                                                          List<Map<String, Object>> applicationSlices,
+                                                          ArchitectureExecutionContext architecture) {
+        if (!architecture.configured()) return null;
+        LinkedHashSet<String> units = new LinkedHashSet<>();
+        Map<String, String> labels = new LinkedHashMap<>();
+        for (Map<String, Object> slice : applicationSlices) {
+            if ("MAINFRAME".equals(slice.get("engine")) || slice.get("datasetId") == null) continue;
+            String unit = String.valueOf(slice.get("datasetId"));
+            units.add(unit);
+            labels.putIfAbsent(unit, blankToDefault(mapText(slice, "label"), "DataScope " + unit));
+        }
+        if (units.size() < 2) return null;
+        Map<String, String> appToUnit = new LinkedHashMap<>();
+        Long primary = detail.entity().getPrimaryDatasetId();
+        for (BusinessEntityMemberEntity member : detail.members()) {
+            if (!member.isIncludeInSubset()) continue;
+            String app = blank(member.getApplicationId());
+            Long datasetId = firstNonNull(member.getDatasetId(), primary);
+            if (app != null && datasetId != null) appToUnit.putIfAbsent(app, String.valueOf(datasetId));
+        }
+        String rootApp = architecture.root() == null || architecture.root().get("sliceId") == null
+                ? null : blank(String.valueOf(architecture.root().get("sliceId")));
+        List<CrossApplicationTopology.Link> links = CrossApplicationTopology.linksFromMaps(architecture.relationships());
+        CrossApplicationTopology.Analysis analysis =
+                CrossApplicationTopology.analyze(rootApp, appToUnit, units, links, labels);
+        List<String> problems = new ArrayList<>(analysis.blockers());
+        if (analysis.linked()) {
+            problems.addAll(CrossApplicationTopology.maskingConflicts(analysis.crossLinks(),
+                    resolveFieldActions(architecture.fieldRules(), operation)));
+        }
+        if (!analysis.linked() && problems.isEmpty()) {
+            return preflight("CROSS_APPLICATION_KEYS", "FAILED", units.size() + " applications run in this plan but "
+                    + "no enabled relationship links them. Each would select its own unrelated records. Link the "
+                    + "applications to the root entity, or run them as separate plans.");
+        }
+        if (!problems.isEmpty()) return preflight("CROSS_APPLICATION_KEYS", "FAILED", String.join(" ", problems));
+        return preflight("CROSS_APPLICATION_KEYS", "PASSED", "Root keys from "
+                + labels.getOrDefault(analysis.rootUnit(), analysis.rootUnit()) + " are selected once and passed to "
+                + (analysis.order().size() - 1) + " linked application(s) through " + analysis.crossLinks().size()
+                + " relationship(s); linked key columns share one masking salt.");
     }
 
     private static List<String> missingSyntheticRelationshipScalarMappings(

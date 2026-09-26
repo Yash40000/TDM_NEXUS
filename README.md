@@ -73,6 +73,19 @@ automatically saved settings and exact snapshot replay. Fresh runs do not reuse 
 within the same Forge allocator. This does not check or load external targets.
 See [banking workflow, API and collision boundaries](docs/enterprise/LINKED_BANKING_DATA.md).
 
+## Coordinated cross-application extraction
+
+A published Entity Architecture that spans several applications now extracts one set of business
+entities: the root application selects its records once, their keys are pushed through the enabled
+cross-application relationships into every linked application, and the per-application plans are
+frozen before any job starts. Linked key columns share one masking salt, so masked keys still join
+across systems. Unlinked applications, composite or crosswalk-translated cross-application keys, and
+one-sided key masking are refused before anything runs. See
+[behavior, limits and tests](docs/enterprise/CROSS_APPLICATION_EXTRACTION.md).
+
+Subset planning at scale (frontier closure, catalog cache, session key tables, sealed key manifests)
+and how to benchmark it: [SUBSET_SCALE.md](docs/enterprise/SUBSET_SCALE.md).
+
 ## Java runtime and source setup
 
 Use JDK **21 or 25** with Maven 3.6.3+ (3.9 recommended). The compiler retains the

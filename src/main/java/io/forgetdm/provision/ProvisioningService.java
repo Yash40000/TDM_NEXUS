@@ -290,6 +290,14 @@ public class ProvisioningService {
         this.schemaDrift = schemaDrift;
     }
 
+    /** Frozen per-application plans for coordinated cross-application extraction (optional in narrow tests). */
+    private CoordinatedKeyManifestRegistry coordinatedManifests;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setCoordinatedManifests(CoordinatedKeyManifestRegistry coordinatedManifests) {
+        this.coordinatedManifests = coordinatedManifests;
+    }
+
     @PostConstruct
     void markInterruptedJobs() {
         List<ProvisionJobEntity> interrupted = jobs.findAll().stream()
@@ -834,6 +842,7 @@ public class ProvisioningService {
             job.setRowsProcessed(rows);
             job.setStatus("COMPLETED");
             job.setMessage("OK — " + rows + " rows provisioned");
+            releaseCoordinatedPlan(job);
         } catch (CancellationException e) {
             job.setStatus("CANCELED");
             job.setMessage(e.getMessage() == null ? "Canceled" : e.getMessage());
@@ -1431,38 +1440,22 @@ public class ProvisioningService {
             // here without re-entering them per blueprint. Additive only — blueprint definitions take precedence.
             // (Runs on the worker thread with no user context, so this resolves GLOBAL definitions; per-user/
             // group consumption needs job-owner plumbing and is a follow-up.)
-            try {
-                Map<String, Object> ri = riRegistry.resolve(def.getDataSourceId(), defSchema);
-                List<SubsetService.UserRelEdge> withRi = new ArrayList<>(userEdges);
-                Object relsObj = ri.get("relationships");
-                if (relsObj instanceof List<?> rels) {
-                    for (Object o : rels) {
-                        if (!(o instanceof Map<?, ?> r)) continue;
-                        String ct = asStr(r.get("childTable")), cc = asStr(r.get("childColumns"));
-                        String pt = asStr(r.get("parentTable")), pc = asStr(r.get("parentColumns"));
-                        if (ct == null || cc == null || pt == null || pc == null) continue;
-                        String[] ccs = cc.split(","), pcs = pc.split(",");
-                        for (int i = 0; i < Math.min(ccs.length, pcs.length); i++)
-                            withRi.add(new SubsetService.UserRelEdge(pt.trim(), pcs[i].trim(), ct.trim(), ccs[i].trim(), "ri-registry"));
-                    }
-                }
-                userEdges = withRi;
-                Object pksObj = ri.get("primaryKeys");
-                if (pksObj instanceof List<?> pks && !pks.isEmpty()) {
-                    Map<String, String> withPk = new HashMap<>(customPkMap);
-                    for (Object o : pks) {
-                        if (!(o instanceof Map<?, ?> k)) continue;
-                        String t = asStr(k.get("tableName")), cols = asStr(k.get("keyColumns"));
-                        if (t != null && cols != null) withPk.putIfAbsent(t.toLowerCase(Locale.ROOT), cols);
-                    }
-                    customPkMap = withPk;
-                }
-            } catch (Exception ignore) { /* registry is optional; never block a load over it */ }
+            Map<String, String> withRiPk = new HashMap<>(customPkMap);
+            userEdges = withRiRegistryEdges(def, defSchema, userEdges, withRiPk);
+            customPkMap = withRiPk;
             softEdges = userEdges;   // expose to the shared load section below (key-salt grouping)
             if (load.isInPlace()) {
                 // In-place masks every INCLUDED table on the source itself — no separate target, no driver,
                 // and no FK subset closure. So skip planning entirely (the load loop uses includedTableNames).
                 plan = new SubsetService.SubsetPlan();
+            } else if (spec.path("coordinatedKeyManifest").isObject()) {
+                // Coordinated cross-application extraction: the keys were selected once for every linked
+                // application before submission. Load exactly that frozen plan; never re-select here.
+                setJobPhase(job, "EXTRACT");
+                plan = frozenCoordinatedPlan(spec.path("coordinatedKeyManifest"));
+                progressMessage(job, "Using the frozen cross-application key manifest ("
+                        + plan.totalRows + " planned row(s) across " + plan.slices.size() + " table(s))");
+                checkCancelled(job);
             } else {
                 boolean hasIndependentSeed = directives.stream()
                         .anyMatch(d -> d.included() && "INDEPENDENT".equalsIgnoreCase(d.referentialStrategy()));
@@ -1538,7 +1531,8 @@ public class ProvisioningService {
             Set<String> riTables = new LinkedHashSet<>(plan.loadOrder);
             if (includedTableNames != null) riTables.addAll(includedTableNames);
             List<KeyEdge> keyEdges = collectKeyEdges(in, sourceSchema, riTables, softEdges);
-            Map<String, String> sharedSalts = buildKeyConsistencySalts(keyEdges);
+            Map<String, String> sharedSalts = applyCoordinatedKeySalts(
+                    buildKeyConsistencySalts(keyEdges), coordinatedKeySalts(spec));
             keySaltTL.set(sharedSalts);
             for (String w : keyMaskWarnings(keyEdges, ruleMap, profileRuleCache, profileByTable, colOverrideMap, sourceSchema)) {
                 audit.log("system", "DATASCOPE_RI_MASK_WARNING", "job=" + job.getId() + " " + w);
@@ -1559,6 +1553,12 @@ public class ProvisioningService {
                         || textOrNull(spec, "filter") != null
                         || profileByTable.values().stream()
                                 .anyMatch(p -> p.getFilterExpr() != null && !p.getFilterExpr().isBlank());
+                if (inPlaceSubset && spec.path("coordinatedInPlaceFullTableOnly").asBoolean(false)) {
+                    throw ApiException.conflict("This application is linked to other applications in the same Entity "
+                            + "Architecture. In-place masking can run on whole tables here, but an in-place subset would "
+                            + "delete rows in each application independently and break the linked entity. Remove the row "
+                            + "limit and filters for in-place runs, or use a copy/subset route to a separate target.");
+                }
                 if (inPlaceSubset && !spec.path("confirmInPlaceSubsetDelete").asBoolean(false)) {
                     throw ApiException.bad("In-place + subset will DELETE the non-matching rows from the selected "
                             + "table(s) in '" + src.getName() + "'. This permanently removes data from that database "
@@ -1807,7 +1807,7 @@ public class ProvisioningService {
             metrics.loaderStrategy = "MANAGED_" + outputTargetType.toUpperCase(Locale.ROOT) + "_ARTIFACT";
             metrics.loaderRouteReason = "Approved self-service extraction output contract";
             List<KeyEdge> keyEdges = collectKeyEdges(in, sourceSchema, plan.loadOrder, softEdges);
-            keySaltTL.set(buildKeyConsistencySalts(keyEdges));
+            keySaltTL.set(applyCoordinatedKeySalts(buildKeyConsistencySalts(keyEdges), coordinatedKeySalts(spec)));
             for (String table : plan.loadOrder) {
                 checkCancelled(job);
                 SubsetService.TableSlice slice = plan.slices.get(table);
@@ -1913,9 +1913,18 @@ public class ProvisioningService {
         var outputKeyType = orderedKeys == null ? null : io.forgetdm.core.JdbcKeyBinder.column(in, sourceSchema, table, slice.pkColumn());
         long limit = slice.rowLimit() == null || slice.rowLimit() <= 0 ? Long.MAX_VALUE : slice.rowLimit();
         List<String> selectedColumns = plans.stream().map(ColumnPlan::sourceColumn).toList();
+        // Large key sets: one query joined to a session key table instead of thousands of IN-lists.
+        io.forgetdm.subset.KeyTempTable outputKeys = orderedKeys != null
+                && io.forgetdm.subset.KeyTempTable.worthIt(orderedKeys.size(), io.forgetdm.subset.KeyTempTable.threshold())
+                ? io.forgetdm.subset.KeyTempTable.open(in, q(sourceSchema, table), q(slice.pkColumn()), outputKeyType, orderedKeys)
+                : null;
+        if (outputKeys != null) keyChunks = List.of(List.of());
+        try {
         for (List<String> keyChunk : keyChunks) {
             if (rows.size() >= limit) break;
-            String where = selectWhere(slice.pkColumn(), keyChunk, slice.filter(), null);
+            String where = outputKeys != null
+                    ? keyTableWhere(slice.pkColumn(), outputKeys, null)
+                    : selectWhere(slice.pkColumn(), keyChunk, slice.filter(), null);
             if (approvedRootPredicate != null && !approvedRootPredicate.isBlank()) {
                 // Root keys were selected earlier. For an exact approved artifact, the source row
                 // must still satisfy its frozen predicate before publisher masking/projection.
@@ -1927,7 +1936,7 @@ public class ProvisioningService {
                     ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
                 statement.setFetchSize(readConfig.fetchRows());
                 int bind = 1;
-                if (keyChunk != null) for (String key : keyChunk) io.forgetdm.core.JdbcKeyBinder.bind(statement, bind++, key, outputKeyType);
+                if (keyChunk != null && outputKeys == null) for (String key : keyChunk) io.forgetdm.core.JdbcKeyBinder.bind(statement, bind++, key, outputKeyType);
                 if (keyChunk == null && limit < Integer.MAX_VALUE) statement.setMaxRows((int) limit);
                 try (ResultSet result = statement.executeQuery()) {
                     while (result.next() && rows.size() < limit) {
@@ -1967,6 +1976,9 @@ public class ProvisioningService {
                     }
                 }
             }
+        }
+        } finally {
+            if (outputKeys != null) outputKeys.close();
         }
         List<BusinessEntityExecutionOutputService.OutputColumn> columns = plans.stream()
                 .map(plan -> new BusinessEntityExecutionOutputService.OutputColumn(
@@ -2446,6 +2458,15 @@ public class ProvisioningService {
         List<String> orderedKeys = pkValues == null ? null : new ArrayList<>(pkValues);
         if (orderedKeys != null) orderedKeys.sort(ProvisioningService::compareStableKeys);
         List<List<String>> keyChunks = orderedKeys == null ? nullableChunk() : chunks(orderedKeys, keyChunkSize);
+        // Large key sets: one query joined to a session key table instead of thousands of IN-lists.
+        io.forgetdm.subset.KeyTempTable keyTable = null;
+        if (orderedKeys != null
+                && io.forgetdm.subset.KeyTempTable.worthIt(orderedKeys.size(), io.forgetdm.subset.KeyTempTable.threshold())) {
+            keyTable = io.forgetdm.subset.KeyTempTable.open(in, q(sourceSchema, sourceTable), q(pkColumn),
+                    io.forgetdm.core.JdbcKeyBinder.column(in, sourceSchema, sourceTable, pkColumn), orderedKeys);
+            if (keyTable != null) keyChunks = List.of(List.of());
+        }
+        final io.forgetdm.subset.KeyTempTable sessionKeys = keyTable;
         int[] writerSqlTypes = columnPlans.stream().mapToInt(ColumnPlan::sqlType).toArray();
         ArrayBlockingQueue<MaskedBatch> queue = new ArrayBlockingQueue<>(load.inFlightBatches());
         AtomicReference<Throwable> workerFailure = new AtomicReference<>();
@@ -2475,7 +2496,9 @@ public class ProvisioningService {
                 selSb.append(" FROM ").append(q(sourceSchema, sourceTable));
                 if (condAlias != null) selSb.append(" ").append(condAlias);
                 for (String jf : condJoins) selSb.append(" ").append(jf);
-                String where = selectWhere(pkColumn, chunk, rowFilter, condAlias);
+                String where = sessionKeys != null
+                        ? keyTableWhere(pkColumn, sessionKeys, condAlias)
+                        : selectWhere(pkColumn, chunk, rowFilter, condAlias);
                 selSb.append(where);
                 String qualifiedResume = resumeColumn == null ? null
                         : (condAlias == null ? q(resumeColumn) : condAlias + "." + q(resumeColumn));
@@ -2489,7 +2512,7 @@ public class ProvisioningService {
                         ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
                     sel.setFetchSize(readConfig.fetchRows());
                     int bind = 1;
-                    if (chunk != null) {
+                    if (chunk != null && sessionKeys == null) {
                         var keyType = io.forgetdm.core.JdbcKeyBinder.column(in, sourceSchema, sourceTable, pkColumn);
                         for (String value : chunk) io.forgetdm.core.JdbcKeyBinder.bind(sel, bind++, value, keyType);
                     }
@@ -2587,6 +2610,8 @@ public class ProvisioningService {
         } catch (SQLException | RuntimeException failure) {
             consumer.interrupt();
             throw failure;
+        } finally {
+            if (sessionKeys != null) sessionKeys.close();
         }
         return writtenThisRun.get();
     }
@@ -4499,6 +4524,12 @@ public class ProvisioningService {
 
     private static boolean condNotBlank(String s) { return s != null && !s.isBlank(); }
 
+    /** WHERE clause selecting the rows whose key is in a session key table (see {@code KeyTempTable}). */
+    private static String keyTableWhere(String pkColumn, io.forgetdm.subset.KeyTempTable keys, String alias) {
+        String pkRef = alias == null ? q(pkColumn) : alias + "." + q(pkColumn);
+        return " WHERE " + pkRef + " IN " + keys.inSubquery();
+    }
+
     private static String selectWhere(String pkColumn, List<String> keyChunk, String rowFilter, String alias) {
         if (keyChunk != null) {
             String pkRef = alias == null ? q(pkColumn) : alias + "." + q(pkColumn);
@@ -5556,6 +5587,178 @@ public class ProvisioningService {
         Map<String, String> salt = new HashMap<>();
         for (String node : new ArrayList<>(uf.keySet())) salt.put(node, "ri:" + ufFind(uf, node));
         return salt;
+    }
+
+    /**
+     * Overlay entity-wide key salts from a coordinated cross-application run onto this job's own salt groups.
+     *
+     * <p>Each job groups related key columns from its own database only, so a key that joins two applications
+     * (core {@code customers.customer_id} and cards {@code cardholders.core_cust_id}) would otherwise get a different
+     * salt in each job and mask to different values. The coordinator computes one salt per cross-application key
+     * group; this method applies it to every column of the job-local group that contains a linked column, so joins
+     * inside the application keep working as well. Overrides are keyed {@code table.column}, lower-cased.</p>
+     */
+    static Map<String, String> applyCoordinatedKeySalts(Map<String, String> jobSalts, Map<String, String> overrides) {
+        if (overrides == null || overrides.isEmpty()) return jobSalts == null ? Map.of() : jobSalts;
+        Map<String, String> base = jobSalts == null ? Map.of() : jobSalts;
+        Map<String, String> groupOverride = new HashMap<>();   // job-local group salt -> entity-wide salt
+        Map<String, String> result = new HashMap<>(base);
+        List<String> ordered = new ArrayList<>(overrides.keySet());
+        Collections.sort(ordered);
+        for (String column : ordered) {
+            String key = column.toLowerCase(Locale.ROOT);
+            String salt = overrides.get(column);
+            if (salt == null || salt.isBlank()) continue;
+            String localGroup = base.get(key);
+            if (localGroup == null) {
+                result.put(key, salt);
+                continue;
+            }
+            // Two different entity-wide salts landing in one local group: keep the deterministic smallest.
+            groupOverride.merge(localGroup, salt, (a, b) -> a.compareTo(b) <= 0 ? a : b);
+        }
+        for (Map.Entry<String, String> entry : base.entrySet()) {
+            String override = groupOverride.get(entry.getValue());
+            if (override != null) result.put(entry.getKey(), override);
+        }
+        return result;
+    }
+
+    private static Map<String, String> coordinatedKeySalts(JsonNode spec) {
+        JsonNode node = spec == null ? null : spec.path("coordinatedKeySalts");
+        if (node == null || !node.isObject() || node.isEmpty()) return Map.of();
+        Map<String, String> out = new HashMap<>();
+        node.fields().forEachRemaining(e -> {
+            String salt = e.getValue().asText(null);
+            if (salt != null && !salt.isBlank()) out.put(e.getKey().toLowerCase(Locale.ROOT), salt);
+        });
+        return out;
+    }
+
+    /** A completed application no longer needs its frozen keys; failed ones keep them for a retry. */
+    private void releaseCoordinatedPlan(ProvisionJobEntity job) {
+        if (coordinatedManifests == null || !"SUBSET_MASK".equals(job.getJobType())) return;
+        try {
+            JsonNode manifest = spec(job).path("coordinatedKeyManifest");
+            if (!manifest.isObject()) return;
+            coordinatedManifests.release(manifest.path("manifestId").asText(null), manifest.path("sliceKey").asText(null));
+        } catch (Exception ignored) {
+            // Retention cleanup removes the manifest later.
+        }
+    }
+
+    private SubsetService.SubsetPlan frozenCoordinatedPlan(JsonNode manifest) {
+        if (coordinatedManifests == null) {
+            throw ApiException.conflict("Coordinated cross-application extraction is not available on this server.");
+        }
+        String manifestId = manifest.path("manifestId").asText(null);
+        String sliceKey = manifest.path("sliceKey").asText(null);
+        String digest = manifest.path("planDigest").asText(null);
+        return coordinatedManifests.take(manifestId, sliceKey, digest);
+    }
+
+    /**
+     * Plan one DataScope application for coordinated cross-application extraction, using the same inputs a
+     * SUBSET_MASK job derives from its spec: table-map directives with approved criteria, DataScope and RI-registry
+     * relationships, and traversal rules. With {@code seeds} empty the driver table, filter and row limit select the
+     * rows (the root application); otherwise the rows matching the linked keys are selected (linked applications).
+     */
+    public SubsetService.SubsetPlan planCoordinatedDataScope(Long datasetId, JsonNode spec,
+                                                             List<SubsetService.SeedKeys> seeds) {
+        DataSetDefinitionEntity def = datasets.get(datasetId);
+        String defSchema = textOrNull(spec, "sourceSchema");
+        if (defSchema == null) defSchema = def.getSchemaName();
+        List<TableProfileEntity> tableProfiles = datasets.listProfiles(datasetId);
+        if (hasProfileSourceOverrides(def, defSchema, tableProfiles)) {
+            throw ApiException.conflict("DataScope '" + def.getName() + "' reads tables from more than one source "
+                    + "connection. Coordinated cross-application extraction needs one source connection per application; "
+                    + "split it into one Entity Architecture application per source.");
+        }
+        List<SubsetService.TableDirective> directives =
+                mergeDirectiveCriteria(datasets.toDirectives(tableProfiles), tableCriteria(spec));
+        List<SubsetService.UserRelEdge> userEdges = withRiRegistryEdges(def, defSchema,
+                datasets.toUserEdges(datasets.listUserRels(datasetId)), null);
+        Map<String, String> travDirections = datasets.toTraversalDirectionMap(datasets.listTraversalRules(datasetId));
+        if (seeds == null || seeds.isEmpty()) {
+            String driver = textOrNull(spec, "driverTable");
+            if (driver == null) driver = def.getDriverTable();
+            String driverFilter = textOrNull(spec, "filter");
+            if (driverFilter == null) driverFilter = def.getDriverFilter();
+            if (driver == null || driver.isBlank()) {
+                throw ApiException.conflict("The root application DataScope '" + def.getName() + "' has no driver table.");
+            }
+            return subsets.planWithDirectives(def.getDataSourceId(), defSchema, driver, driverFilter,
+                    spec.path("maxDriverRows").asInt(0), def.isGlobalQ1(), def.isGlobalQ2(),
+                    directives, userEdges, travDirections);
+        }
+        return subsets.planWithSeeds(def.getDataSourceId(), defSchema, seeds, def.isGlobalQ1(), def.isGlobalQ2(),
+                directives, userEdges, travDirections);
+    }
+
+    /**
+     * Extend a coordinated plan with new linked key values only (same inputs as
+     * {@link #planCoordinatedDataScope}); keys already in {@code base} are not expanded again.
+     */
+    public SubsetService.SubsetPlan extendCoordinatedDataScope(Long datasetId, JsonNode spec,
+                                                               SubsetService.SubsetPlan base,
+                                                               List<SubsetService.SeedKeys> newSeeds) {
+        DataSetDefinitionEntity def = datasets.get(datasetId);
+        String defSchema = textOrNull(spec, "sourceSchema");
+        if (defSchema == null) defSchema = def.getSchemaName();
+        List<TableProfileEntity> tableProfiles = datasets.listProfiles(datasetId);
+        List<SubsetService.TableDirective> directives =
+                mergeDirectiveCriteria(datasets.toDirectives(tableProfiles), tableCriteria(spec));
+        List<SubsetService.UserRelEdge> userEdges = withRiRegistryEdges(def, defSchema,
+                datasets.toUserEdges(datasets.listUserRels(datasetId)), null);
+        Map<String, String> travDirections = datasets.toTraversalDirectionMap(datasets.listTraversalRules(datasetId));
+        return subsets.extendWithSeeds(def.getDataSourceId(), defSchema, base, newSeeds, def.isGlobalQ1(),
+                def.isGlobalQ2(), directives, userEdges, travDirections);
+    }
+
+    /** Distinct values of one column across the rows a coordinated plan selected in a DataScope application. */
+    public Set<String> coordinatedColumnValues(Long datasetId, JsonNode spec, SubsetService.SubsetPlan plan,
+                                               String table, String column) {
+        DataSetDefinitionEntity def = datasets.get(datasetId);
+        String defSchema = textOrNull(spec, "sourceSchema");
+        if (defSchema == null) defSchema = def.getSchemaName();
+        return subsets.columnValues(def.getDataSourceId(), defSchema, plan, table, column);
+    }
+
+    /**
+     * Append the tool-level RI registry's relationships (and custom keys, when {@code customPkOut} is supplied) for
+     * one source schema. Additive only: blueprint definitions take precedence. The registry is optional and never
+     * blocks a load.
+     */
+    private List<SubsetService.UserRelEdge> withRiRegistryEdges(DataSetDefinitionEntity def, String defSchema,
+                                                               List<SubsetService.UserRelEdge> userEdges,
+                                                               Map<String, String> customPkOut) {
+        List<SubsetService.UserRelEdge> withRi = new ArrayList<>(userEdges == null ? List.of() : userEdges);
+        try {
+            Map<String, Object> ri = riRegistry.resolve(def.getDataSourceId(), defSchema);
+            Object relsObj = ri.get("relationships");
+            if (relsObj instanceof List<?> rels) {
+                for (Object o : rels) {
+                    if (!(o instanceof Map<?, ?> r)) continue;
+                    String ct = asStr(r.get("childTable")), cc = asStr(r.get("childColumns"));
+                    String pt = asStr(r.get("parentTable")), pc = asStr(r.get("parentColumns"));
+                    if (ct == null || cc == null || pt == null || pc == null) continue;
+                    String[] ccs = cc.split(","), pcs = pc.split(",");
+                    for (int i = 0; i < Math.min(ccs.length, pcs.length); i++)
+                        withRi.add(new SubsetService.UserRelEdge(pt.trim(), pcs[i].trim(), ct.trim(), ccs[i].trim(), "ri-registry"));
+                }
+            }
+            Object pksObj = ri.get("primaryKeys");
+            if (customPkOut != null && pksObj instanceof List<?> pks && !pks.isEmpty()) {
+                for (Object o : pks) {
+                    if (!(o instanceof Map<?, ?> k)) continue;
+                    String t = asStr(k.get("tableName")), cols = asStr(k.get("keyColumns"));
+                    if (t != null && cols != null) customPkOut.putIfAbsent(t.toLowerCase(Locale.ROOT), cols);
+                }
+            }
+        } catch (Exception ignore) {
+            return userEdges == null ? List.of() : userEdges;   // registry is optional; never block a load over it
+        }
+        return withRi;
     }
 
     /**

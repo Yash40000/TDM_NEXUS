@@ -6,6 +6,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.forgetdm.ai.AiAssistantService;
 import io.forgetdm.ai.ForgeIntelligenceStoreService;
 import io.forgetdm.ai.LlmClient;
+import io.forgetdm.businessentity.CrossApplicationTopology;
 import io.forgetdm.businessentity.EntityArchitectureService;
 import org.springframework.stereotype.Service;
 
@@ -374,10 +375,15 @@ public class RequirementAnalysisEngine {
             }
             if ("MATCHED".equals(status) && best != null && best.item().applicationCount() > 1
                     && "EXTRACT".equalsIgnoreCase(requirement.mode())) {
-                findings.add(finding("CROSS_APPLICATION_KEY_MANIFEST_REQUIRED", "BLOCKER",
-                        "The matched Entity Architecture spans multiple independently planned applications; extracting each application with its own row limit would not guarantee the same business entities",
-                        "Use a single-application published architecture until the durable typed cross-application key-manifest coordinator is enabled",
-                        "POLICY_REVIEW"));
+                List<String> problems = crossApplicationProblems(versions.get(entityId));
+                if (!problems.isEmpty()) {
+                    findings.add(finding("CROSS_APPLICATION_KEY_MANIFEST_REQUIRED", "BLOCKER",
+                            "The matched Entity Architecture spans multiple applications that cannot be extracted as one "
+                                    + "coordinated business entity: " + String.join(" ", problems),
+                            "Link every application to the root entity with enabled single-column relationships and "
+                                    + "matching key transformations, or use a single-application published architecture",
+                            "POLICY_REVIEW"));
+                }
             }
             if (!"MATCHED".equals(status)) {
                 String code = "AMBIGUOUS".equals(status) ? "ENTITY_MATCH_AMBIGUOUS" : "ENTITY_MATCH_REQUIRED";
@@ -1308,6 +1314,37 @@ public class RequirementAnalysisEngine {
     private String canonical(Object value) {
         try { return json.writeValueAsString(value); }
         catch (Exception exception) { throw new IllegalStateException(exception); }
+    }
+
+    /**
+     * Why a multi-application architecture cannot be extracted as one coordinated entity, or an empty list when the
+     * root application reaches every other application through enabled relationships whose keys are transformed the
+     * same way on both sides. Applications are their own execution units at analysis time.
+     */
+    static List<String> crossApplicationProblems(EntityArchitectureService.VersionResponse version) {
+        if (version == null || version.workspace() == null) {
+            return List.of("The pinned architecture version could not be read to verify its cross-application links.");
+        }
+        EntityArchitectureService.WorkspaceRequest workspace = version.workspace();
+        Map<String, String> appToUnit = new LinkedHashMap<>();
+        List<String> units = new ArrayList<>();
+        for (EntityArchitectureService.ApplicationSlice application : workspace.applications() == null
+                ? List.<EntityArchitectureService.ApplicationSlice>of() : workspace.applications()) {
+            if (application == null || application.id() == null) continue;
+            appToUnit.put(application.id(), application.id());
+            units.add(application.id());
+        }
+        CrossApplicationTopology.Analysis analysis = CrossApplicationTopology.analyze(
+                workspace.root() == null ? null : workspace.root().sliceId(), appToUnit, units,
+                CrossApplicationTopology.linksFromRecords(workspace.relationships()), Map.of());
+        List<String> problems = new ArrayList<>(analysis.blockers());
+        if (!analysis.linked()) {
+            problems.add("No enabled relationship links the applications, so each would select its own unrelated records.");
+        } else {
+            problems.addAll(CrossApplicationTopology.maskingConflicts(analysis.crossLinks(),
+                    CrossApplicationTopology.fieldRuleMaps(workspace.fieldRules())));
+        }
+        return problems;
     }
 
     public static String sha256(String value) {

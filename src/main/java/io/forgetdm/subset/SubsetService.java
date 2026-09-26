@@ -9,6 +9,7 @@ import org.springframework.stereotype.Service;
 import java.sql.*;
 import java.util.*;
 import java.util.Locale;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Entity-based subsetting (entity-driven): pick a driver table + WHERE filter,
@@ -24,8 +25,12 @@ public class SubsetService {
     private static final int KEY_CHUNK_SIZE = 5_000;
     /** Heap safety: max total PK values held across all tables during FK closure (override via env). */
     private static final long MAX_TOTAL_SUBSET_KEYS = envLong("FORGETDM_SUBSET_MAX_KEYS", 5_000_000L);
+    /** How long catalog facts (keys, key types, foreign keys) are shared between planning calls; 0 disables. */
+    private static final long CATALOG_TTL_MILLIS = catalogTtlMillis();
     private final ConnectionFactory connections;
     private final DataSourceService dataSources;
+    private final Map<String, CatalogCache> catalogs = new ConcurrentHashMap<>();
+    private volatile int keyTableThreshold = KeyTempTable.threshold();
 
     public SubsetService(ConnectionFactory connections, DataSourceService dataSources) {
         this.connections = connections; this.dataSources = dataSources;
@@ -81,11 +86,23 @@ public class SubsetService {
             return new TableSlice(table, null, new LinkedHashSet<>(), filter, rowLimit, true);
         }
     }
+    /**
+     * Explicit starting values for a seeded plan: select the rows of {@code table} whose {@code column}
+     * matches one of {@code values}, then run the normal referential closure from there. Used by coordinated
+     * cross-application extraction, where the root application's selected keys decide which rows the linked
+     * applications must deliver. No driver filter or driver row limit applies to seeded rows.
+     *
+     * @param origin short, non-sensitive description of where the values came from (for plan warnings)
+     */
+    public record SeedKeys(String table, String column, Set<String> values, String origin) {}
+
     public static class SubsetPlan {
         public String driverTable;
         public String schemaName;
         public String filter;
         public Integer driverRowLimit;
+        /** True when the plan started from explicit {@link SeedKeys} instead of a driver filter/limit. */
+        public boolean seeded;
         public boolean includeRelated = true;
         public boolean includeParents = true; // Q1: include parent rows for selected children
         public boolean includeChildren = true; // Q2: include child rows for selected parents
@@ -127,9 +144,100 @@ public class SubsetService {
                                          List<TableDirective> directives,
                                          List<UserRelEdge> userEdges,
                                          Map<String, String> traversalDirections) {
+        return planCore(dataSourceId, schemaName, driverTable, driverFilter, maxDriverRows,
+                globalQ1, globalQ2, directives, userEdges, traversalDirections, null);
+    }
+
+    /**
+     * Seeded variant of {@link #planWithDirectives}: instead of selecting driver rows with a filter and a row
+     * limit, start from the rows that match explicit key values (one or more {@link SeedKeys}) and run the same
+     * directive-aware closure. INDEPENDENT tables still seed from their own filters. Per-table row caps that
+     * would drop seeded or propagated rows are reported as plan warnings, because they break the linked entity.
+     */
+    public SubsetPlan planWithSeeds(Long dataSourceId, String schemaName,
+                                    List<SeedKeys> seeds, boolean globalQ1, boolean globalQ2,
+                                    List<TableDirective> directives,
+                                    List<UserRelEdge> userEdges,
+                                    Map<String, String> traversalDirections) {
+        if (seeds == null || seeds.isEmpty()) {
+            throw ApiException.bad("A seeded subset plan needs at least one seed table, column and value set");
+        }
+        return planCore(dataSourceId, schemaName, null, null, 0,
+                globalQ1, globalQ2, directives, userEdges, traversalDirections, seeds);
+    }
+
+    /**
+     * Extend an already-closed plan with new linked key values. Only the new values are selected and expanded; every
+     * key already in {@code base} is treated as expanded. The result equals planning from scratch with the old and new
+     * seeds together, apart from per-table caps and filters, which are re-applied to the whole result.
+     */
+    public SubsetPlan extendWithSeeds(Long dataSourceId, String schemaName, SubsetPlan base,
+                                      List<SeedKeys> newSeeds, boolean globalQ1, boolean globalQ2,
+                                      List<TableDirective> directives,
+                                      List<UserRelEdge> userEdges,
+                                      Map<String, String> traversalDirections) {
+        if (base == null) {
+            return planWithSeeds(dataSourceId, schemaName, newSeeds, globalQ1, globalQ2, directives, userEdges,
+                    traversalDirections);
+        }
+        if (newSeeds == null || newSeeds.isEmpty()) return copyOf(base);
+        return planCore(dataSourceId, schemaName, null, null, 0, globalQ1, globalQ2, directives, userEdges,
+                traversalDirections, newSeeds, base);
+    }
+
+    /**
+     * Distinct values of {@code column} across the rows of {@code table} that {@code plan} selected. Used to hand
+     * one application's selected keys to a linked application. Returns an empty set when the table is absent from
+     * the plan or was planned without key tracking (keyless). Null values are never returned.
+     */
+    public LinkedHashSet<String> columnValues(Long dataSourceId, String schemaName, SubsetPlan plan,
+                                              String table, String column) {
+        if (plan == null || table == null || column == null) return new LinkedHashSet<>();
+        TableSlice slice = plan.slices.get(table);
+        if (slice == null) {
+            String actual = plan.slices.keySet().stream().filter(k -> k.equalsIgnoreCase(table)).findFirst().orElse(null);
+            slice = actual == null ? null : plan.slices.get(actual);
+        }
+        if (slice == null || slice.keyless() || slice.pkValues().isEmpty()) return new LinkedHashSet<>();
+        if (column.equalsIgnoreCase(slice.pkColumn())) return new LinkedHashSet<>(slice.pkValues());
         DataSourceEntity ds = dataSources.get(dataSourceId);
         try (Connection c = connections.open(ds)) {
             String schema = DataSourceService.normalizeSchema(c, schemaName);
+            return selectColumnIn(c, catalog(c, ds, schema), schema, slice.table(), column, slice.pkColumn(), slice.pkValues());
+        } catch (ApiException e) { throw e; }
+        catch (Exception e) { throw ApiException.bad("Reading linked key values failed: " + e.getMessage()); }
+    }
+
+    private SubsetPlan planCore(Long dataSourceId, String schemaName,
+                                String driverTable, String driverFilter,
+                                int maxDriverRows, boolean globalQ1, boolean globalQ2,
+                                List<TableDirective> directives,
+                                List<UserRelEdge> userEdges,
+                                Map<String, String> traversalDirections,
+                                List<SeedKeys> seeds) {
+        return planCore(dataSourceId, schemaName, driverTable, driverFilter, maxDriverRows, globalQ1, globalQ2,
+                directives, userEdges, traversalDirections, seeds, null);
+    }
+
+    /**
+     * @param base when not null, extend this already-closed plan instead of starting a new one: only the
+     *             {@code seeds} are new, no driver or INDEPENDENT seeding runs, and the closure starts from the
+     *             newly added keys only (every key already in {@code base} has been expanded).
+     */
+    private SubsetPlan planCore(Long dataSourceId, String schemaName,
+                                String driverTable, String driverFilter,
+                                int maxDriverRows, boolean globalQ1, boolean globalQ2,
+                                List<TableDirective> directives,
+                                List<UserRelEdge> userEdges,
+                                Map<String, String> traversalDirections,
+                                List<SeedKeys> seeds,
+                                SubsetPlan base) {
+        boolean seededPlan = seeds != null && !seeds.isEmpty();
+        boolean extending = base != null;
+        DataSourceEntity ds = dataSources.get(dataSourceId);
+        try (Connection c = connections.open(ds)) {
+            String schema = DataSourceService.normalizeSchema(c, schemaName);
+            Catalog cat = catalog(c, ds, schema);
             if (traversalDirections == null) traversalDirections = Map.of();
             // Normalised directive map: lower-cased table name → directive
             Map<String, TableDirective> dmap = new HashMap<>();
@@ -153,8 +261,29 @@ public class SubsetService {
                     includedLower.add(driverTable.toLowerCase(Locale.ROOT))) {
                 scopedTables.add(driverTable);
             }
+            if (seededPlan) {
+                for (SeedKeys seed : seeds) {
+                    if (seed == null || seed.table() == null || seed.table().isBlank()
+                            || seed.column() == null || seed.column().isBlank()) {
+                        throw ApiException.bad("Every seed needs a table and a column");
+                    }
+                    String lower = seed.table().toLowerCase(Locale.ROOT);
+                    TableDirective seedDir = dmap.get(lower);
+                    if (hasProfileFilter && (seedDir == null || !seedDir.included())) {
+                        throw ApiException.conflict("Linked application keys target table '" + seed.table()
+                                + "', which is not included in this DataScope. Include the table or remove the "
+                                + "cross-application relationship.");
+                    }
+                    if (includedLower.add(lower)) scopedTables.add(seed.table());
+                }
+            }
+            if (extending) {
+                for (String table : base.slices.keySet()) {
+                    if (includedLower.add(table.toLowerCase(Locale.ROOT))) scopedTables.add(table);
+                }
+            }
 
-            List<FkEdge> edges = hasProfileFilter ? fkGraph(c, schema, scopedTables) : fkGraph(c, schema);
+            List<FkEdge> edges = hasProfileFilter ? cat.scopedGraph(scopedTables) : cat.schemaGraph();
             // Merge user-defined relationships as additional FK edges. In DataScope mode, keep
             // them inside the included profile so unrelated custom edges cannot expand the plan.
             for (UserRelEdge ue : userEdges == null ? List.<UserRelEdge>of() : userEdges) {
@@ -172,24 +301,61 @@ public class SubsetService {
             }
             edges = selectRelationshipEdges(edges, traversalDirections);
 
-            SubsetPlan plan = new SubsetPlan();
-            plan.driverTable = driverTable;
-            plan.schemaName = schema;
-            plan.filter = driverFilter;
-            plan.driverRowLimit = normalizeRowLimit(maxDriverRows);
-            plan.includeRelated = globalQ1 || globalQ2;
-            plan.includeParents = globalQ1;
-            plan.includeChildren = globalQ2;
-            plan.mode = traversalMode(plan.includeRelated, plan.includeParents, plan.includeChildren);
-            guardFilter(driverFilter);
+            SubsetPlan plan;
+            if (extending) {
+                plan = copyOf(base);
+                plan.schemaName = schema;
+                plan.seeded = true;
+                plan.rowCounts = new LinkedHashMap<>();
+            } else {
+                plan = new SubsetPlan();
+                plan.driverTable = driverTable;
+                plan.schemaName = schema;
+                plan.filter = driverFilter;
+                plan.driverRowLimit = normalizeRowLimit(maxDriverRows);
+                plan.includeRelated = globalQ1 || globalQ2;
+                plan.includeParents = globalQ1;
+                plan.includeChildren = globalQ2;
+                plan.mode = traversalMode(plan.includeRelated, plan.includeParents, plan.includeChildren);
+                guardFilter(driverFilter);
+            }
+            Closure closure = new Closure(c, schema, cat, plan, edges);
+            // An extension starts with every existing key already expanded along every relationship.
+            if (extending) closure.markAllProcessed();
+
+            // 1a) Seeded plan: start from the explicit linked-application key values. Unlike a driver, the
+            //     seeded rows carry no filter or row limit of their own — the root application already decided
+            //     which business entities are in scope.
+            if (seededPlan) {
+                plan.seeded = true;
+                if (!extending) plan.driverRowLimit = null;
+                for (SeedKeys seed : seeds) {
+                    // Use the same table spelling as the FK graph: the DataScope profile name when profiles scope
+                    // the plan, otherwise the catalog's stored identifier case.
+                    TableDirective seedDir = dmap.get(seed.table().toLowerCase(Locale.ROOT));
+                    String seedTable = seedDir != null ? seedDir.table()
+                            : hasProfileFilter ? seed.table() : metadataIdentifier(c, seed.table());
+                    if (extending) seedTable = existingSliceName(plan, seedTable);
+                    if (plan.driverTable == null) plan.driverTable = seedTable;
+                    Optional<String> seedPk = cat.pk(seedTable);
+                    if (seedPk.isEmpty()) {
+                        throw ApiException.conflict("Table '" + seedTable + "' receives linked application keys "
+                                + "but has no primary key, so the selected rows cannot be tracked. Add a primary key "
+                                + "or a custom key for this table.");
+                    }
+                    Set<String> values = seed.values() == null ? Set.of() : seed.values();
+                    LinkedHashSet<String> keys = selectKeysIn(c, cat, schema, seedTable, seedPk.get(), seed.column(), values);
+                    closure.add(seedTable, seedPk.get(), keys);
+                }
+            }
 
             // 1) Seed driver table — OPTIONAL. A multi-start blueprint can have no driver and instead seed
             //    from one or more INDEPENDENT tables (step 2). Only seed the driver when one is configured.
-            if (driverTable != null && !driverTable.isBlank()) {
+            if (!extending && !seededPlan && driverTable != null && !driverTable.isBlank()) {
                 TableDirective driverDir = dmap.get(driverTable.toLowerCase(Locale.ROOT));
                 int driverLimit = Math.min(plan.driverRowLimit == null ? MAX_DRIVER_ROWS : plan.driverRowLimit,
                         directiveLimit(driverDir));
-                Optional<String> driverPkOpt = primaryKeyOptional(c, schema, driverTable);
+                Optional<String> driverPkOpt = cat.pk(driverTable);
                 if (driverPkOpt.isEmpty()) {
                     plan.slices.put(driverTable, TableSlice.keyless(driverTable, driverFilter, driverLimit));
                     plan.loadOrder = new ArrayList<>(plan.slices.keySet());
@@ -203,12 +369,12 @@ public class SubsetService {
             }
 
             // 2) Seed all INDEPENDENT tables up front (before FK closure)
-            for (TableDirective d : dmap.values()) {
+            for (TableDirective d : extending ? List.<TableDirective>of() : dmap.values()) {
                 if (!d.included()) continue;
                 if (d.table().equalsIgnoreCase(driverTable)) continue;
                 if (!"INDEPENDENT".equals(d.referentialStrategy())) continue;
                 guardFilter(d.filterExpr());
-                Optional<String> pk = primaryKeyOptional(c, schema, d.table());
+                Optional<String> pk = cat.pk(d.table());
                 int tableLimit = directiveLimit(d);
                 if (pk.isEmpty()) {
                     plan.slices.put(d.table(), TableSlice.keyless(d.table(), d.filterExpr(), tableLimit));
@@ -222,78 +388,46 @@ public class SubsetService {
                     }
                 }
             }
+            if (!extending) closure.resetOrder();   // seeding may have capped sets; rebuild insertion order
 
             // 3) FK closure with per-table Q1/Q2 and strategy.
             //    Optim-style DEFER runs as a second phase: deferred directions sit out the primary
             //    closure entirely, then activate once every primary extraction path has converged.
             //    Their consequences (new rows pulling further parents/children) still cascade,
             //    because the phase itself loops to convergence under the same guard.
+            //    Each relationship only expands keys it has not expanded before (frontier closure):
+            //    the result is the same fixpoint as re-running every relationship over every key.
             int guardLimit = Math.max(12, edges.size() * 2 + plan.slices.size() + 4);
             boolean[] phases = hasDeferredDirectives(dmap.values()) ? new boolean[]{false, true} : new boolean[]{false};
             boolean exhausted = false;
+            final Map<String, String> directions = traversalDirections;
             for (boolean deferPhase : phases) {
-            boolean changed = true; int guard = 0;
-            while (changed && guard++ < guardLimit) {
-                changed = false;
-
-                // Q2: expand children of tables already in plan
-                for (FkEdge e : edges) {
-                    TableSlice parent = plan.slices.get(e.parentTable());
-                    if (parent == null || parent.pkValues().isEmpty()) continue;
-                    // Should parent's children be expanded?
-                    // Per-relationship traversal rule takes precedence over per-table Q2 override.
+                EdgeRule q2 = e -> {
                     TableDirective parentDir = dmap.get(e.parentTable().toLowerCase(Locale.ROOT));
-                    String dirQ2 = traversalDirection(traversalDirections, e);
-                    boolean q2 = dirQ2 != null ? ("BOTH".equals(dirQ2) || "Q2_ONLY".equals(dirQ2)) : resolveQ2(parentDir, globalQ2, deferPhase);
-                    if (!q2) continue;
-                    // Is child excluded?
+                    String dirQ2 = traversalDirection(directions, e);
+                    return dirQ2 != null ? ("BOTH".equals(dirQ2) || "Q2_ONLY".equals(dirQ2))
+                            : resolveQ2(parentDir, globalQ2, deferPhase);
+                };
+                EdgeRule childEligible = e -> {
                     TableDirective childDir = dmap.get(e.childTable().toLowerCase(Locale.ROOT));
-                    if (childDir != null && !childDir.included()) continue;
-                    // If a profile is configured, skip tables that were not explicitly included.
-                    if (hasProfileFilter && childDir == null) continue;
-                    // Is child INDEPENDENT? Already seeded; skip FK-based selection.
-                    if (childDir != null && "INDEPENDENT".equals(childDir.referentialStrategy())) continue;
-                    Optional<String> childPk = primaryKeyOptional(c, schema, e.childTable());
-                    if (childPk.isEmpty()) {
-                        warnOnce(plan, "Skipping child '" + e.childTable() + "': no primary key.");
-                        continue;
-                    }
-                    Set<String> parentValues = parent.pkValues();
-                    if (!e.parentColumn().equalsIgnoreCase(parent.pkColumn())) {
-                        parentValues = selectColumnIn(c, schema, e.parentTable(), e.parentColumn(), parent.pkColumn(), parent.pkValues());
-                    }
-                    LinkedHashSet<String> childKeys = selectKeysIn(c, schema, e.childTable(), childPk.get(), e.childColumn(), parentValues);
-                    changed |= merge(plan, e.childTable(), childPk.get(), childKeys);
-                }
-
-                // Q1: pull parents for each child already in plan
-                for (FkEdge e : edges) {
-                    TableSlice child = plan.slices.get(e.childTable());
-                    if (child == null || child.pkValues().isEmpty()) continue;
-                    // Should child's parents be expanded?
-                    // Per-relationship traversal rule takes precedence over per-table Q1 override.
+                    if (childDir != null && !childDir.included()) return false;          // excluded
+                    if (hasProfileFilter && childDir == null) return false;              // outside the profile
+                    return childDir == null || !"INDEPENDENT".equals(childDir.referentialStrategy()); // seeded already
+                };
+                EdgeRule q1 = e -> {
                     TableDirective childDir = dmap.get(e.childTable().toLowerCase(Locale.ROOT));
-                    String dirQ1 = traversalDirection(traversalDirections, e);
-                    boolean q1 = dirQ1 != null ? ("BOTH".equals(dirQ1) || "Q1_ONLY".equals(dirQ1)) : resolveQ1(childDir, globalQ1, deferPhase);
-                    if (!q1) continue;
-                    // Is parent excluded?
+                    String dirQ1 = traversalDirection(directions, e);
+                    return dirQ1 != null ? ("BOTH".equals(dirQ1) || "Q1_ONLY".equals(dirQ1))
+                            : resolveQ1(childDir, globalQ1, deferPhase);
+                };
+                EdgeRule parentEligible = e -> {
                     TableDirective parentDir = dmap.get(e.parentTable().toLowerCase(Locale.ROOT));
-                    if (parentDir != null && !parentDir.included()) continue;
-                    // If a profile is configured, skip tables that were not explicitly included.
-                    if (hasProfileFilter && parentDir == null) continue;
-                    Optional<String> parentPk = primaryKeyOptional(c, schema, e.parentTable());
-                    if (parentPk.isEmpty()) {
-                        warnOnce(plan, "Skipping parent '" + e.parentTable() + "': no primary key.");
-                        continue;
-                    }
-                    LinkedHashSet<String> fkValues = selectColumnIn(c, schema, e.childTable(), e.childColumn(), child.pkColumn(), child.pkValues());
-                    LinkedHashSet<String> parentKeys = e.parentColumn().equalsIgnoreCase(parentPk.get())
-                            ? fkValues
-                            : selectKeysIn(c, schema, e.parentTable(), parentPk.get(), e.parentColumn(), fkValues);
-                    changed |= merge(plan, e.parentTable(), parentPk.get(), parentKeys);
-                }
-            }
-            exhausted |= changed;
+                    if (parentDir != null && !parentDir.included()) return false;
+                    return !hasProfileFilter || parentDir != null;
+                };
+                exhausted |= closure.run(q2, childEligible, q1, parentEligible, guardLimit,
+                        table -> "Skipping child '" + table + "': no primary key.",
+                        table -> "Skipping parent '" + table + "': no primary key.");
             }
             if (exhausted) warnOnce(plan, "Traversal stopped after " + guardLimit + " passes. Review FK cycles or directive settings.");
 
@@ -325,14 +459,58 @@ public class SubsetService {
                     .map(d -> d.table().toLowerCase(Locale.ROOT))
                     .collect(java.util.stream.Collectors.toSet());
             plan.slices.keySet().removeIf(k -> excludedLower.contains(k.toLowerCase(Locale.ROOT)));
+            Map<String, Integer> beforeCaps = new LinkedHashMap<>();
+            if (plan.seeded) for (TableSlice s : plan.slices.values()) beforeCaps.put(s.table(), s.pkValues().size());
             applyRowLimits(plan, dmap);
+            if (plan.seeded) {
+                for (TableSlice s : plan.slices.values()) {
+                    int before = beforeCaps.getOrDefault(s.table(), s.pkValues().size());
+                    if (s.pkValues().size() < before) {
+                        warnOnce(plan, "Per-table row limit on '" + s.table() + "' dropped " + (before - s.pkValues().size())
+                                + " row(s) selected through linked application keys; the linked entity would be incomplete.");
+                    }
+                }
+            }
 
             plan.loadOrder = topoOrder(plan.slices.keySet(), edges);
+            plan.rowCounts = new LinkedHashMap<>();
             for (TableSlice s : plan.slices.values()) plan.rowCounts.put(s.table(), s.pkValues().size());
             plan.totalRows = plan.rowCounts.values().stream().mapToLong(Integer::longValue).sum();
             return plan;
         } catch (ApiException e) { throw e; }
         catch (Exception e) { throw ApiException.bad("Subset planning failed: " + e.getMessage()); }
+    }
+
+    private static String existingSliceName(SubsetPlan plan, String table) {
+        if (plan.slices.containsKey(table)) return table;
+        for (String existing : plan.slices.keySet()) if (existing.equalsIgnoreCase(table)) return existing;
+        return table;
+    }
+
+    /** Independent deep copy, so a frozen plan can be handed to a job without sharing mutable key sets. */
+    public static SubsetPlan copyOf(SubsetPlan source) {
+        if (source == null) return null;
+        SubsetPlan copy = new SubsetPlan();
+        copy.driverTable = source.driverTable;
+        copy.schemaName = source.schemaName;
+        copy.filter = source.filter;
+        copy.driverRowLimit = source.driverRowLimit;
+        copy.seeded = source.seeded;
+        copy.includeRelated = source.includeRelated;
+        copy.includeParents = source.includeParents;
+        copy.includeChildren = source.includeChildren;
+        copy.mode = source.mode;
+        copy.criteria = new ArrayList<>(source.criteria);
+        copy.warnings = new ArrayList<>(source.warnings);
+        copy.loadOrder = new ArrayList<>(source.loadOrder);
+        for (Map.Entry<String, TableSlice> entry : source.slices.entrySet()) {
+            TableSlice s = entry.getValue();
+            copy.slices.put(entry.getKey(), new TableSlice(s.table(), s.pkColumn(), new LinkedHashSet<>(s.pkValues()),
+                    s.filter(), s.rowLimit(), s.keyless()));
+        }
+        copy.rowCounts = new LinkedHashMap<>(source.rowCounts);
+        copy.totalRows = source.totalRows;
+        return copy;
     }
 
     /** Build the FK graph from JDBC metadata. */
@@ -434,7 +612,8 @@ public class SubsetService {
         DataSourceEntity ds = dataSources.get(dataSourceId);
         try (Connection c = connections.open(ds)) {
             String schema = DataSourceService.normalizeSchema(c, schemaName);
-            List<FkEdge> edges = fkGraph(c, schema);
+            Catalog cat = catalog(c, ds, schema);
+            List<FkEdge> edges = cat.schemaGraph();
             SubsetPlan plan = new SubsetPlan();
             plan.driverTable = driverTable;
             plan.schemaName = schema;
@@ -448,7 +627,7 @@ public class SubsetService {
             guardFilter(filter);
 
             // 1) driver PKs
-            Optional<String> driverPkOpt = primaryKeyOptional(c, schema, driverTable);
+            Optional<String> driverPkOpt = cat.pk(driverTable);
             if (driverPkOpt.isEmpty()) {
                 int limit = plan.driverRowLimit == null ? MAX_DRIVER_ROWS : plan.driverRowLimit;
                 plan.includeRelated = false;
@@ -471,7 +650,7 @@ public class SubsetService {
 
             for (TableCriterion criterion : plan.criteria) {
                 if (criterion.table().equalsIgnoreCase(driverTable)) continue;
-                Optional<String> pk = primaryKeyOptional(c, schema, criterion.table());
+                Optional<String> pk = cat.pk(criterion.table());
                 if (pk.isEmpty()) {
                     warnOnce(plan, "Skipping criterion for '" + criterion.table() + "' because it has no primary key for subset tracking.");
                     continue;
@@ -492,45 +671,14 @@ public class SubsetService {
                 return plan;
             }
 
-            // 2) closure: Q2 children, Q1 parents, repeated until cycles stop adding rows.
-            boolean changed = true; int guard = 0;
+            // 2) closure: Q2 children, Q1 parents, repeated until cycles stop adding rows (frontier-based).
             int guardLimit = Math.max(12, edges.size() * 2 + plan.slices.size() + 4);
-            while (changed && guard++ < guardLimit) {
-                changed = false;
-                if (plan.includeChildren) {
-                    for (FkEdge e : edges) {
-                        TableSlice parent = plan.slices.get(e.parentTable());
-                        if (parent == null || parent.pkValues().isEmpty()) continue;
-                        Optional<String> childPk = primaryKeyOptional(c, schema, e.childTable());
-                        if (childPk.isEmpty()) {
-                            warnOnce(plan, "Skipping child table '" + e.childTable() + "' because it has no primary key for subset tracking.");
-                            continue;
-                        }
-                        Set<String> parentValues = parent.pkValues();
-                        if (!e.parentColumn().equalsIgnoreCase(parent.pkColumn())) {
-                            parentValues = selectColumnIn(c, schema, e.parentTable(), e.parentColumn(), parent.pkColumn(), parent.pkValues());
-                        }
-                        LinkedHashSet<String> childKeys = selectKeysIn(c, schema, e.childTable(), childPk.get(), e.childColumn(), parentValues);
-                        changed |= merge(plan, e.childTable(), childPk.get(), childKeys);
-                    }
-                }
-                if (plan.includeParents) {
-                    for (FkEdge e : edges) {
-                        TableSlice child = plan.slices.get(e.childTable());
-                        if (child == null || child.pkValues().isEmpty()) continue;
-                        Optional<String> parentPk = primaryKeyOptional(c, schema, e.parentTable());
-                        if (parentPk.isEmpty()) {
-                            warnOnce(plan, "Skipping parent table '" + e.parentTable() + "' because it has no primary key for subset tracking.");
-                            continue;
-                        }
-                        LinkedHashSet<String> fkValues = selectColumnIn(c, schema, e.childTable(), e.childColumn(), child.pkColumn(), child.pkValues());
-                        LinkedHashSet<String> parentKeys = e.parentColumn().equalsIgnoreCase(parentPk.get())
-                                ? fkValues
-                                : selectKeysIn(c, schema, e.parentTable(), parentPk.get(), e.parentColumn(), fkValues);
-                        changed |= merge(plan, e.parentTable(), parentPk.get(), parentKeys);
-                    }
-                }
-            }
+            boolean children = plan.includeChildren;
+            boolean parents = plan.includeParents;
+            boolean changed = new Closure(c, schema, cat, plan, edges).run(
+                    e -> children, e -> true, e -> parents, e -> true, guardLimit,
+                    table -> "Skipping child table '" + table + "' because it has no primary key for subset tracking.",
+                    table -> "Skipping parent table '" + table + "' because it has no primary key for subset tracking.");
             if (changed) {
                 warnOnce(plan, "Traversal stopped after " + guardLimit + " passes. Review FK cycles, filters, or Q1/Q2 settings.");
             }
@@ -570,6 +718,15 @@ public class SubsetService {
                     + " keys across " + plan.slices.size() + " tables). Narrow the extraction: lower Max driver rows, "
                     + "add a driver or per-table filter, or turn off Q1/Q2 on tables that fan out widely. "
                     + "(Raise the limit with FORGETDM_SUBSET_MAX_KEYS if you have the heap.)");
+    }
+
+    private static long catalogTtlMillis() {
+        try {
+            String v = System.getenv("FORGETDM_SUBSET_CATALOG_CACHE_SECONDS");
+            return (v == null || v.isBlank() ? 120L : Math.max(0L, Long.parseLong(v.trim()))) * 1000L;
+        } catch (RuntimeException e) {
+            return 120_000L;
+        }
     }
 
     private static long envLong(String name, long fallback) {
@@ -624,23 +781,7 @@ public class SubsetService {
         return out;
     }
 
-    private LinkedHashSet<String> selectKeysIn(Connection c, String table, String selectCol, String inCol, Set<String> values) throws SQLException {
-        return selectKeysIn(c, null, table, selectCol, inCol, values);
-    }
-
-    private LinkedHashSet<String> selectKeysIn(Connection c, String schema, String table, String selectCol, String inCol, Set<String> values) throws SQLException {
-        return chunkedIn(c, "SELECT " + q(c, selectCol) + " FROM " + q(c, schema, table) + " WHERE " + q(c, inCol), values);
-    }
-
-    private LinkedHashSet<String> selectColumnIn(Connection c, String table, String selectCol, String inCol, Set<String> values) throws SQLException {
-        return selectColumnIn(c, null, table, selectCol, inCol, values);
-    }
-
-    private LinkedHashSet<String> selectColumnIn(Connection c, String schema, String table, String selectCol, String inCol, Set<String> values) throws SQLException {
-        return chunkedIn(c, "SELECT DISTINCT " + q(c, selectCol) + " FROM " + q(c, schema, table) + " WHERE " + q(c, inCol), values);
-    }
-
-    private LinkedHashSet<String> chunkedIn(Connection c, String prefix, Set<String> values) throws SQLException {
+    private LinkedHashSet<String> chunkedIn(Connection c, String prefix, Set<String> values, Integer inColumnSqlType) throws SQLException {
         LinkedHashSet<String> out = new LinkedHashSet<>();
         if (values == null || values.isEmpty()) return out;
         List<String> all = new ArrayList<>(values);
@@ -649,13 +790,37 @@ public class SubsetService {
             List<String> chunk = all.subList(i, Math.min(i + chunkLimit, all.size()));
             String sql = prefix + " IN (" + String.join(",", Collections.nCopies(chunk.size(), "?")) + ")";
             try (PreparedStatement ps = c.prepareStatement(sql)) {
-                for (int j = 0; j < chunk.size(); j++) bindValue(ps, j + 1, chunk.get(j));
+                for (int j = 0; j < chunk.size(); j++) bindTyped(ps, j + 1, chunk.get(j), inColumnSqlType);
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) { String v = rs.getString(1); if (v != null) out.add(v); }
                 }
             }
         }
         return out;
+    }
+
+    /**
+     * Bind a key value using the declared JDBC type of the column it is compared with. Keys are carried as strings;
+     * a character column must receive a string even when the value looks numeric (for example a business key
+     * {@code "000123"} copied from another application), and a numeric column must receive a number. Falls back to
+     * {@link #bindValue} when the column type could not be read.
+     */
+    static void bindTyped(PreparedStatement ps, int idx, String value, Integer sqlType) throws SQLException {
+        if (value == null) { ps.setNull(idx, sqlType == null ? java.sql.Types.VARCHAR : sqlType); return; }
+        if (sqlType == null) { bindValue(ps, idx, value); return; }
+        switch (sqlType) {
+            case Types.CHAR, Types.VARCHAR, Types.LONGVARCHAR, Types.NCHAR, Types.NVARCHAR, Types.LONGNVARCHAR ->
+                    ps.setString(idx, value);
+            case Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT -> {
+                try { ps.setLong(idx, Long.parseLong(value.trim())); }
+                catch (NumberFormatException e) { ps.setString(idx, value); }
+            }
+            case Types.NUMERIC, Types.DECIMAL -> {
+                try { ps.setBigDecimal(idx, new java.math.BigDecimal(value.trim())); }
+                catch (NumberFormatException e) { ps.setString(idx, value); }
+            }
+            default -> bindValue(ps, idx, value);
+        }
     }
 
     /**
@@ -671,6 +836,336 @@ public class SubsetService {
         } catch (NumberFormatException e) {
             ps.setString(idx, value);
         }
+    }
+
+    // ------------------------------------------------------------------ frontier closure
+
+    /** Whether a relationship may be followed in one direction (Q1 or Q2) right now. */
+    @FunctionalInterface
+    private interface EdgeRule {
+        boolean test(FkEdge edge);
+    }
+
+    /**
+     * Referential closure that expands each key once per relationship and direction.
+     *
+     * <p>Keys are only ever appended to a table's selection while the closure runs, so each table keeps an
+     * insertion-ordered list of its keys and every relationship keeps a cursor per direction: the number of keys it
+     * has already expanded. A pass expands only the keys after the cursor. The pass structure is the same as
+     * re-running every relationship over every selected key (Q2 over all relationships, then Q1, repeated until
+     * nothing is added), so the resulting selection and the guard behaviour are unchanged; the repeated queries are
+     * gone. A cursor only moves when its relationship is actually followed, so a direction switched on later (Optim
+     * DEFER) still expands every key.</p>
+     */
+    private final class Closure {
+        private final Connection c;
+        private final String schema;
+        private final Catalog cat;
+        private final SubsetPlan plan;
+        private final List<FkEdge> edges;
+        private final int[] q2Cursor;
+        private final int[] q1Cursor;
+        private final Map<String, ArrayList<String>> order = new HashMap<>();
+
+        Closure(Connection c, String schema, Catalog cat, SubsetPlan plan, List<FkEdge> edges) {
+            this.c = c;
+            this.schema = schema;
+            this.cat = cat;
+            this.plan = plan;
+            this.edges = edges;
+            this.q2Cursor = new int[edges.size()];
+            this.q1Cursor = new int[edges.size()];
+        }
+
+        private ArrayList<String> order(String table) {
+            TableSlice slice = plan.slices.get(table);
+            if (slice == null) return null;
+            return order.computeIfAbsent(table, t -> new ArrayList<>(slice.pkValues()));
+        }
+
+        /** Forget cursors and key order, for example after seeding removed keys; every key becomes new. */
+        void resetOrder() {
+            order.clear();
+            java.util.Arrays.fill(q2Cursor, 0);
+            java.util.Arrays.fill(q1Cursor, 0);
+        }
+
+        /** Treat every key currently selected as already expanded along every relationship. */
+        void markAllProcessed() {
+            for (int i = 0; i < edges.size(); i++) {
+                ArrayList<String> parents = order(edges.get(i).parentTable());
+                ArrayList<String> children = order(edges.get(i).childTable());
+                q2Cursor[i] = parents == null ? 0 : parents.size();
+                q1Cursor[i] = children == null ? 0 : children.size();
+            }
+        }
+
+        /** Add keys to a table's selection, keeping insertion order; true when anything was new. */
+        boolean add(String table, String pk, Collection<String> keys) {
+            TableSlice existing = plan.slices.get(table);
+            if (existing == null) {
+                existing = TableSlice.keyed(table, pk, new LinkedHashSet<>());
+                plan.slices.put(table, existing);
+            }
+            ArrayList<String> list = order(table);
+            boolean changed = false;
+            for (String key : keys) {
+                if (existing.pkValues().add(key)) {
+                    list.add(key);
+                    changed = true;
+                }
+            }
+            enforceKeyBudget(plan);
+            return changed;
+        }
+
+        /** @return true when the guard stopped the traversal while it was still adding keys */
+        boolean run(EdgeRule q2Allowed, EdgeRule childEligible, EdgeRule q1Allowed, EdgeRule parentEligible,
+                    int guardLimit, java.util.function.Function<String, String> childNoKeyWarning,
+                    java.util.function.Function<String, String> parentNoKeyWarning) throws SQLException {
+            boolean changed = true;
+            int guard = 0;
+            while (changed && guard++ < guardLimit) {
+                changed = false;
+
+                // Q2: expand children of newly selected parent keys
+                for (int i = 0; i < edges.size(); i++) {
+                    FkEdge e = edges.get(i);
+                    TableSlice parent = plan.slices.get(e.parentTable());
+                    if (parent == null) continue;
+                    ArrayList<String> parents = order(e.parentTable());
+                    int from = q2Cursor[i];
+                    int to = parents.size();
+                    if (from >= to) continue;
+                    if (!q2Allowed.test(e) || !childEligible.test(e)) continue;
+                    Optional<String> childPk = cat.pk(e.childTable());
+                    if (childPk.isEmpty()) {
+                        warnOnce(plan, childNoKeyWarning.apply(e.childTable()));
+                        continue;
+                    }
+                    q2Cursor[i] = to;
+                    Set<String> front = new LinkedHashSet<>(parents.subList(from, to));
+                    Set<String> parentValues = front;
+                    if (!e.parentColumn().equalsIgnoreCase(parent.pkColumn())) {
+                        parentValues = selectColumnIn(c, cat, schema, e.parentTable(), e.parentColumn(), parent.pkColumn(), front);
+                    }
+                    LinkedHashSet<String> childKeys = selectKeysIn(c, cat, schema, e.childTable(), childPk.get(), e.childColumn(), parentValues);
+                    changed |= add(e.childTable(), childPk.get(), childKeys);
+                }
+
+                // Q1: pull parents of newly selected child keys
+                for (int i = 0; i < edges.size(); i++) {
+                    FkEdge e = edges.get(i);
+                    TableSlice child = plan.slices.get(e.childTable());
+                    if (child == null) continue;
+                    ArrayList<String> children = order(e.childTable());
+                    int from = q1Cursor[i];
+                    int to = children.size();
+                    if (from >= to) continue;
+                    if (!q1Allowed.test(e) || !parentEligible.test(e)) continue;
+                    Optional<String> parentPk = cat.pk(e.parentTable());
+                    if (parentPk.isEmpty()) {
+                        warnOnce(plan, parentNoKeyWarning.apply(e.parentTable()));
+                        continue;
+                    }
+                    q1Cursor[i] = to;
+                    Set<String> front = new LinkedHashSet<>(children.subList(from, to));
+                    LinkedHashSet<String> fkValues = selectColumnIn(c, cat, schema, e.childTable(), e.childColumn(), child.pkColumn(), front);
+                    LinkedHashSet<String> parentKeys = e.parentColumn().equalsIgnoreCase(parentPk.get())
+                            ? fkValues
+                            : selectKeysIn(c, cat, schema, e.parentTable(), parentPk.get(), e.parentColumn(), fkValues);
+                    changed |= add(e.parentTable(), parentPk.get(), parentKeys);
+                }
+            }
+            return changed;
+        }
+    }
+
+    // ------------------------------------------------------------------ catalog cache
+
+    /** Declared type of a key column. */
+    record KeyColumn(int sqlType, String typeName) {}
+
+    /** Catalog facts for one data source + schema, shared by planning calls until it expires. */
+    private static final class CatalogCache {
+        final long expiresAt;
+        final Map<String, Optional<String>> primaryKeys = new ConcurrentHashMap<>();
+        final Map<String, Map<String, KeyColumn>> columns = new ConcurrentHashMap<>();
+        final Map<String, List<String[]>> importedKeys = new ConcurrentHashMap<>();
+        volatile List<FkEdge> schemaEdges;
+
+        CatalogCache(long expiresAt) {
+            this.expiresAt = expiresAt;
+        }
+    }
+
+    private Catalog catalog(Connection c, DataSourceEntity ds, String schema) {
+        long now = System.currentTimeMillis();
+        if (CATALOG_TTL_MILLIS <= 0 || ds == null) return new Catalog(c, schema, new CatalogCache(now));
+        String key = ds.getId() + "|" + ds.getJdbcUrl() + "|" + String.valueOf(schema).toLowerCase(Locale.ROOT);
+        CatalogCache cache = catalogs.compute(key, (k, existing) ->
+                existing == null || existing.expiresAt < now ? new CatalogCache(now + CATALOG_TTL_MILLIS) : existing);
+        return new Catalog(c, schema, cache);
+    }
+
+    /**
+     * Drop cached catalog facts for a data source, for example after its schema changed. Entries also expire on
+     * their own after {@code FORGETDM_SUBSET_CATALOG_CACHE_SECONDS} (default 120; 0 disables sharing between calls).
+     */
+    public void invalidateCatalog(Long dataSourceId) {
+        if (dataSourceId == null) {
+            catalogs.clear();
+            return;
+        }
+        String prefix = dataSourceId + "|";
+        catalogs.keySet().removeIf(k -> k.startsWith(prefix));
+    }
+
+    /** Keys above this count are joined through a session temp table instead of IN-lists (0 = never). */
+    public void setKeyTableThreshold(int threshold) {
+        this.keyTableThreshold = Math.max(0, threshold);
+    }
+
+    /** Primary keys, key-column types and foreign keys, read once per table and reused. */
+    private final class Catalog {
+        private final Connection c;
+        private final String schema;
+        private final CatalogCache cache;
+
+        Catalog(Connection c, String schema, CatalogCache cache) {
+            this.c = c;
+            this.schema = schema;
+            this.cache = cache;
+        }
+
+        Optional<String> pk(String table) throws SQLException {
+            String key = metadataIdentifier(c, table);
+            Optional<String> found = cache.primaryKeys.get(key);
+            if (found == null) {
+                found = primaryKeyOptional(c, schema, table);
+                cache.primaryKeys.put(key, found);
+            }
+            return found;
+        }
+
+        /** Declared type of one column; all columns of a table are read in one catalog call and cached. */
+        KeyColumn column(String table, String column) {
+            String metadataTable;
+            String metadataColumn;
+            try {
+                metadataTable = metadataIdentifier(c, table);
+                metadataColumn = metadataIdentifier(c, column);
+            } catch (SQLException e) {
+                return null;
+            }
+            Map<String, KeyColumn> columns = cache.columns.get(metadataTable);
+            if (columns == null) {
+                columns = new HashMap<>();
+                try (ResultSet rs = c.getMetaData().getColumns(null, schema, metadataTable, "%")) {
+                    while (rs.next()) {
+                        columns.put(rs.getString("COLUMN_NAME").toLowerCase(Locale.ROOT),
+                                new KeyColumn(rs.getInt("DATA_TYPE"), rs.getString("TYPE_NAME")));
+                    }
+                } catch (SQLException ignored) {
+                    // Fall back to the value-shape heuristic when binding.
+                }
+                cache.columns.put(metadataTable, Map.copyOf(columns));
+            }
+            return columns.get(metadataColumn.toLowerCase(Locale.ROOT));
+        }
+
+        private List<String[]> imported(String metadataTable) throws SQLException {
+            List<String[]> rows = cache.importedKeys.get(metadataTable);
+            if (rows == null) {
+                rows = new ArrayList<>();
+                try (ResultSet rs = c.getMetaData().getImportedKeys(null, schema, metadataTable)) {
+                    while (rs.next()) {
+                        rows.add(new String[]{rs.getString("FKTABLE_NAME"), rs.getString("FKCOLUMN_NAME"),
+                                rs.getString("PKTABLE_NAME"), rs.getString("PKCOLUMN_NAME")});
+                    }
+                }
+                cache.importedKeys.put(metadataTable, List.copyOf(rows));
+            }
+            return rows;
+        }
+
+        /** Same result as {@link #fkGraph(Connection, String, Collection)}, from cached catalog reads. */
+        List<FkEdge> scopedGraph(Collection<String> scopeTables) throws SQLException {
+            if (scopeTables == null || scopeTables.isEmpty()) return schemaGraph();
+            List<FkEdge> edges = new ArrayList<>();
+            Set<String> scopeLower = new LinkedHashSet<>();
+            Map<String, String> requestedNames = new LinkedHashMap<>();
+            List<String> tables = new ArrayList<>();
+            for (String table : scopeTables) {
+                if (table == null || table.isBlank()) continue;
+                String lower = table.toLowerCase(Locale.ROOT);
+                if (scopeLower.add(lower)) {
+                    requestedNames.put(lower, table);
+                    tables.add(metadataIdentifier(c, table));
+                }
+            }
+            for (String t : tables) {
+                for (String[] row : imported(t)) {
+                    String childTable = row[0];
+                    String parentTable = row[2];
+                    if (!scopeLower.contains(childTable.toLowerCase(Locale.ROOT)) ||
+                            !scopeLower.contains(parentTable.toLowerCase(Locale.ROOT))) {
+                        continue;
+                    }
+                    edges.add(new FkEdge(requestedNames.get(childTable.toLowerCase(Locale.ROOT)), row[1],
+                            requestedNames.get(parentTable.toLowerCase(Locale.ROOT)), row[3]));
+                }
+            }
+            return edges;
+        }
+
+        /** Same result as {@link #fkGraph(Connection, String)}, read once per cache lifetime. */
+        List<FkEdge> schemaGraph() throws SQLException {
+            List<FkEdge> edges = cache.schemaEdges;
+            if (edges == null) {
+                edges = List.copyOf(fkGraph(c, schema));
+                cache.schemaEdges = edges;
+            }
+            return new ArrayList<>(edges);
+        }
+    }
+
+    private LinkedHashSet<String> selectKeysIn(Connection c, Catalog cat, String schema, String table, String selectCol,
+                                               String inCol, Set<String> values) throws SQLException {
+        if (values == null || values.isEmpty()) return new LinkedHashSet<>();
+        return inQuery(c, cat, schema, table, inCol,
+                "SELECT " + q(c, selectCol) + " FROM " + q(c, schema, table) + " WHERE " + q(c, inCol), values);
+    }
+
+    private LinkedHashSet<String> selectColumnIn(Connection c, Catalog cat, String schema, String table, String selectCol,
+                                                 String inCol, Set<String> values) throws SQLException {
+        if (values == null || values.isEmpty()) return new LinkedHashSet<>();
+        return inQuery(c, cat, schema, table, inCol,
+                "SELECT DISTINCT " + q(c, selectCol) + " FROM " + q(c, schema, table) + " WHERE " + q(c, inCol), values);
+    }
+
+    /**
+     * Run {@code prefix IN (...)} for a key set: one query joined to a session temp table above the threshold,
+     * bound IN-lists otherwise (and whenever the temp table cannot be created).
+     */
+    private LinkedHashSet<String> inQuery(Connection c, Catalog cat, String schema, String table, String inCol,
+                                          String prefix, Set<String> values) throws SQLException {
+        KeyColumn type = cat.column(table, inCol);
+        if (type != null && KeyTempTable.worthIt(values.size(), keyTableThreshold)) {
+            KeyTempTable keys = KeyTempTable.open(c, q(c, schema, table), q(c, inCol),
+                    new io.forgetdm.core.JdbcKeyBinder.KeyType(type.sqlType(), type.typeName()), values);
+            if (keys != null) {
+                try (keys; Statement st = c.createStatement();
+                     ResultSet rs = st.executeQuery(prefix + " IN " + keys.inSubquery())) {
+                    LinkedHashSet<String> out = new LinkedHashSet<>();
+                    while (rs.next()) { String v = rs.getString(1); if (v != null) out.add(v); }
+                    return out;
+                } catch (SQLException joinFailed) {
+                    // Fall through to bound IN-lists.
+                }
+            }
+        }
+        return chunkedIn(c, prefix, values, type == null ? null : type.sqlType());
     }
 
     private int countRows(Connection c, String table, String filter, int max) throws SQLException {

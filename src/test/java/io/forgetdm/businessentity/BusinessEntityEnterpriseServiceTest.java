@@ -1168,6 +1168,140 @@ class BusinessEntityEnterpriseServiceTest {
                 """);
     }
 
+    private void configureLinkedCoreAndCards(String relationshipsJson) {
+        entity.setStatus("PUBLISHED");
+        entity.setCurrentVersionNo(4);
+        entity.setPublishedVersionNo(4);
+        entity.setArchitectureJson("""
+                {
+                  "planMode":"MASK",
+                  "root":{"sliceId":"core","table":"customers","column":"customer_id"},
+                  "applications":[
+                    {"id":"core","tables":["customers"]},
+                    {"id":"cards","tables":["cardholders"]}
+                  ],
+                  "relationships":%s,
+                  "tablePlans":[],
+                  "fieldRules":[]
+                }
+                """.formatted(relationshipsJson));
+        BusinessEntityMemberEntity core = member(11L, 101L, "customers", "customer_id", "customer");
+        core.setApplicationId("core");
+        core.setSystemName("Core Banking");
+        core.setDatasetId(201L);
+        BusinessEntityMemberEntity cards = member(12L, 103L, "cardholders", "cardholder_id", "cardholder");
+        cards.setApplicationId("cards");
+        cards.setSystemName("Card Platform");
+        cards.setDatasetId(202L);
+        when(entities.getDetail(1L)).thenReturn(new BusinessEntityService.BusinessEntityDetail(entity,
+                List.of(core, cards), null, Map.of(101L, "core-pg", 103L, "cards-oracle")));
+        when(dataSources.findAllById(any())).thenReturn(List.of(source(101L, "POSTGRES"), source(103L, "ORACLE")));
+        when(datasets.findById(202L)).thenReturn(Optional.of(dataset(202L, 103L, 104L, "Cards Scope")));
+        when(dataSources.findById(104L)).thenReturn(Optional.of(source(104L, "ORACLE")));
+        AtomicLong ids = new AtomicLong(900L);
+        when(provisioning.submit(any(ProvisionJobEntity.class))).thenAnswer(inv -> {
+            ProvisionJobEntity job = inv.getArgument(0);
+            ReflectionTestUtils.setField(job, "id", ids.getAndIncrement());
+            job.setStatus("PENDING");
+            job.setApprovalStatus("NOT_REQUIRED");
+            return job;
+        });
+    }
+
+    /** Planner stand-in: the root selects customers 1 and 2; cards selects whatever the linked keys point at. */
+    private static final class FixedPlanner implements CrossApplicationKeyCoordinator.ApplicationPlanner {
+        @Override
+        public io.forgetdm.subset.SubsetService.SubsetPlan plan(Long datasetId, JsonNode spec,
+                                                                List<io.forgetdm.subset.SubsetService.SeedKeys> seeds) {
+            var plan = new io.forgetdm.subset.SubsetService.SubsetPlan();
+            if (seeds.isEmpty()) {
+                plan.driverTable = "customers";
+                plan.slices.put("customers", io.forgetdm.subset.SubsetService.TableSlice.keyed(
+                        "customers", "customer_id", new java.util.LinkedHashSet<>(List.of("1", "2"))));
+            } else {
+                plan.driverTable = seeds.get(0).table();
+                plan.slices.put(seeds.get(0).table(), io.forgetdm.subset.SubsetService.TableSlice.keyed(
+                        seeds.get(0).table(), seeds.get(0).column(), new java.util.LinkedHashSet<>(seeds.get(0).values())));
+            }
+            plan.slices.values().forEach(s -> plan.rowCounts.put(s.table(), s.pkValues().size()));
+            plan.totalRows = plan.rowCounts.values().stream().mapToLong(Integer::longValue).sum();
+            plan.loadOrder = List.copyOf(plan.slices.keySet());
+            return plan;
+        }
+
+        @Override
+        public io.forgetdm.subset.SubsetService.SubsetPlan extend(Long datasetId, JsonNode spec,
+                                                                  io.forgetdm.subset.SubsetService.SubsetPlan base,
+                                                                  List<io.forgetdm.subset.SubsetService.SeedKeys> newSeeds) {
+            var plan = io.forgetdm.subset.SubsetService.copyOf(base);
+            for (var seed : newSeeds) {
+                plan.slices.computeIfAbsent(seed.table(), t -> io.forgetdm.subset.SubsetService.TableSlice.keyed(
+                        t, seed.column(), new java.util.LinkedHashSet<>())).pkValues().addAll(seed.values());
+            }
+            plan.rowCounts.clear();
+            plan.slices.values().forEach(s -> plan.rowCounts.put(s.table(), s.pkValues().size()));
+            plan.totalRows = plan.rowCounts.values().stream().mapToLong(Integer::longValue).sum();
+            return plan;
+        }
+
+        @Override
+        public Set<String> columnValues(Long datasetId, JsonNode spec, io.forgetdm.subset.SubsetService.SubsetPlan plan,
+                                        String table, String column) {
+            var slice = plan.slices.get(table);
+            return slice == null ? Set.of() : Set.copyOf(slice.pkValues());
+        }
+    }
+
+    @Test
+    void linkedApplicationsLaunchFromOneFrozenRootSelection() {
+        approveRun();
+        configureLinkedCoreAndCards("""
+                [{"id":"customer-cardholder","enabled":true,"preference":"AUTO","kind":"PARENT_CHILD",
+                  "source":"ENTITY_ARCHITECTURE","q1":true,"q2":true,
+                  "parentSliceId":"core","parentTable":"customers","parentColumn":"customer_id",
+                  "childSliceId":"cards","childTable":"cardholders","childColumn":"core_customer_id"}]
+                """);
+        ReflectionTestUtils.setField(service, "keyCoordinator", new CrossApplicationKeyCoordinator(
+                new FixedPlanner(), new io.forgetdm.provision.CoordinatedKeyManifestRegistry(), null, "test-secret"));
+
+        Map<String, Object> plan = service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest("Linked release",
+                        "SUBSET_MASK", "PROD", "UAT", "APPROVED_RUN_READY", null, null, null));
+        assertTrue(String.valueOf(plan.get("validationJson")).contains("CROSS_APPLICATION_KEYS"));
+        Map<String, Object> launch = service.launchExecutionPlan(((Number) plan.get("id")).longValue(),
+                new BusinessEntityEnterpriseService.LaunchRequest(null, null, null, "seed1",
+                        "REPLACE", "DELETE", 2, null, 99L, "SINGLE", null, null));
+
+        assertEquals("KEYS", ((Map<?, ?>) launch.get("keyCoordination")).get("mode"));
+        var captor = org.mockito.ArgumentCaptor.forClass(ProvisionJobEntity.class);
+        verify(provisioning, times(2)).submit(captor.capture());
+        String coreSpec = captor.getAllValues().get(0).getSpecJson();
+        String cardsSpec = captor.getAllValues().get(1).getSpecJson();
+        assertTrue(coreSpec.contains("\"coordinatedKeyManifest\""));
+        assertTrue(coreSpec.contains("\"role\":\"ROOT\""));
+        assertTrue(cardsSpec.contains("\"role\":\"LINKED\""));
+        assertTrue(cardsSpec.contains("\"maxDriverRows\":0"));
+        assertTrue(coreSpec.contains("customers.customer_id"));
+        assertTrue(cardsSpec.contains("cardholders.core_customer_id"));
+    }
+
+    @Test
+    void applicationsWithoutALinkAreNotLaunchedIndependently() {
+        approveRun();
+        configureLinkedCoreAndCards("[]");
+
+        Map<String, Object> plan = service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest("Unlinked release",
+                        "SUBSET_MASK", "PROD", "UAT", "APPROVED_RUN_READY", null, null, null));
+        ApiException refused = assertThrows(ApiException.class, () -> service.launchExecutionPlan(
+                ((Number) plan.get("id")).longValue(),
+                new BusinessEntityEnterpriseService.LaunchRequest(null, null, null, "seed1",
+                        "REPLACE", "DELETE", 2, null, 99L, "SINGLE", null, null)));
+
+        assertTrue(refused.getMessage().contains("no enabled relationship"));
+        verify(provisioning, never()).submit(any());
+    }
+
     private void approveRun() {
         Map<String, Object> gov = service.createGovernanceRequest(1L,
                 new BusinessEntityEnterpriseService.GovernanceRequestRequest("BUSINESS_ENTITY", 1L, "RUN", "checker1", "HIGH", null));
