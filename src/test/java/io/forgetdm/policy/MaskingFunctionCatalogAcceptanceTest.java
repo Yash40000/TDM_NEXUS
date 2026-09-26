@@ -57,7 +57,8 @@ class MaskingFunctionCatalogAcceptanceTest {
                 MaskFunction.FIXED,
                 MaskFunction.NULLIFY,
                 MaskFunction.SEQUENCE,
-                MaskFunction.SCRIPT);
+                MaskFunction.SCRIPT,
+                MaskFunction.DERIVED);
         EnumSet<MaskFunction> lookupReserved = EnumSet.of(
                 MaskFunction.DIRECT_LOOKUP,
                 MaskFunction.HASH_LOOKUP);
@@ -88,6 +89,8 @@ class MaskingFunctionCatalogAcceptanceTest {
                 "CUS-", null, referenceContext()));
         assertEquals("", engine.mask(MaskFunction.SCRIPT, "mask002.script", "",
                 "mask001-script", "reference", referenceContext()));
+        assertEquals("Maria LOPEZ", engine.mask(MaskFunction.DERIVED, "mask002.derived", null,
+                "${first_name} ${last_name | upper}", null, referenceContext()));
 
         String direct = "<NULL>=>NULL_ROW|<EMPTY>=>EMPTY_ROW|<SPACES>=>SPACE_ROW|A=>ALPHA";
         assertEquals("NULL_ROW", engine.mask(MaskFunction.DIRECT_LOOKUP, "mask002.direct", null,
@@ -152,6 +155,7 @@ class MaskingFunctionCatalogAcceptanceTest {
         add(cases, MaskFunction.SSN_SPLIT, "123", "ssn_area", "ssn_area,ssn_group,ssn_serial");
         add(cases, MaskFunction.DATE_SPLIT, "12", "dob_day", "dd=dob_day,mm=dob_month,yyyy=dob_year");
         add(cases, MaskFunction.AGE, "2026-01-31", "+1y -2m +3d", "yyyy-MM-dd");
+        add(cases, MaskFunction.DERIVED, "Jane Doe", "${first_name} ${last_name | upper}", null);
         add(cases, MaskFunction.SCRIPT, "Jane1234", "mask001-script", "reference");
         add(cases, MaskFunction.SWIFT_MT, swiftMt(), null, null);
         return cases;
@@ -212,6 +216,7 @@ class MaskingFunctionCatalogAcceptanceTest {
         invalidRule(cases, MaskFunction.SSN_SPLIT, "ssn_area", "ssn_area,ssn_group");
         invalidRule(cases, MaskFunction.DATE_SPLIT, "dob_day", "dd=dob_day,mm=dob_month");
         cases.put(MaskFunction.AGE, () -> engine.mask(MaskFunction.AGE, "x", "2026-01-31", "tomorrow", null, referenceContext()));
+        invalidRule(cases, MaskFunction.DERIVED, "${first_name | shout}", null);
         invalidRule(cases, MaskFunction.SCRIPT, null, null);
         return cases;
     }
@@ -246,6 +251,8 @@ class MaskingFunctionCatalogAcceptanceTest {
         context.row.put("dob_day", "12");
         context.row.put("dob_month", "04");
         context.row.put("dob_year", "1987");
+        context.masked.put("first_name", "Maria");
+        context.masked.put("last_name", "Lopez");
         return context;
     }
 

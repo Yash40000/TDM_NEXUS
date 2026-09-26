@@ -23,6 +23,7 @@ import {
   formatDate,
   numberOrNull,
   ruleSignature,
+  siblingColumns,
   safeInputValue,
   technicalInputProps
 } from './utils';
@@ -516,8 +517,8 @@ export function MaskingPoliciesPage({ embedded = false }: { embedded?: boolean }
                     </div>
                   ) : (
                     <SimpleGrid cols={{ base: 1, md: 2 }} spacing="sm" mt="sm">
-                      <ParamControl functionName={effectiveRuleFunction} index={1} value={ruleDraft.param1} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} onChange={(value) => setRuleDraft({ ...ruleDraft, param1: value })} />
-                      <ParamControl functionName={effectiveRuleFunction} index={2} value={ruleDraft.param2} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} onChange={(value) => setRuleDraft({ ...ruleDraft, param2: value })} />
+                      <ParamControl functionName={effectiveRuleFunction} index={1} value={ruleDraft.param1} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} columns={siblingColumns(rules, ruleDraft.tableName, ruleDraft.columnName)} onChange={(value) => setRuleDraft({ ...ruleDraft, param1: value })} />
+                      <ParamControl functionName={effectiveRuleFunction} index={2} value={ruleDraft.param2} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} columns={siblingColumns(rules, ruleDraft.tableName, ruleDraft.columnName)} onChange={(value) => setRuleDraft({ ...ruleDraft, param2: value })} />
                     </SimpleGrid>
                   )}
                   <Group justify="flex-end" mt="sm">
@@ -573,7 +574,7 @@ export function MaskingPoliciesPage({ embedded = false }: { embedded?: boolean }
                                 ) : isLookupOptionsFunction(rule.function) ? (
                                   <Text size="xs" c="dimmed">Configured below</Text>
                                 ) : canManage ? (
-                                  <ParamControl functionName={rule.function} index={1} value={rule.param1 || ''} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} onChange={(value) => void patchRule(rule, { param1: value || null })} />
+                                  <ParamControl functionName={rule.function} index={1} value={rule.param1 || ''} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} columns={siblingColumns(rules, rule.tableName, rule.columnName)} onChange={(value) => void patchRule(rule, { param1: value || null })} />
                                 ) : (
                                   <TextInput size="xs" label="Param 1" value={rule.param1 || ''} readOnly {...technicalInputProps} />
                                 )}
@@ -584,7 +585,7 @@ export function MaskingPoliciesPage({ embedded = false }: { embedded?: boolean }
                                 ) : isLookupOptionsFunction(rule.function) ? (
                                   <Text size="xs" c="dimmed">Optim-style source/hash/options</Text>
                                 ) : canManage ? (
-                                  <ParamControl functionName={rule.function} index={2} value={rule.param2 || ''} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} onChange={(value) => void patchRule(rule, { param2: value || null })} />
+                                  <ParamControl functionName={rule.function} index={2} value={rule.param2 || ''} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} columns={siblingColumns(rules, rule.tableName, rule.columnName)} onChange={(value) => void patchRule(rule, { param2: value || null })} />
                                 ) : (
                                   <TextInput size="xs" label="Param 2" value={rule.param2 || ''} readOnly {...technicalInputProps} />
                                 )}

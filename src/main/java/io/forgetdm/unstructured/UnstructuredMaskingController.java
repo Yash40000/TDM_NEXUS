@@ -15,9 +15,12 @@ import java.util.Map;
 @RequestMapping("/api/unstructured")
 public class UnstructuredMaskingController {
     private final UnstructuredMaskingService service;
+    private final FileColumnDiscoveryService fileDiscovery;
     private final AuditService audit;
-    public UnstructuredMaskingController(UnstructuredMaskingService service, AuditService audit) {
+    public UnstructuredMaskingController(UnstructuredMaskingService service, FileColumnDiscoveryService fileDiscovery,
+                                         AuditService audit) {
         this.service = service;
+        this.fileDiscovery = fileDiscovery;
         this.audit = audit;
     }
 
@@ -30,6 +33,18 @@ public class UnstructuredMaskingController {
     public record PreviewRequest(Long profileId, String text, String seed) {}
     @PostMapping("/preview") public Map<String, Object> preview(@RequestBody PreviewRequest request) {
         return service.preview(request.profileId(), request.text(), request.seed());
+    }
+
+    /** Classify a CSV/TSV/Excel file's columns like table discovery; the file is sampled, not stored. */
+    @PostMapping(value = "/scan", consumes = "multipart/form-data")
+    public FileColumnDiscoveryService.ScanResult scan(@RequestPart("file") MultipartFile file) {
+        return fileDiscovery.scan(file);
+    }
+
+    /** Save approved columns and their masking functions as an active, column-exact masking profile. */
+    @PostMapping("/scan/profile")
+    public UnstructuredProfileEntity saveApprovedColumns(@RequestBody FileColumnDiscoveryService.ApprovalRequest request) {
+        return fileDiscovery.saveApproved(request);
     }
 
     @PostMapping(value = "/jobs", consumes = "multipart/form-data")

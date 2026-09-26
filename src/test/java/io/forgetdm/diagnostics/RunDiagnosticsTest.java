@@ -52,6 +52,30 @@ class RunDiagnosticsTest {
         assertTrue(as(admin,()->logs.events(id(),0,null,null)).toString().contains("42883"));
         assertThrows(ApiException.class,()->as(owner,()->logs.configure(id(),"TRACE",15)));
     }
+    @Test void engineRunEventsArePagedWithContextButWithoutDeveloperDetail() {
+        assertEquals(false, logs.nativeRunEvents("GENERATION","job-9",0,50).get("recorded"));
+        logs.emit("GENERATION","job-9",2L,"TRANSACTION_COMMITTED","INFO","RUNNING",Map.of("table","customer","rowsCommitted",500L,"commit",1),null);
+        logs.emit("GENERATION","job-9",2L,"TRANSACTION_ROLLED_BACK","WARN","RUNNING",Map.of("table","customer","rowsRolledBack",20L,"outcome","ROLLED_BACK_ON_CLOSE"),
+                new SQLException("duplicate key value 'jane@example.com'", "23505", 1));
+        logs.emit("PROVISION","job-9",2L,"RUN_STARTED","INFO","RUNNING",Map.of(),null);   // same id, other engine
+        Map<String, Object> first = logs.nativeRunEvents("GENERATION","job-9",0,1);   // no AccessContext needed: the engine checked the run
+        assertEquals(true, first.get("recorded"));
+        assertEquals(true, first.get("hasMore"));
+        List<?> page = (List<?>) first.get("events");
+        assertEquals(1, page.size());
+        Map<?, ?> commit = (Map<?, ?>) page.get(0);
+        assertEquals("TRANSACTION_COMMITTED", commit.get("type"));
+        assertEquals(500, ((Number) ((Map<?, ?>) commit.get("context")).get("rowsCommitted")).intValue());
+        Map<String, Object> second = logs.nativeRunEvents("GENERATION","job-9",((Number) first.get("nextAfter")).longValue(),50);
+        List<?> rest = (List<?>) second.get("events");
+        assertEquals(1, rest.size());
+        assertEquals(false, second.get("hasMore"));
+        String text = second.toString();
+        assertTrue(text.contains("ROLLED_BACK_ON_CLOSE"), text);
+        assertTrue(text.contains("errorReference"), text);
+        assertFalse(text.contains("jane@example.com"), text);
+        assertFalse(text.contains("frames") || text.contains("developer"), text);
+    }
     @Test void modulePermissionRequiredEvenForOwner() {
         emit("RUN_STARTED","INFO");
         var revoked = new AccessPrincipal(2L,"owner","Owner",Set.of(),Set.of("audit.read"));

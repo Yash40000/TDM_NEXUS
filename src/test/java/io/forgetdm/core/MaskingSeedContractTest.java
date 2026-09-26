@@ -28,7 +28,10 @@ class MaskingSeedContractTest {
             MaskFunction.NULLIFY,
             MaskFunction.SEQUENCE,
             MaskFunction.PASSTHROUGH,
-            MaskFunction.AGE);
+            MaskFunction.AGE,
+            MaskFunction.NUMERIC_BUCKET,
+            MaskFunction.DATE_GENERALIZE,
+            MaskFunction.DERIVED);
 
     @Test
     void sameSeedAndInputsAreByteIdenticalAcrossFreshInstancesAndRepeatedRuns() {
@@ -186,6 +189,8 @@ class MaskingSeedContractTest {
         add(cases, MaskFunction.REDACT_KEEP_LAST4, "99887766", null, null);
         add(cases, MaskFunction.NUMERIC_NOISE, "924.41", "ABS:500", "0:5000");
         add(cases, MaskFunction.MIN_MAX, "924.41", "10", "5000");
+        add(cases, MaskFunction.NUMERIC_BUCKET, "924.41", "10", null);
+        add(cases, MaskFunction.DATE_GENERALIZE, "2026-01-31", "MONTH", "yyyy-MM-dd");
         add(cases, MaskFunction.BANK_ACCOUNT, "0012-3456-7890", "KEEP_LAST4", null);
         add(cases, MaskFunction.IBAN, "GB82 WEST 1234 5698 7654 32", "PRESERVE_COUNTRY", "PRESERVE_FORMAT");
         add(cases, MaskFunction.SWIFT_BIC, "BOFAUS3NXXX", "PRESERVE_COUNTRY", null);
@@ -205,6 +210,7 @@ class MaskingSeedContractTest {
         add(cases, MaskFunction.SSN_SPLIT, "6789", "ssn_serial", "ssn_area,ssn_group,ssn_serial");
         add(cases, MaskFunction.DATE_SPLIT, "1987", "dob_year", "dd=dob_day,mm=dob_month,yyyy=dob_year");
         add(cases, MaskFunction.AGE, "2026-01-31", "+1y -2m +3d", "yyyy-MM-dd");
+        add(cases, MaskFunction.DERIVED, "Jane Doe", "${first_name} ${last_name | upper}", null);
         add(cases, MaskFunction.SCRIPT, "Jane1234", "mask003-script", "reference");
         add(cases, MaskFunction.SWIFT_MT, swiftMt(), null, null);
         return cases;

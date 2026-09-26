@@ -304,7 +304,10 @@ public class AccessControlFilter extends OncePerRequestFilter {
             return "synthetic.manage";
         }
         if (path.contains("/value-lists")) return read ? "synthetic.read" : "synthetic.manage";
-        if (read || path.endsWith("/preview") || path.endsWith("/generators") || path.endsWith("/plan-summary")) return "synthetic.read";
+        // Generated files leave the platform: downloading them is an export, not a read.
+        if (path.matches("/api/synthetic/jobs/[^/]+/download$")) return "synthetic.export";
+        if (read || path.endsWith("/preview") || path.endsWith("/generators") || path.endsWith("/plan-summary")
+                || path.endsWith("/consistency-check")) return "synthetic.read";
         if (path.endsWith("/profile")) return "synthetic.profile";
         if (path.matches(".*/jobs/[^/]+/cancel$")
                 || path.matches(".*/jobs/[^/]+/partitions/[^/]+/cancel$")) return "synthetic.cancel";
@@ -334,6 +337,9 @@ public class AccessControlFilter extends OncePerRequestFilter {
         if (read || path.endsWith("/preview")) return "unstructured.read";
         if (path.matches(".*/jobs/[^/]+/cancel$")) return "unstructured.cancel";
         if (path.equals("/api/unstructured/jobs")) return "unstructured.run";
+        // Column discovery samples an uploaded file for review, as a runner does before a masking run.
+        // Saving the approved columns creates a profile and stays with unstructured.manage.
+        if (path.equals("/api/unstructured/scan")) return "unstructured.run";
         return "unstructured.manage";
     }
 

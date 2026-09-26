@@ -89,6 +89,8 @@ import {
   unknownNameList
 } from '../utils';
 import { PlanSummaryCard } from './plan-summary-card';
+import { ConsistencyPanel } from './consistency-panel';
+import { findSpec, GeneratorSettingsButton, paramFields, type ParamContext } from './generator-params';
 
 type SyntheticDesignerProps = {
   dataSources: DataSource[];
@@ -1379,6 +1381,14 @@ function TableEditor({
   const [editingTableIndex, setEditingTableIndex] = useState<number | null>(null);
   const [editingTable, setEditingTable] = useState<SyntheticTable | null>(null);
   const browseColumn = browseTarget != null ? editingTable?.columns[browseTarget.columnIndex] : null;
+  // Other fields of this table and of the plan, for generators that read the row (COPY, TEMPLATE, LOOKUP ...).
+  const paramContext: ParamContext = {
+    columns: (editingTable?.columns || []).map((column) => ({ name: column.name, fkTable: column.fkTable, fkColumn: column.fkColumn })),
+    tables: draft.tables.map((table, index) => ({
+      name: index === editingTableIndex && editingTable ? editingTable.name : table.name,
+      columns: (index === editingTableIndex && editingTable ? editingTable.columns : table.columns).map((column) => column.name)
+    }))
+  };
   const cloneTable = (table: SyntheticTable): SyntheticTable => ({
     ...table,
     columns: table.columns.map((column) => ({ ...column }))
@@ -1534,16 +1544,27 @@ function TableEditor({
                 </Group>
               </SimpleGrid>
               <Group gap="xs" justify="space-between" wrap="wrap">
-                <Text size="xs" c="dimmed">FK-linked fields inherit parent keys. LITERAL uses Param 1 as its fixed value.</Text>
+                <Text size="xs" c="dimmed">FK-linked fields inherit parent keys. Click a field&apos;s settings to see what its generator accepts, with sample values.</Text>
                 <Badge variant="light">{editingTable.columns.length} field{editingTable.columns.length === 1 ? '' : 's'}</Badge>
               </Group>
+              <ConsistencyPanel
+                table={editingTable}
+                onApply={(fixes) => {
+                  for (const { column, fix } of fixes) {
+                    const index = editingTable.columns.findIndex((item) => item.name.trim().toLowerCase() === column.toLowerCase());
+                    if (index >= 0) updateEditingColumn(index, { generator: fix.generator, param1: fix.param1, param2: fix.param2 });
+                  }
+                  notifications.show({ color: 'green', title: fixes.length === 1 ? `${fixes[0].column} now follows the row` : `${fixes.length} fields now follow the row`, message: 'Save the table to keep the change.' });
+                }}
+              />
             </div>
             <div className="forge-grid-panel syn-table-editor-grid">
               <div className="syn-table-editor-scroll">
                 <table className="forge-table syn-column-table">
                   <thead>
                     <tr>
-                      <th>Column</th><th>Generator</th><th>Param 1 / literal</th><th>Param 2</th><th>SQL type</th><th>PK</th><th>FK table.column</th><th>Children min</th><th>Max</th><th />
+                      {/* Inline widths: the stylesheet's nth-child widths were written for separate Param 1 / Param 2 columns. */}
+                      <th style={{ width: '13%' }}>Column</th><th style={{ width: '15%' }}>Generator</th><th style={{ width: '19%' }}>Settings</th><th style={{ width: '9%' }}>SQL type</th><th style={{ width: '4%' }}>PK</th><th style={{ width: '14%' }}>FK table.column</th><th style={{ width: '10%' }}>Children min</th><th style={{ width: '10%' }}>Max</th><th style={{ width: '6%' }} />
                     </tr>
                   </thead>
                   <tbody>
@@ -1560,8 +1581,21 @@ function TableEditor({
                               </Tooltip>
                             </Group>
                           </td>
-                          <td><TextInput value={column.param1 || ''} placeholder={column.generator === 'LITERAL' ? 'literal value' : 'optional'} disabled={Boolean(column.fkTable)} onChange={(event) => updateEditingColumn(columnIndex, { param1: safeInputValue(event) })} /></td>
-                          <td><TextInput value={column.param2 || ''} placeholder="optional" disabled={Boolean(column.fkTable)} onChange={(event) => updateEditingColumn(columnIndex, { param2: safeInputValue(event) })} /></td>
+                          <td>
+                            {column.fkTable ? (
+                              <Text size="xs" c="dimmed" px={4}>Inherits {column.fkTable}.{column.fkColumn}</Text>
+                            ) : (
+                              <GeneratorSettingsButton
+                                generator={column.generator || 'ALPHANUMERIC'}
+                                spec={findSpec(generators, column.generator || 'ALPHANUMERIC')}
+                                param1={column.param1}
+                                param2={column.param2}
+                                title={column.name}
+                                context={{ ...paramContext, currentColumn: column.name }}
+                                onChange={(patch) => updateEditingColumn(columnIndex, patch)}
+                              />
+                            )}
+                          </td>
                           <td><TextInput value={column.sqlType || ''} onChange={(event) => updateEditingColumn(columnIndex, { sqlType: safeInputValue(event) })} /></td>
                           <td><Checkbox checked={Boolean(column.primaryKey)} onChange={(event) => updateEditingColumn(columnIndex, { primaryKey: safeInputChecked(event) })} /></td>
                           <td><TextInput value={fkValue} placeholder="customers.customer_id" onChange={(event) => { const value = safeInputValue(event); if (value.includes('.')) { const idx = value.indexOf('.'); updateEditingColumn(columnIndex, { fkTable: value.slice(0, idx), fkColumn: value.slice(idx + 1) }); } else { updateEditingColumn(columnIndex, { fkTable: null, fkColumn: null }); } }} /></td>
@@ -1593,7 +1627,13 @@ function TableEditor({
         current={browseColumn?.generator || ''}
         onClose={() => setBrowseTarget(null)}
         onSelect={(name) => {
-          if (browseTarget) updateEditingColumn(browseTarget.columnIndex, { generator: name });
+          // Settings belong to one generator; carrying them to another would silently mean something else.
+          if (browseTarget) {
+            const previous = editingTable?.columns[browseTarget.columnIndex]?.generator || '';
+            updateEditingColumn(browseTarget.columnIndex, previous.toUpperCase() === name.toUpperCase()
+              ? { generator: name }
+              : { generator: name, param1: '', param2: '' });
+          }
           setBrowseTarget(null);
         }}
       />
@@ -1607,6 +1647,7 @@ type BrowseItem = {
   description: string;
   param1: string;
   param2: string;
+  settings?: string[];
 };
 
 function buildBrowseItems(generators: GeneratorSpec[]): BrowseItem[] {
@@ -1624,7 +1665,8 @@ function buildBrowseItems(generators: GeneratorSpec[]): BrowseItem[] {
       category: spec.category || 'Other',
       description: spec.description || '',
       param1: spec.param1 || '',
-      param2: spec.param2 || ''
+      param2: spec.param2 || '',
+      settings: paramFields(spec).map((field) => field.label + (field.required ? ' (required)' : ''))
     });
   }
   return Array.from(byName.values()).sort(
@@ -1725,9 +1767,9 @@ function GeneratorBrowseModal({
                 </Group>
                 <div className="syn-generator-meta">
                   <span>
-                    {[item.param1 && `p1: ${item.param1}`, item.param2 && `p2: ${item.param2}`]
-                      .filter(Boolean)
-                      .join(' | ') || 'No params'}
+                    {item.settings?.length
+                      ? `Settings: ${item.settings.join(', ')}`
+                      : [item.param1, item.param2].filter(Boolean).join(' · ') || 'No settings'}
                   </span>
                 </div>
               </article>

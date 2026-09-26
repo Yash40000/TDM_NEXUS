@@ -23,6 +23,7 @@ import type {
   SyntheticAssetSummary,
   SyntheticAssetType
 } from '../types';
+import { findSpec, GeneratorParamFields, GeneratorSettingsButton, paramFields } from './generator-params';
 
 type AssetObject = Record<string, unknown>;
 
@@ -115,12 +116,21 @@ function GenerationRuleForm({
           disabled={disabled}
           data={generatorOptions(generators)}
           value={text(value.generator) || null}
-          onChange={(next) => update({ generator: next || '' })}
+          onChange={(next) => update(next === text(value.generator) ? { generator: next || '' } : { generator: next || '', param1: '', param2: '' })}
         />
         <TextInput label="Output SQL type" value={text(value.outputType)} disabled={disabled} onChange={(event) => update({ outputType: event.currentTarget.value })} placeholder="VARCHAR" />
-        <TextInput label="Parameter 1" value={text(value.param1)} disabled={disabled} onChange={(event) => update({ param1: event.currentTarget.value })} placeholder="Generator-specific value" />
-        <TextInput label="Parameter 2" value={text(value.param2)} disabled={disabled} onChange={(event) => update({ param2: event.currentTarget.value })} placeholder="Generator-specific value" />
       </SimpleGrid>
+      {text(value.generator) ? (
+        <div style={{ marginTop: 'var(--mantine-spacing-md)' }}>
+          <GeneratorParamFields
+            fields={paramFields(findSpec(generators, text(value.generator)))}
+            param1={text(value.param1)}
+            param2={text(value.param2)}
+            disabled={disabled}
+            onChange={(patch) => update(patch)}
+          />
+        </div>
+      ) : null}
       <Switch mt="md" label="Deterministic for the same seed" checked={value.deterministic !== false} disabled={disabled} onChange={(event) => update({ deterministic: event.currentTarget.checked })} />
     </section>
   );
@@ -266,7 +276,7 @@ function DataModelForm({
               </Tooltip>
             </header>
             <div className="synthetic-model-column-head">
-              <span>Field</span><span>SQL type</span><span>Generator or reusable rule</span><span>Parameters</span><span>Keys</span><span />
+              <span>Field</span><span>SQL type</span><span>Generator or reusable rule</span><span>Settings</span><span>Keys</span><span />
             </div>
             <Stack gap={6}>
               {columns.map((column, columnIndex) => {
@@ -295,7 +305,7 @@ function DataModelForm({
                         disabled={disabled || Boolean(ruleRef.assetId)}
                         data={generatorOptions(generators)}
                         value={text(column.generator) || null}
-                        onChange={(next) => updateColumn(columnIndex, { generator: next || '' })}
+                        onChange={(next) => updateColumn(columnIndex, next === text(column.generator) ? { generator: next || '' } : { generator: next || '', param1: '', param2: '' })}
                       />
                       <Select
                         aria-label="Reusable generation rule"
@@ -309,8 +319,24 @@ function DataModelForm({
                       />
                     </div>
                     <div className="synthetic-model-param-fields">
-                      <TextInput aria-label="Generator parameter 1" value={text(column.param1)} disabled={disabled || Boolean(ruleRef.assetId)} onChange={(event) => updateColumn(columnIndex, { param1: event.currentTarget.value })} placeholder="Param 1" />
-                      <TextInput aria-label="Generator parameter 2" value={text(column.param2)} disabled={disabled || Boolean(ruleRef.assetId)} onChange={(event) => updateColumn(columnIndex, { param2: event.currentTarget.value })} placeholder="Param 2" />
+                      {ruleRef.assetId ? (
+                        <Text size="xs" c="dimmed">Settings come from the reusable rule</Text>
+                      ) : (
+                        <GeneratorSettingsButton
+                          generator={text(column.generator) || 'ALPHANUMERIC'}
+                          spec={findSpec(generators, text(column.generator) || 'ALPHANUMERIC')}
+                          param1={text(column.param1)}
+                          param2={text(column.param2)}
+                          title={text(column.name)}
+                          disabled={disabled}
+                          context={{
+                            columns: columns.map((item) => ({ name: text(item.name), fkTable: text(item.fkTable) || null, fkColumn: text(item.fkColumn) || null })),
+                            currentColumn: text(column.name),
+                            tables: tables.map((item) => ({ name: text(item.name), columns: list(item.columns).map(object).map((field) => text(field.name)) }))
+                          }}
+                          onChange={(patch) => updateColumn(columnIndex, patch)}
+                        />
+                      )}
                     </div>
                     <div className="synthetic-model-key-fields">
                       <Checkbox label="PK" checked={flag(column.primaryKey)} disabled={disabled} onChange={(event) => updateColumn(columnIndex, { primaryKey: event.currentTarget.checked })} />

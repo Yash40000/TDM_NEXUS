@@ -128,7 +128,8 @@ public class SyntheticGenService {
         });
     }
 
-    private interface ProgressSink {
+    /** Package-private so load-path tests can drive a run with a job id. */
+    interface ProgressSink {
         void update(int percent, String stage, String message);
         default void updateRows(int percent, String stage, String message, String table,
                                 long tableRowsDone, long tableRowsTotal, long rowsDone, long rowsTotal) {
@@ -140,6 +141,45 @@ public class SyntheticGenService {
     }
 
     private static final ProgressSink NO_PROGRESS = (percent, stage, message) -> { };
+
+    /** Target transaction log for one load connection of a started job (disabled for previews and sync calls). */
+    private SyntheticTransactionJournal transactionJournal(String jobId, DataSourceEntity ds, String schema, Integer chunk) {
+        io.forgetdm.diagnostics.RunDiagnostics store = diagnostics;
+        if (store == null || jobId == null || jobId.isBlank()) return SyntheticTransactionJournal.DISABLED;
+        Long owner = syntheticJobOwner(jobId);
+        String target = (ds == null || ds.getName() == null ? "target" : ds.getName())
+                + (schema == null || schema.isBlank() ? "" : "." + schema.trim());
+        return new SyntheticTransactionJournal((type, severity, context, failure) ->
+                store.emit("GENERATION", jobId, owner, type, severity, "RUNNING", context, failure), target, chunk);
+    }
+
+    private Long syntheticJobOwner(String jobId) {
+        SyntheticJob job = syntheticJobs.get(jobId);
+        if (job != null) return job.ownerUserId;
+        try {
+            List<Long> owners = jdbc.query("SELECT owner_user_id FROM synthetic_generation_jobs WHERE id = ?",
+                    (rs, n) -> { long id = rs.getLong(1); return rs.wasNull() ? null : id; }, jobId);
+            return owners.isEmpty() ? null : owners.get(0);
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
+    /** Forwards progress and tells the transaction log how many rows each table has written. */
+    private static ProgressSink observing(ProgressSink delegate, SyntheticTransactionJournal journal) {
+        if (journal == null || !journal.enabled()) return delegate;
+        return new ProgressSink() {
+            @Override public void update(int percent, String stage, String message) { delegate.update(percent, stage, message); }
+            @Override public void updateRows(int percent, String stage, String message, String table,
+                                             long tableRowsDone, long tableRowsTotal, long rowsDone, long rowsTotal) {
+                journal.rowsWritten(table, tableRowsDone);
+                delegate.updateRows(percent, stage, message, table, tableRowsDone, tableRowsTotal, rowsDone, rowsTotal);
+            }
+            @Override public void checkCancelled() { delegate.checkCancelled(); }
+            @Override public void activeStatement(Statement statement) { delegate.activeStatement(statement); }
+            @Override public String jobId() { return delegate.jobId(); }
+        };
+    }
 
     private static final class SyntheticJob {
         final String id = UUID.randomUUID().toString();
@@ -575,6 +615,13 @@ public class SyntheticGenService {
         purgeStaleTargetLeases();
     }
 
+    /** Fields in a row that should agree but are generated independently, each with a suggested TEMPLATE. */
+    public Map<String, Object> consistencyCheck(GenPlan plan) {
+        List<Map<String, Object>> findings = SyntheticConsistencyChecks.check(plan == null ? List.of() : safe(plan.tables()))
+                .stream().map(SyntheticConsistencyChecks.Finding::toMap).toList();
+        return Map.of("findings", findings);
+    }
+
     public Map<String, Object> planSummary(GenPlan plan) {
         if (plan == null || plan.tables() == null || plan.tables().isEmpty())
             throw ApiException.bad("Add at least one table");
@@ -760,6 +807,8 @@ public class SyntheticGenService {
             // Distributed workers claim only partitions whose parent is visibly RUNNING in the shared DB.
             // The regular progress throttle would otherwise leave this row PENDING for the first 900 ms.
             persistSyntheticJob(job, true);
+            if (diagnostics != null) diagnostics.emit("GENERATION", job.id, job.ownerUserId, "RUN_STARTED", "INFO", "RUNNING",
+                    Map.of("plannedRows", job.plannedRows), null);
             audit.record(job.ownerUsername, "SYNTHETIC_JOB_STARTED", "GENERATE", "SYNTHETIC_JOB", job.id,
                     job.dataset, "SUCCESS", "Synthetic generation started",
                     toJson(Map.of("receiver", job.receiver, "plannedRows", job.plannedRows,
@@ -1381,7 +1430,7 @@ public class SyntheticGenService {
         return Map.of("ok", true, "id", id, "kind", kind);
     }
 
-    private Map<String, Object> generate(GenPlan plan, ProgressSink progress) {
+    Map<String, Object> generate(GenPlan plan, ProgressSink progress) {
         if (plan.tables() == null || plan.tables().isEmpty()) throw ApiException.bad("Add at least one table");
         for (GenTable t : plan.tables())
             if (t.name() == null || t.name().isBlank()) throw ApiException.bad("Every table needs a name");
@@ -1451,7 +1500,8 @@ public class SyntheticGenService {
             data = new LinkedHashMap<>();
             summary = plannedSummary(ordered, 0L);
         } else {
-            data = generateData(ordered, seed, maxRows, referenced, existingFk, composite, uniqueCols, constraintRules, progress, 8, 48);
+            data = generateData(ordered, seed, maxRows, referenced, existingFk, composite, uniqueCols, constraintRules, progress, 8, 48,
+                    !"DB".equals(receiver));
             summary = generatedSummary(ordered, data);
         }
 
@@ -2093,6 +2143,11 @@ public class SyntheticGenService {
         if (job.lineageJson != null) out.put("lineage", fromJsonMap(job.lineageJson));
         if (job.constraintSnapshotJson != null) out.put("constraintSnapshot", fromJsonMap(job.constraintSnapshotJson));
         if (job.approvalSnapshotJson != null) out.put("approvalSnapshot", fromJsonMap(job.approvalSnapshotJson));
+        List<Map<String, Object>> outputFiles = outputFileSummary(job.result);
+        if (!outputFiles.isEmpty()) {
+            out.put("outputAvailable", true);
+            out.put("outputFiles", outputFiles);
+        }
         if (includeResult && job.result != null) out.put("result", job.result);
         List<Map<String, Object>> partitions = queryPartitionSnapshots(job.id);
         if (!partitions.isEmpty()) out.put("partitions", partitions);
@@ -2524,7 +2579,175 @@ public class SyntheticGenService {
         out.put("startedAt", instantString(rs.getTimestamp("started_at")));
         putIfNotBlank(out, "finishedAt", instantString(rs.getTimestamp("finished_at")));
         putIfNotBlank(out, "updatedAt", instantString(rs.getTimestamp("updated_at")));
-        if (includeResult && rs.getString("result_json") != null) out.put("result", fromJsonMap(rs.getString("result_json")));
+        String resultJson = rs.getString("result_json");
+        // File receivers keep their generated files with the run; the list only flags them (no content).
+        if (resultJson != null && FILE_RECEIVERS.contains(String.valueOf(out.get("receiver")).toUpperCase(Locale.ROOT))
+                && resultJson.contains("\"files\"")) out.put("outputAvailable", true);
+        if (includeResult && resultJson != null) out.put("result", fromJsonMap(resultJson));
+        return out;
+    }
+
+    private static final Set<String> FILE_RECEIVERS = Set.of("CSV", "JSON", "SQL");
+
+    /** Name and size of each generated file; never the content. */
+    static List<Map<String, Object>> outputFileSummary(Map<String, Object> result) {
+        if (result == null || !(result.get("files") instanceof List<?> files)) return List.of();
+        Map<String, Object> tableRows = new HashMap<>();
+        if (result.get("tables") instanceof List<?> tables) {
+            for (Object table : tables) {
+                if (table instanceof Map<?, ?> t && t.get("name") instanceof String name && t.get("rows") instanceof Number rows)
+                    tableRows.put(name.toLowerCase(Locale.ROOT), rows.longValue());
+            }
+        }
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Object file : files) {
+            if (!(file instanceof Map<?, ?> map) || !(map.get("name") instanceof String name)) continue;
+            Object content = map.get("content");
+            long bytes = content instanceof String text ? text.getBytes(StandardCharsets.UTF_8).length : 0;
+            LinkedHashMap<String, Object> entry = new LinkedHashMap<>();
+            entry.put("name", name);
+            entry.put("bytes", bytes);
+            int dot = name.lastIndexOf('.');
+            Object rows = tableRows.get((dot > 0 ? name.substring(0, dot) : name).toLowerCase(Locale.ROOT));
+            if (rows != null) entry.put("rows", rows);
+            out.add(entry);
+        }
+        return out;
+    }
+
+    /** Names, sizes and row counts of a run's generated files (no content), for the results card. */
+    public Map<String, Object> jobOutputFiles(String id) {
+        Map<String, Object> job;
+        SyntheticJob live = syntheticJobs.get(id);
+        if (live != null) {
+            ensureCanSee(live.ownerUserId, live.ownerUsername);
+            job = snapshot(live, true);
+        } else {
+            job = querySyntheticJob(id, true);
+        }
+        @SuppressWarnings("unchecked")
+        Map<String, Object> result = job.get("result") instanceof Map<?, ?> r ? (Map<String, Object>) r : null;
+        List<Map<String, Object>> files = outputFileSummary(result);
+        LinkedHashMap<String, Object> out = new LinkedHashMap<>();
+        out.put("receiver", job.get("receiver"));
+        out.put("status", job.get("status"));
+        out.put("available", !files.isEmpty());
+        out.put("files", files);
+        return out;
+    }
+
+    /** One generated file, or all of a run's files as a ZIP. */
+    public record JobOutput(String fileName, String contentType, byte[] bytes, int fileCount) { }
+
+    /**
+     * Generated CSV / JSON / SQL output of a finished run. Visibility follows the run itself; the route
+     * requires synthetic.export and every download is audited.
+     */
+    public JobOutput jobOutput(String id, String fileName) {
+        Map<String, Object> job;
+        SyntheticJob live = syntheticJobs.get(id);
+        if (live != null) {
+            ensureCanSee(live.ownerUserId, live.ownerUsername);
+            job = snapshot(live, true);
+        } else {
+            job = querySyntheticJob(id, true);
+        }
+        String receiver = String.valueOf(job.getOrDefault("receiver", "DB")).toUpperCase(Locale.ROOT);
+        if (!FILE_RECEIVERS.contains(receiver))
+            throw ApiException.bad("This run loaded a database target, so there are no files to download.");
+        if (!isTerminal(String.valueOf(job.get("status"))))
+            throw ApiException.conflict("Files are available when the run finishes.");
+        List<Map<String, Object>> files = new ArrayList<>();
+        if (job.get("result") instanceof Map<?, ?> result && result.get("files") instanceof List<?> list) {
+            for (Object item : list) {
+                if (item instanceof Map<?, ?> map && map.get("name") instanceof String name && map.get("content") instanceof String content) {
+                    files.add(Map.of("name", name, "content", content));
+                }
+            }
+        }
+        if (files.isEmpty()) throw ApiException.notFound("This run has no generated files"
+                + ("CANCELLED".equals(job.get("status")) ? " because it was cancelled." : "."));
+        String dataset = String.valueOf(job.getOrDefault("dataset", "synthetic"));
+        JobOutput output = packageOutput(receiver, dataset, files, fileName);
+        audit.record(requesterName(), "SYNTHETIC_OUTPUT_DOWNLOADED", "EXPORT", "SYNTHETIC_JOB", id, dataset, "SUCCESS",
+                "Generated synthetic files downloaded",
+                toJson(Map.of("receiver", receiver, "file", output.fileName(), "files", output.fileCount(), "bytes", output.bytes().length)));
+        return output;
+    }
+
+    /** One file as-is, or every file of the run in a ZIP (names made safe and unique). */
+    static JobOutput packageOutput(String receiver, String dataset, List<Map<String, Object>> files, String fileName) {
+        String kind = receiver == null ? "txt" : receiver.toLowerCase(Locale.ROOT);
+        List<Map<String, Object>> selected = files;
+        if (fileName != null && !fileName.isBlank()) {
+            selected = files.stream().filter(f -> fileName.equals(f.get("name"))).toList();
+            if (selected.isEmpty()) throw ApiException.notFound("File " + fileName + " is not part of this run.");
+        }
+        if (selected.isEmpty()) throw ApiException.notFound("This run has no generated files.");
+        if (selected.size() == 1) {
+            String name = safeDownloadName(String.valueOf(selected.get(0).get("name")), "synthetic." + kind);
+            return new JobOutput(name, outputContentType(name),
+                    String.valueOf(selected.get(0).get("content")).getBytes(StandardCharsets.UTF_8), 1);
+        }
+        java.io.ByteArrayOutputStream zipBytes = new java.io.ByteArrayOutputStream();
+        try (java.util.zip.ZipOutputStream zip = new java.util.zip.ZipOutputStream(zipBytes, StandardCharsets.UTF_8)) {
+            Set<String> used = new HashSet<>();
+            for (Map<String, Object> file : selected) {
+                String name = safeDownloadName(String.valueOf(file.get("name")), "table." + kind);
+                String unique = name;
+                for (int n = 2; !used.add(unique.toLowerCase(Locale.ROOT)); n++) {
+                    int dot = name.lastIndexOf('.');
+                    unique = dot > 0 ? name.substring(0, dot) + "-" + n + name.substring(dot) : name + "-" + n;
+                }
+                zip.putNextEntry(new java.util.zip.ZipEntry(unique));
+                zip.write(String.valueOf(file.get("content")).getBytes(StandardCharsets.UTF_8));
+                zip.closeEntry();
+            }
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException("Could not package the generated files", e);
+        }
+        return new JobOutput(safeDownloadName(dataset, "synthetic") + "-" + kind + ".zip",
+                "application/zip", zipBytes.toByteArray(), selected.size());
+    }
+
+    static String safeDownloadName(String name, String fallback) {
+        String cleaned = name == null ? "" : name.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").trim();
+        while (cleaned.startsWith(".")) cleaned = cleaned.substring(1);
+        return cleaned.isBlank() ? fallback : cleaned.substring(0, Math.min(cleaned.length(), 180));
+    }
+
+    private static String outputContentType(String name) {
+        String lower = name.toLowerCase(Locale.ROOT);
+        if (lower.endsWith(".csv")) return "text/csv;charset=UTF-8";
+        if (lower.endsWith(".json")) return "application/json;charset=UTF-8";
+        if (lower.endsWith(".sql")) return "application/sql;charset=UTF-8";
+        return "text/plain;charset=UTF-8";
+    }
+
+    /**
+     * Transaction log of one run for the synthetic page: phases, target connections, commits and
+     * rollbacks with row counts, target preparation statements (operation and table only) and the
+     * outcome. Visible to whoever can see the run; context never contains SQL, values or messages.
+     */
+    public Map<String, Object> jobTransactionLog(String id, long after) {
+        SyntheticJob live = syntheticJobs.get(id);
+        Map<String, Object> job;
+        if (live != null) {
+            ensureCanSee(live.ownerUserId, live.ownerUsername);
+            job = snapshot(live, false);
+        } else {
+            job = querySyntheticJob(id, false);
+        }
+        LinkedHashMap<String, Object> out = new LinkedHashMap<>();
+        if (diagnostics == null) {
+            out.put("recorded", false);
+            out.put("events", List.of());
+            out.put("hasMore", false);
+            out.put("nextAfter", after);
+        } else {
+            out.putAll(diagnostics.nativeRunEvents("GENERATION", id, after, 500));
+        }
+        out.put("jobStatus", job.get("status"));
         return out;
     }
 
@@ -3138,6 +3361,14 @@ public class SyntheticGenService {
             Set<String> referenced, Map<String, List<String>> existingFk, Map<String, List<CompositeFk>> composite,
             Map<String, Set<String>> uniqueCols, Map<String, List<SyntheticConstraintRules.Rule>> constraintRules,
             ProgressSink progress, int startPct, int endPct) {
+        return generateData(ordered, seed, maxRows, referenced, existingFk, composite, uniqueCols, constraintRules,
+                progress, startPct, endPct, false);
+    }
+
+    private Map<String, List<LinkedHashMap<String, String>>> generateData(List<GenTable> ordered, long seed, long maxRows,
+            Set<String> referenced, Map<String, List<String>> existingFk, Map<String, List<CompositeFk>> composite,
+            Map<String, Set<String>> uniqueCols, Map<String, List<SyntheticConstraintRules.Rule>> constraintRules,
+            ProgressSink progress, int startPct, int endPct, boolean rowsAreOutput) {
         Map<String, List<LinkedHashMap<String, String>>> data = new LinkedHashMap<>();
         Map<String, List<String>> pools = new HashMap<>();        // "table.col" -> values (existing + generated)
         Map<String, List<String[]>> tuplePools = new HashMap<>(); // composite-FK parent tuples (parentTable#cols)
@@ -3147,7 +3378,7 @@ public class SyntheticGenService {
         long totalRows = 0;
         for (GenTable t : ordered)
             totalRows += Math.max(0, Math.min(t.rowCount() == null ? 100 : t.rowCount(), maxRows));
-        GenerationProgress genProgress = new GenerationProgress(totalRows, progress, startPct, endPct);
+        GenerationProgress genProgress = new GenerationProgress(totalRows, progress, startPct, endPct, rowsAreOutput);
 
         int tIndex = 0;
         for (GenTable t : ordered) {
@@ -3155,6 +3386,7 @@ public class SyntheticGenService {
             Random rng = tableRandom(seed, tIndex++);
             progress.update(percent(startPct, endPct, genProgress.done(), Math.max(1, totalRows)),
                     "Generate rows", "Generating " + rows + " rows for " + t.name());
+            genProgress.table(t.name(), rows);
             data.put(t.name().toLowerCase(Locale.ROOT), genTableRows(t, rows, rng, seed, pools, referenced, composite, tuplePools, rowIndex,
                     uniqueCols == null ? Set.of() : uniqueCols.getOrDefault(t.name().toLowerCase(Locale.ROOT), Set.of()),
                     constraintRules == null ? List.of() : constraintRules.getOrDefault(t.name().toLowerCase(Locale.ROOT), List.of()),
@@ -3199,25 +3431,50 @@ public class SyntheticGenService {
     /** Generate one table's rows. FK columns draw from {@code pools}; referenced columns are captured. */
     private static final class GenerationProgress {
         private final long total;
+        private final long rowsTotal;
         private final ProgressSink progress;
         private final int startPct;
         private final int endPct;
+        /** File receivers: generated rows are the output, so they drive the run's row counters. */
+        private final boolean reportRows;
         private long done;
+        private String table;
+        private long tableDone, tableTotal;
 
         GenerationProgress(long total, ProgressSink progress, int startPct, int endPct) {
+            this(total, progress, startPct, endPct, false);
+        }
+
+        GenerationProgress(long total, ProgressSink progress, int startPct, int endPct, boolean reportRows) {
             this.total = Math.max(1, total);
+            this.rowsTotal = Math.max(0, total);
             this.progress = progress == null ? NO_PROGRESS : progress;
             this.startPct = startPct;
             this.endPct = endPct;
+            this.reportRows = reportRows;
         }
 
         long done() { return done; }
 
+        void table(String name, long rows) {
+            table = name;
+            tableDone = 0;
+            tableTotal = Math.max(0, rows);
+            if (reportRows) progress.updateRows(percent(startPct, endPct, done, total), "Generate rows",
+                    "Generating " + rows + " rows for " + name, name, 0, tableTotal, done, rowsTotal);
+        }
+
         void add(long rows, String table) {
             if (rows <= 0) return;
             done += rows;
-            progress.update(percent(startPct, endPct, done, total),
-                    "Generate rows", "Generated " + done + " of " + total + " rows" + (table == null ? "" : " (" + table + ")"));
+            String message = "Generated " + done + " of " + total + " rows" + (table == null ? "" : " (" + table + ")");
+            if (reportRows && table != null && table.equals(this.table)) {
+                tableDone += rows;
+                progress.updateRows(percent(startPct, endPct, done, total), "Generate rows", message,
+                        table, tableDone, tableTotal, done, rowsTotal);
+            } else {
+                progress.update(percent(startPct, endPct, done, total), "Generate rows", message);
+            }
         }
     }
 
@@ -3295,7 +3552,7 @@ public class SyntheticGenService {
             }
             // 2) derived columns reference already-generated columns (two passes so they can chain)
             for (int pass = 0; pass < 2 && !derived.isEmpty(); pass++)
-                for (GenColumn c : derived) row.put(c.name(), derivedValue(c, row, rng, cols, rowIndex));
+                for (GenColumn c : derived) row.put(c.name(), derivedValue(c, row, rng, cols, rowIndex, i));
             // 2b) enforce single-column UNIQUE on derived columns too (e.g. an email built from a non-unique name)
             for (GenColumn c : derived)
                 if (mustBeUnique(c, uniqueCols)) row.put(c.name(), ensureUniqueValue(uniqueSets.get(c.name()), row.get(c.name()), i));
@@ -3337,11 +3594,12 @@ public class SyntheticGenService {
     }
 
     private static String derivedValue(GenColumn c, LinkedHashMap<String, String> row, Random rng,
-                                       List<GenColumn> cols, Map<String, Map<String, LinkedHashMap<String, String>>> rowIndex) {
+                                       List<GenColumn> cols, Map<String, Map<String, LinkedHashMap<String, String>>> rowIndex,
+                                       long rowNumber) {
         String g = c.generator().trim().toUpperCase(Locale.ROOT);
         String p1 = blankNull(c.param1()), p2 = blankNull(c.param2());
         switch (g) {
-            case "TEMPLATE": return applyTemplate(p1, row, rng);
+            case "TEMPLATE": return applyTemplate(p1, row, rng, rowNumber);
             case "COPY":     return p1 == null ? null : row.get(matchKey(row, p1));
             case "CASE":     return mapCase(p1 == null ? null : row.get(matchKey(row, p1)), p2);
             case "DATE_AFTER": return dateAfter(p1 == null ? null : row.get(matchKey(row, p1)), p2, rng);
@@ -3384,38 +3642,50 @@ public class SyntheticGenService {
         return name;
     }
 
-    private static String applyTemplate(String tmpl, LinkedHashMap<String, String> row, Random rng) {
+    /**
+     * TEMPLATE: literal text plus ${field | function ...} over this row (see {@link io.forgetdm.core.expr.FieldTemplate}).
+     * Generation-only tokens: ${domain} a test email domain, ${rand:a|b|c} one of the listed values,
+     * ${row} the row number (handy for unique emails and ids).
+     */
+    private static String applyTemplate(String tmpl, LinkedHashMap<String, String> row, Random rng, long rowNumber) {
         if (tmpl == null) return null;
-        StringBuilder sb = new StringBuilder();
-        int i = 0;
-        while (i < tmpl.length()) {
-            int s = tmpl.indexOf("${", i);
-            if (s < 0) { sb.append(tmpl.substring(i)); break; }
-            sb.append(tmpl, i, s);
-            int e = tmpl.indexOf('}', s + 2);
-            if (e < 0) { sb.append(tmpl.substring(s)); break; }
-            String token = tmpl.substring(s + 2, e).trim();
-            String v;
+        io.forgetdm.core.expr.FieldTemplate template = TEMPLATE_CACHE.computeIfAbsent(tmpl, io.forgetdm.core.expr.FieldTemplate::compile);
+        return template.render(token -> {
             String lower = token.toLowerCase(Locale.ROOT);
             if (lower.startsWith("rand:") || lower.startsWith("pick:")) {
-                // ${rand:a|b|c} → random choice (varied values without a fixed literal)
                 String[] opts = token.substring(token.indexOf(':') + 1).split("\\|");
-                v = opts.length == 0 ? "" : opts[rng.nextInt(opts.length)].trim();
-            } else if (lower.equals("domain")) {
-                // ${domain} → a realistic, varied email domain from the seeded list
-                v = Generators.of("DOMAIN", null, null).apply(1L, rng);
-            } else {
-                // ${column} or ${column:modifier} (lower / upper / slug / nospace / initial)
-                String col = token, mod = null;
-                int colon = token.indexOf(':');
-                if (colon >= 0) { col = token.substring(0, colon).trim(); mod = token.substring(colon + 1).trim().toLowerCase(Locale.ROOT); }
-                v = applyMod(row.get(matchKey(row, col)), mod);
+                return opts.length == 0 ? "" : opts[rng.nextInt(opts.length)].trim();
             }
-            sb.append(v == null ? "" : v);
-            i = e + 1;
-        }
-        return sb.toString();
+            if (lower.equals("domain") && !hasColumn(row, token)) return Generators.of("DOMAIN", null, null).apply(1L, rng);
+            if (lower.equals("row") && !hasColumn(row, token)) return String.valueOf(rowNumber);
+            return row.get(matchKey(row, token));
+        });
     }
+
+    /** Designer preview of a TEMPLATE: the fields it reads and its output for the given sample row. */
+    static Map<String, Object> templatePreview(String template, Map<String, String> values) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        try {
+            io.forgetdm.core.expr.FieldTemplate compiled = io.forgetdm.core.expr.FieldTemplate.compile(template);
+            out.put("fields", new ArrayList<>(compiled.fields()));
+            LinkedHashMap<String, String> row = new LinkedHashMap<>(values == null ? Map.of() : values);
+            out.put("output", applyTemplate(template, row, new Random(42), 1L));
+        } catch (IllegalArgumentException e) {
+            out.put("error", e.getMessage());
+        }
+        return out;
+    }
+
+    private static boolean hasColumn(LinkedHashMap<String, String> row, String name) {
+        for (String k : row.keySet()) if (k.equalsIgnoreCase(name)) return true;
+        return false;
+    }
+
+    /** Compiled templates are immutable; bounded so arbitrary plans cannot grow it without limit. */
+    private static final Map<String, io.forgetdm.core.expr.FieldTemplate> TEMPLATE_CACHE =
+            java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>(64, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, io.forgetdm.core.expr.FieldTemplate> eldest) { return size() > 256; }
+            });
 
     private static String applyMod(String v, String mod) {
         if (v == null || mod == null) return v;
@@ -3908,9 +4178,11 @@ public class SyntheticGenService {
                                        Map<String, List<LinkedHashMap<String, String>>> data,
                                        List<Map<String, Object>> summary,
                                        Set<String> referenced,
-                                       ProgressSink progress) {
+                                       ProgressSink progressIn) {
         if (plan.targetDataSourceId() == null) throw ApiException.bad("DB receiver needs a target data source");
         DataSourceEntity ds = dataSources.get(plan.targetDataSourceId());
+        SyntheticTransactionJournal journal = transactionJournal(progressIn.jobId(), ds, plan.targetSchema(), null);
+        ProgressSink progress = observing(progressIn, journal);
         String prep = plan.prepMode() == null ? null : plan.prepMode().trim().toUpperCase(Locale.ROOT);
         LoadPlan load = loadPlan(plan);
         boolean drop = "DROP_RECREATE".equals(prep) || Boolean.TRUE.equals(plan.dropTable());
@@ -3918,7 +4190,7 @@ public class SyntheticGenService {
         List<Map<String, Object>> validation = new ArrayList<>();
         List<String> rangeWarnings = new ArrayList<>();
         progress.update(50, "Prepare target", "Connecting to target database");
-        try (Connection out = connections.openForBulk(ds)) {
+        try (Connection out = journal.wrap(connections.openForBulk(ds))) {
             String schema = DataSourceService.normalizeSchema(out, plan.targetSchema());
             SqlDialect dialect = SqlDialect.fromConnection(out);
             out.setAutoCommit(false);
@@ -4070,7 +4342,7 @@ public class SyntheticGenService {
         String schema;
 
         progress.update(7, "Prepare target", "Preparing the target once for all partitions");
-        try (Connection coordinator = connections.openForBulk(ds)) {
+        try (Connection coordinator = transactionJournal(jobId, ds, plan.targetSchema(), null).wrap(connections.openForBulk(ds))) {
             schema = DataSourceService.normalizeSchema(coordinator, plan.targetSchema());
             coordinator.setAutoCommit(false);
             preparePartitionTarget(coordinator, schema, ordered, plan, requestedLoad, maxRows, progress);
@@ -4303,9 +4575,10 @@ public class SyntheticGenService {
                 .orElseThrow(() -> ApiException.bad("Partition table " + record.table() + " is no longer in the plan"));
         markPartitionRunning(record, attempt);
         DataSourceEntity ds = dataSources.get(plan.targetDataSourceId());
-        try (Connection out = connections.openForBulk(ds)) {
+        SyntheticTransactionJournal journal = transactionJournal(record.jobId(), ds, plan.targetSchema(), record.number());
+        try (Connection out = journal.wrap(connections.openForBulk(ds))) {
             out.setAutoCommit(false);
-            ProgressSink partitionProgress = partitionProgress(record, parentProgress);
+            ProgressSink partitionProgress = observing(partitionProgress(record, parentProgress), journal);
             partitionProgress.checkCancelled();
             PartitionReferenceSnapshot snapshot = loadPartitionReferences(out, schema, table, plan);
             StreamCtx ctx = partitionStreamContext(plan, ordered, referenced, uniqueCols, constraintRules, seed, snapshot);
@@ -4314,7 +4587,7 @@ public class SyntheticGenService {
             Map<String, Integer> sizes = columnSizes(out, schema, table.name());
             Map<String, Integer> scales = columnScales(out, schema, table.name());
             SqlDialect dialect = SqlDialect.fromConnection(out);
-            RejectCollector rejects = new RejectCollector(load.continueOnError(), load.maxRejects());
+            RejectCollector rejects = new RejectCollector(load.continueOnError(), load.maxRejects(), journal);
             Random partitionRng = new Random(SyntheticPartitioning.partitionSeed(seed, table.name(), record.number()));
             long rows = record.plannedRows();
             for (SyntheticRangeChecks.RangeIssue issue : SyntheticRangeChecks.check(table, rows, types, sizes, scales)) {
@@ -4940,9 +5213,11 @@ public class SyntheticGenService {
                                                 Set<String> referenced, Map<String, List<String>> existingFk,
                                                 Map<String, Set<String>> uniqueCols,
                                                 Map<String, List<SyntheticConstraintRules.Rule>> constraintRules,
-                                                List<Map<String, Object>> summary, ProgressSink progress) {
+                                                List<Map<String, Object>> summary, ProgressSink progressIn) {
         if (plan.targetDataSourceId() == null) throw ApiException.bad("DB receiver needs a target data source");
         DataSourceEntity ds = dataSources.get(plan.targetDataSourceId());
+        SyntheticTransactionJournal journal = transactionJournal(progressIn.jobId(), ds, plan.targetSchema(), null);
+        ProgressSink progress = observing(progressIn, journal);
         String prep = plan.prepMode() == null ? null : plan.prepMode().trim().toUpperCase(Locale.ROOT);
         LoadPlan load = loadPlan(plan);
         boolean drop = "DROP_RECREATE".equals(prep) || Boolean.TRUE.equals(plan.dropTable());
@@ -4954,7 +5229,7 @@ public class SyntheticGenService {
         Map<String, Object> rejectSummary = null;
         progress.update(6, "Streaming mode", "Streaming " + totalRows + " DB rows without holding them in heap");
 
-        try (Connection out = connections.openForBulk(ds)) {
+        try (Connection out = journal.wrap(connections.openForBulk(ds))) {
             String schema = DataSourceService.normalizeSchema(out, plan.targetSchema());
             SqlDialect dialect = SqlDialect.fromConnection(out);
             out.setAutoCommit(false);
@@ -5035,7 +5310,7 @@ public class SyntheticGenService {
                     v.forEach(p::add);
                 }
             });
-            RejectCollector rejects = new RejectCollector(load.continueOnError(), load.maxRejects());
+            RejectCollector rejects = new RejectCollector(load.continueOnError(), load.maxRejects(), journal);
             int tableIndex = 0;
             int tableCount = Math.max(1, ordered.size());
             long streamedBefore = 0;
@@ -5123,6 +5398,8 @@ public class SyntheticGenService {
         if (cols.isEmpty()) throw ApiException.bad("None of the generated columns match target table " + t.name() + ".");
         int[] jdbc = cols.stream().mapToInt(c -> types.getOrDefault(c.name().toLowerCase(Locale.ROOT), Types.VARCHAR)).toArray();
         int[] len = cols.stream().mapToInt(c -> sizes.getOrDefault(c.name().toLowerCase(Locale.ROOT), 0)).toArray();
+        SyntheticTransactionJournal journal = SyntheticTransactionJournal.of(out);
+        journal.externalTable(t.name());   // staged rows go to a file, then the loader commits on its own connection
         Path dir = Files.createTempDirectory("forgetdm-native-load-");
         Path dataFile = dir.resolve(t.name() + ".tsv");
         long done = 0;
@@ -5158,12 +5435,20 @@ public class SyntheticGenService {
         NativeLoadRequest request = new NativeLoadRequest(ds, schema, t.name(), cols.stream().map(GenColumn::name).toList(),
                 dataFile, "\t", false, load.action(), Map.copyOf(nativeOptions));
         NativeLoadResult result = nativeLoaders.execute(request);
+        long loaded = nativeMetric(result, "rowsLoaded", result.success() ? rows : 0);
+        journal.externalLoad(t.name(), result.strategy(), loaded, nativeMetric(result, "rowsRejected", 0), result.success());
         progress.updateRows(endPct, "Native load", result.success()
                         ? "Native load completed for " + t.name()
                         : "Native load failed for " + t.name(),
                 t.name(), rows, rows, rowsDoneBeforeTable + rows, rowsTotal);
         if (!NativeLoadSupportKeepFiles()) deleteNativeWorkDir(dir);
         return result;
+    }
+
+    private static long nativeMetric(NativeLoadResult result, String key, long fallback) {
+        Object value = result.details() == null ? null : result.details().get(key);
+        if (value instanceof Number n && n.longValue() >= 0) return n.longValue();
+        return fallback;
     }
 
     private static String nativeField(String value) {
@@ -5276,12 +5561,17 @@ public class SyntheticGenService {
         private final int max;
         private final List<Map<String, Object>> samples = new ArrayList<>();
         private long count;
-        RejectCollector(boolean continueOnError, int max) { this.continueOnError = continueOnError; this.max = max; }
+        private final SyntheticTransactionJournal journal;
+        RejectCollector(boolean continueOnError, int max) { this(continueOnError, max, SyntheticTransactionJournal.DISABLED); }
+        RejectCollector(boolean continueOnError, int max, SyntheticTransactionJournal journal) {
+            this.continueOnError = continueOnError; this.max = max; this.journal = journal == null ? SyntheticTransactionJournal.DISABLED : journal;
+        }
         boolean continueOnError() { return continueOnError; }
         long count() { return count; }
         List<Map<String, Object>> samples() { return samples; }
         void add(String table, Map<String, String> row, String error) {
             count++;
+            journal.rowRejected(table);
             if (samples.size() < 50)
                 samples.add(Map.of("table", table, "error", error == null ? "" : error, "row", new LinkedHashMap<>(row)));
             if (count > max)
@@ -5876,7 +6166,7 @@ public class SyntheticGenService {
         if (anyDerived) {
             Map<String, Map<String, LinkedHashMap<String, String>>> idxView = ctx.rowIndexView();
             for (int pass = 0; pass < 2; pass++)
-                for (GenColumn c : cols) if (isDerived(c)) row.put(c.name(), derivedValue(c, row, rng, cols, idxView));
+                for (GenColumn c : cols) if (isDerived(c)) row.put(c.name(), derivedValue(c, row, rng, cols, idxView, globalRow));
             // enforce single-column UNIQUE on derived columns too (before capture, so FK pools hold the final value)
             for (GenColumn c : cols)
                 if (isDerived(c) && mustBeUnique(c, ctx.curUniqueCols))

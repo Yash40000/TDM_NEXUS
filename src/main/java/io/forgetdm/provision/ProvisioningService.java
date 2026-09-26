@@ -2164,21 +2164,24 @@ public class ProvisioningService {
 
     static List<Integer> maskingEvaluationOrder(List<ColumnPlan> plans,
                                                  Map<String, MaskingRuleEntity> ruleByCol) {
-        List<Integer> order = new ArrayList<>();
-        for (int i = 0; i < plans.size(); i++) order.add(i);
-        order.sort(Comparator.comparingInt((Integer i) -> maskingPriority(plans.get(i), ruleByCol))
-                .thenComparingInt(Integer::intValue));
-        return order;
+        List<Integer> indexes = new ArrayList<>();
+        for (int i = 0; i < plans.size(); i++) indexes.add(i);
+        return MaskingSemantics.evaluationOrder(indexes,
+                i -> ruleFunction(plans.get(i), ruleByCol),
+                i -> plans.get(i).targetColumn(),
+                i -> { MaskingRuleEntity rule = ruleFor(plans.get(i), ruleByCol); return rule == null ? null : rule.getParam1(); });
     }
 
-    private static int maskingPriority(ColumnPlan plan, Map<String, MaskingRuleEntity> ruleByCol) {
+    private static MaskingRuleEntity ruleFor(ColumnPlan plan, Map<String, MaskingRuleEntity> ruleByCol) {
         MaskingRuleEntity rule = null;
-        if (ruleByCol != null && plan.sourceColumn() != null)
-            rule = ruleByCol.get(plan.sourceColumn().toLowerCase(Locale.ROOT));
-        if (rule == null && ruleByCol != null)
-            rule = ruleByCol.get(plan.targetColumn().toLowerCase(Locale.ROOT));
-        String function = rule == null || rule.getFunction() == null ? "" : rule.getFunction().toUpperCase(Locale.ROOT);
-        return MaskingSemantics.evaluationPriority(function);
+        if (ruleByCol != null && plan.sourceColumn() != null) rule = ruleByCol.get(plan.sourceColumn().toLowerCase(Locale.ROOT));
+        if (rule == null && ruleByCol != null) rule = ruleByCol.get(plan.targetColumn().toLowerCase(Locale.ROOT));
+        return rule;
+    }
+
+    private static String ruleFunction(ColumnPlan plan, Map<String, MaskingRuleEntity> ruleByCol) {
+        MaskingRuleEntity rule = ruleFor(plan, ruleByCol);
+        return rule == null || rule.getFunction() == null ? "" : rule.getFunction().trim().toUpperCase(Locale.ROOT);
     }
 
     /** Parallelism for the copy/subset load path. Env FORGETDM_COPY_PARALLELISM; default 1 (sequential, unchanged). */
@@ -2574,8 +2577,8 @@ public class ProvisioningService {
                                 }
                                 values[i] = fitValueForTarget(values[i], targetSchema, targetTable,
                                         plan.targetColumn(), plan.sqlType(), plan.size(), plan.scale());
-                                if (values[i] instanceof String masked)
-                                    ctx.masked.put(plan.targetColumn().toLowerCase(Locale.ROOT), masked);
+                                if (values[i] != null)   // every output (numbers too) is readable by DERIVED / SCRIPT
+                                    ctx.masked.put(plan.targetColumn().toLowerCase(Locale.ROOT), contextText(values[i]));
                             }
                             String[] orig = new String[columnPlans.size()];
                             for (int oi = 0; oi < columnPlans.size(); oi++) {
@@ -3600,8 +3603,8 @@ public class ProvisioningService {
                                 val = fitValueForTarget(val, schema, table, p.targetColumn(),
                                         p.sqlType(), p.size(), p.scale());
                                 row[joinKeys.size() + u] = val;
-                                if (val instanceof String masked)
-                                    ctx.masked.put(p.targetColumn().toLowerCase(Locale.ROOT), masked);
+                                if (val != null)
+                                    ctx.masked.put(p.targetColumn().toLowerCase(Locale.ROOT), contextText(val));
                             }
                             staged.add(row);
                         }
@@ -3887,7 +3890,7 @@ public class ProvisioningService {
                                         rawBySource.get(sk), textBySource.get(sk), ruleByCol, ctx);
                             val = fitValueForTarget(val, schema, table, p.targetColumn(),
                                     p.sqlType(), p.size(), p.scale());
-                            if (val instanceof String masked) ctx.masked.put(p.targetColumn().toLowerCase(Locale.ROOT), masked);
+                            if (val != null) ctx.masked.put(p.targetColumn().toLowerCase(Locale.ROOT), contextText(val));
                             outByCol.put(p.targetColumn().toLowerCase(Locale.ROOT), val);
                         }
                         Object[] row = new Object[stageCols.size()];
@@ -4610,6 +4613,13 @@ public class ProvisioningService {
         for (Object value : values)
             if (value instanceof Blob || value instanceof Clob || value instanceof SQLXML) return true;
         return false;
+    }
+
+    /** Text form of a row output for the masking context (DERIVED and SCRIPT read siblings as text). */
+    static String contextText(Object value) {
+        if (value instanceof String text) return text;
+        try { return jdbcTextValue(value); }
+        catch (SQLException | RuntimeException e) { return String.valueOf(value); }
     }
 
     /**

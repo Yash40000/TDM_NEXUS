@@ -17,6 +17,8 @@ export type DiscoveryFinding = {
   structuredReview?: string | null;
   pathReviewRequired?: boolean;
   discoveredAt?: string | null;
+  /** SCAN: found by the scanner. MANUAL: a reviewer marked the column; "Not PII" removes the mark. */
+  origin?: 'SCAN' | 'MANUAL' | string | null;
 };
 
 export type DiscoveryTableProgress = {
@@ -70,6 +72,7 @@ export type DiscoveryColumnReviewRow = {
   logicalPaths?: string | null;
   structuredReview?: string | null;
   pathReviewRequired?: boolean;
+  origin?: 'SCAN' | 'MANUAL' | string | null;
 };
 
 export type DiscoveryGraph = {

@@ -319,7 +319,17 @@ export function PiiDiscoveryPage() {
       if (!canManage) throw new Error(DISCOVERY_MANAGE_REQUIRED);
       return apiPatch<DiscoveryFinding>(`/api/discovery/classifications/${id}`, body);
     },
-    onSuccess: () => refreshDiscoveryData(),
+    onSuccess: (finding) => {
+      // "Not PII" on a reviewer's own mark removes it instead of recording a rejection.
+      if (String(finding?.status || '').toUpperCase() === 'REMOVED') {
+        notifications.show({
+          color: 'gray',
+          title: 'PII mark removed',
+          message: `${finding.tableName}.${finding.columnName} is back to not classified, with no masking rule.`
+        });
+      }
+      return refreshDiscoveryData();
+    },
     onError: (error) => notifyError('Finding update failed', error)
   });
 

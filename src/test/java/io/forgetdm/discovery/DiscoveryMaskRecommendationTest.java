@@ -125,4 +125,39 @@ class DiscoveryMaskRecommendationTest {
         entity.setPiiType("BANK_ACCOUNT");
         return entity;
     }
+    @Test void accountRoutingAndPassportNumbersKeepTheirNameTypeInsteadOfPhone() {
+        java.util.List<String> accounts = java.util.List.of("1234567890", "0001234567", "987654321012", "5135550142", "3456789012");
+        java.util.List<String> routing = java.util.List.of("021000021", "011401533", "091000019", "121042882", "026009593");
+        java.util.List<String> passports = java.util.List.of("912345678", "123456789", "555012345", "300400500", "777888999");
+
+        assertEquals("BANK_ACCOUNT", score("account_number", accounts).piiType());
+        assertEquals("ROUTING", score("routing_number", routing).piiType());
+        assertEquals("PASSPORT", score("passport_number", passports).piiType());
+    }
+
+    @Test void networkAddressesAreClassifiedAsIpAndMacAddresses() {
+        assertEquals("IP_ADDRESS", score("ip_address",
+                java.util.List.of("203.0.113.45", "198.51.100.7", "192.0.2.10", "203.0.113.200", "198.51.100.99")).piiType());
+        assertEquals("MAC_ADDRESS", score("mac_address",
+                java.util.List.of("02:1A:2B:3C:4D:5E", "02:00:5E:10:00:01", "02:AB:CD:EF:01:23")).piiType());
+    }
+
+    @Test void phoneColumnsStillScoreAsPhoneWithValueSupport() {
+        DiscoveryService.Scored phone = score("mobile",
+                java.util.List.of("(513) 555-0142", "513-555-0143", "+1 513 555 0144", "5135550145", "513.555.0146"));
+        assertEquals("PHONE", phone.piiType());
+        assertTrue(phone.confidence() > 0.9, "name and values agree: " + phone.confidence());
+        assertEquals("PHONE", score("contact_value",
+                java.util.List.of("(513) 555-0142", "(614) 555-0101", "(212) 555-0199")).piiType());
+    }
+
+    @Test void valuesStillOverrideANameTheyContradict() {
+        // A column named like a phone that actually holds SSNs is classified from its data.
+        assertEquals("SSN", score("mobile",
+                java.util.List.of("912-34-5678", "923-01-0001", "934-45-6789", "945-12-3456", "956-22-1111")).piiType());
+    }
+
+    private static DiscoveryService.Scored score(String column, java.util.List<String> samples) {
+        return DiscoveryService.scoreLegacy(column, "VARCHAR", PiiPatterns.NAME_HINTS, PiiPatterns.VALUE_HINTS, samples);
+    }
 }

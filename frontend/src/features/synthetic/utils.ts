@@ -26,9 +26,9 @@ export const GENERATOR_FALLBACKS = [
   'EMAIL',
   'PHONE',
   'SSN',
-  'CREDIT_CARD',
-  'ADDRESS_US',
-  'CITY_STATE_ZIP',
+  'CREDIT_CARD_VISA',
+  'ADDRESS_BY_COUNTRY',
+  'CITY_BY_COUNTRY',
   'INT_RANGE',
   'DECIMAL_RANGE',
   'NORMAL_INT',
@@ -81,7 +81,7 @@ export function starterTable(): SyntheticTable {
       makeColumn('last_name', 'LAST_NAME'),
       makeColumn('email', 'EMAIL'),
       makeColumn('phone', 'PHONE'),
-      makeColumn('address', 'ADDRESS_US')
+      makeColumn('address', 'ADDRESS_BY_COUNTRY', 'US')
     ]
   };
 }
@@ -501,6 +501,64 @@ export function downloadTextFile(name: string, content: string) {
   URL.revokeObjectURL(url);
 }
 
+/** A run has downloadable CSV / JSON / SQL output. */
+export function hasJobOutput(job: SyntheticJob | null | undefined) {
+  return Boolean(job && (job.outputAvailable || job.outputFiles?.length || job.result?.files?.length));
+}
+
+export function formatBytes(value: number | null | undefined) {
+  const n = Number(value || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+/**
+ * Download a run's generated files from the server (one file as-is, several as a ZIP). The server
+ * checks synthetic.export and records the download in the audit log.
+ */
+export async function downloadJobOutput(jobId: string, file?: string) {
+  const query = file ? `?file=${encodeURIComponent(file)}` : '';
+  const response = await fetch(`/api/synthetic/jobs/${encodeURIComponent(jobId)}/download${query}`, { credentials: 'include' });
+  if (!response.ok) {
+    const text = await response.text();
+    let message = `${response.status} ${response.statusText || 'Download failed'}`;
+    try {
+      const body = JSON.parse(text) as Record<string, unknown>;
+      const detail = [body.error, body.message, body.detail].find((value) => typeof value === 'string' && value.trim());
+      if (typeof detail === 'string') message = detail;
+    } catch {
+      if (text.trim()) message = text.trim().slice(0, 300);
+    }
+    throw new Error(message);
+  }
+  const blob = await response.blob();
+  const name = attachmentName(response.headers.get('Content-Disposition')) || file || `synthetic-${jobId}`;
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = name;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return name;
+}
+
+function attachmentName(header: string | null) {
+  if (!header) return null;
+  const encoded = /filename\*=UTF-8''([^;]+)/i.exec(header);
+  if (encoded) {
+    try {
+      return decodeURIComponent(encoded[1].trim());
+    } catch {
+      /* fall through to the plain name */
+    }
+  }
+  const plain = /filename="?([^";]+)"?/i.exec(header);
+  return plain ? plain[1].trim() : null;
+}
+
 export function savedJobScript(job: SyntheticSavedJob, kind: 'ps1' | 'sh') {
   const base = typeof window === 'undefined' ? 'http://localhost:8088' : window.location.origin;
   if (kind === 'sh') {
@@ -614,12 +672,15 @@ function suggestGenerator(column: string, type?: string | null) {
   if (name.includes('email')) return 'EMAIL';
   if (name.includes('phone') || name.includes('mobile')) return 'PHONE';
   if (name.includes('ssn')) return 'SSN';
-  if (name.includes('card')) return 'CREDIT_CARD';
+  if (name.includes('card')) return 'CREDIT_CARD_VISA';
   if (name.includes('first')) return 'FIRST_NAME';
   if (name.includes('last')) return 'LAST_NAME';
   if (name.includes('name')) return 'FULL_NAME';
-  if (name.includes('addr')) return 'ADDRESS_US';
-  if (name.includes('city') || name.includes('state') || name.includes('zip')) return 'CITY_STATE_ZIP';
+  // The *_BY_COUNTRY family shares one location per row, so city, state, postcode and address agree.
+  if (name.includes('addr')) return 'ADDRESS_BY_COUNTRY';
+  if (name.includes('city')) return 'CITY_BY_COUNTRY';
+  if (name.includes('state')) return 'STATE_BY_COUNTRY';
+  if (name.includes('zip') || name.includes('postal') || name.includes('postcode')) return 'POSTAL_BY_COUNTRY';
   if (name.endsWith('id') || name.includes('_id')) return 'SEQUENCE';
   if (dbType.includes('date') || dbType.includes('time')) return 'DATE_RECENT';
   if (dbType.includes('int') || dbType.includes('number') || dbType.includes('numeric') || dbType.includes('decimal')) return 'INT_RANGE';

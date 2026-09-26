@@ -54,3 +54,26 @@ export type UnstructuredCapabilities = {
   blockedWithoutExtractor: string[];
   guarantee: string;
 };
+
+export type ScannedColumn = {
+  index: number;
+  name: string;
+  selector: string;
+  piiType?: string | null;
+  confidence?: number | null;
+  function?: string | null;
+  param1?: string | null;
+  param2?: string | null;
+  sample?: string | null;
+  textFindings: string[];
+};
+
+export type ScannedSheet = { name: string; hidden: boolean; sampledRows: number; columns: ScannedColumn[] };
+
+export type FileColumnScan = {
+  fileName: string;
+  format: 'CSV' | 'TSV' | 'EXCEL';
+  mediaType: string;
+  sampleRowLimit: number;
+  sheets: ScannedSheet[];
+};

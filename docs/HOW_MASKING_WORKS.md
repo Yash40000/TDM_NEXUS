@@ -197,14 +197,15 @@ Masking is not just random text replacement. Each function has a contract.
 | Format preserving | Letters remain letters, digits remain digits, case and punctuation can be retained. |
 | Credit card | A keyed decimal permutation masks the PAN, preserves the selected card domain, and calculates a valid Luhn check digit. Distinct valid PANs remain distinct within the selected mode/domain. |
 | Dates | Values can receive a deterministic bounded shift, retain an age band, or receive a fixed Optim-style age movement. |
-| Geographic | US address and city/state/ZIP functions select coherent test combinations. |
+| Geographic | US address and city/state/ZIP functions select coherent test combinations. With `KEY=<column>` in param2, every address column keyed on the same column (street, city, state, ZIP, full address, in any table) gets one fake address. |
+| Derived | `DERIVED` builds a column from the masked row with a template, e.g. `${first_name} ${last_name}` or `${card_no | right(4)}`. It runs after every other rule of the row. See [Row consistency](enterprise/ROW_CONSISTENCY_AND_TEMPLATES.md). |
 | Financial identifiers | Account, IBAN, SWIFT/BIC, and ABA functions preserve required shape or checksum rules. |
 | Tokenization | An irreversible HMAC-derived token is emitted with configurable prefix and length. |
 | Lookup | Direct lookup uses explicit pairs; hash lookup assigns source hashes to controlled rows; secure lookup chooses from an approved list. |
 | Redaction | All or part of a value is hidden without trying to create realistic replacement data. |
 | Script | A saved, sandboxed Lua exit handles approved business-specific composition or transformation. |
 
-Most transformation functions pass null or empty source values through unchanged. `NULLIFY`, `FIXED`, `SEQUENCE`, lookup functions, and `SCRIPT` have explicit behavior and are evaluated separately.
+Most transformation functions pass null or empty source values through unchanged. `NULLIFY`, `FIXED`, `SEQUENCE`, lookup functions, `SCRIPT` and `DERIVED` have explicit behavior and are evaluated separately.
 
 ### Database pushdown and fallback
 

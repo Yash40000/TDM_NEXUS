@@ -1,7 +1,14 @@
 package io.forgetdm.core.mask;
 
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Function;
 
 /** Canonical logical salts and evaluation order shared by every masking adapter. */
 public final class MaskingSemantics {
@@ -56,7 +63,64 @@ public final class MaskingSemantics {
         return switch (function.trim().toUpperCase(Locale.ROOT)) {
             case "FIRST_NAME", "LAST_NAME" -> 0;
             case "FULL_NAME", "EMAIL", "SCRIPT" -> 2;
+            case "DERIVED" -> 3;   // reads other masked fields of the row, so it runs last
             default -> 1;
         };
     }
+
+    /**
+     * Order in which one row's columns are masked: by {@link #evaluationPriority} (stable, so ties keep
+     * column order), then DERIVED columns that read another DERIVED column after it. Cycles keep column
+     * order and fail at run time with the missing-field message. Writers keep their own column order.
+     *
+     * @param function masking function of an item, or null when it is copied unchanged
+     * @param target   output column the item writes (what templates refer to)
+     * @param template DERIVED template of an item (param1); ignored for other functions
+     */
+    public static <T> List<T> evaluationOrder(List<T> items, Function<T, String> function,
+                                              Function<T, String> target, Function<T, String> template) {
+        List<T> order = new ArrayList<>(items);
+        order.sort(Comparator.comparingInt(item -> evaluationPriority(function.apply(item))));
+        List<T> derived = new ArrayList<>();
+        for (T item : order) if (isDerived(function.apply(item))) derived.add(item);
+        if (derived.size() < 2) return order;
+        Map<T, Set<String>> refs = new HashMap<>();
+        Set<String> derivedTargets = new HashSet<>();
+        for (T item : derived) {
+            derivedTargets.add(lower(target.apply(item)));
+            Set<String> fields = new HashSet<>();
+            try {
+                for (String f : io.forgetdm.core.expr.FieldTemplate.compile(template.apply(item)).fields()) fields.add(lower(f));
+            } catch (RuntimeException invalid) { /* validation reports it; keep column order */ }
+            refs.put(item, fields);
+        }
+        List<T> placed = new ArrayList<>();
+        Set<String> done = new HashSet<>();
+        List<T> pending = new ArrayList<>(derived);
+        while (!pending.isEmpty()) {
+            T next = null;
+            for (T item : pending) {
+                String self = lower(target.apply(item));
+                boolean ready = true;
+                for (String f : refs.get(item)) {
+                    if (derivedTargets.contains(f) && !done.contains(f) && !f.equals(self)) { ready = false; break; }
+                }
+                if (ready) { next = item; break; }
+            }
+            if (next == null) next = pending.get(0);
+            pending.remove(next);
+            placed.add(next);
+            done.add(lower(target.apply(next)));
+        }
+        List<T> out = new ArrayList<>(order.size());
+        for (T item : order) if (!isDerived(function.apply(item))) out.add(item);
+        out.addAll(placed);
+        return out;
+    }
+
+    public static boolean isDerived(String function) {
+        return function != null && function.trim().equalsIgnoreCase("DERIVED");
+    }
+
+    private static String lower(String s) { return s == null ? "" : s.toLowerCase(Locale.ROOT); }
 }

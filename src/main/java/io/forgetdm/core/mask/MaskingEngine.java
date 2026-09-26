@@ -102,6 +102,8 @@ public class MaskingEngine {
         // Row-composition scripts may intentionally populate an empty source column from
         // previously masked sibling columns (for example: "last_name, first_name").
         if (fn == MaskFunction.SCRIPT) return script(salt, value, param1, param2, ctx);
+        // DERIVED fills a column from masked siblings, so an empty source value is still rebuilt.
+        if (fn == MaskFunction.DERIVED) return derived(param1, param2, ctx);
         if (value == null || value.isEmpty()) return value;
 
         // Temenos T24 multi-value fields store nested arrays in one column, delimited by VM (253) /
@@ -157,6 +159,7 @@ public class MaskingEngine {
             case AGE:         return age(value, param1, param2);
             case SWIFT_MT:    return swiftMt(salt, value);
             case SCRIPT:      throw new IllegalStateException("SCRIPT must be evaluated before null handling");
+            case DERIVED:     throw new IllegalStateException("DERIVED must be evaluated before null handling");
             default: return value;
         }
     }
@@ -809,6 +812,56 @@ public class MaskingEngine {
         } catch (DateTimeParseException e) { return value; }
     }
 
+    private static final Map<String, io.forgetdm.core.expr.FieldTemplate> DERIVED_TEMPLATES =
+            java.util.Collections.synchronizedMap(new java.util.LinkedHashMap<>(64, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, io.forgetdm.core.expr.FieldTemplate> eldest) { return size() > 256; }
+            });
+
+    /**
+     * DERIVED: the column is built from other columns of the same row as they will be written (masked, or
+     * passed through when they have no rule). Never reads an original value of a masked column; when a
+     * referenced field has no output yet the run stops (param2 = EMPTY writes nothing for it instead).
+     */
+    private String derived(String template, String missing, MaskContext ctx) {
+        if (template == null || template.isBlank()) throw new IllegalArgumentException("DERIVED needs a template, e.g. ${first_name} ${last_name}");
+        if (ctx == null) throw new IllegalArgumentException("DERIVED needs the other fields of the row, which this masking path does not provide");
+        io.forgetdm.core.expr.FieldTemplate compiled = DERIVED_TEMPLATES.computeIfAbsent(template, io.forgetdm.core.expr.FieldTemplate::compile);
+        boolean emptyIfMissing = "EMPTY".equalsIgnoreCase(missing == null ? "" : missing.trim());
+        return compiled.render(field -> {
+            String key = field.toLowerCase(Locale.ROOT);
+            if (ctx.masked.containsKey(key)) return ctx.masked.get(key);
+            if (emptyIfMissing) return null;
+            throw new io.forgetdm.core.expr.FieldTemplate.MissingFieldException("DERIVED: field '" + field
+                    + "' has no output value in this row. Check the name and that it is a column of the same table.");
+        });
+    }
+
+    /** Address options in param2: PRESERVE_STATE and/or KEY=column (same fake address for every column keyed alike). */
+    record AddressMode(boolean preserveState, String keyColumn) { }
+
+    static AddressMode addressMode(String param2) {
+        boolean preserve = false;
+        String key = null;
+        if (param2 != null) {
+            for (String token : param2.split("[;,]")) {
+                String t = token.trim();
+                if (t.equalsIgnoreCase("PRESERVE_STATE")) preserve = true;
+                else if (t.toUpperCase(Locale.ROOT).startsWith("KEY=") || t.toUpperCase(Locale.ROOT).startsWith("KEY:")) {
+                    String col = t.substring(4).trim();
+                    if (!col.isEmpty()) key = col;
+                }
+            }
+        }
+        return new AddressMode(preserve, key);
+    }
+
+    /** The value that decides which fake address a row gets: the key column's original value when one is set. */
+    private static String addressSource(String value, AddressMode mode, MaskContext ctx) {
+        if (mode.keyColumn() == null || ctx == null) return value;
+        String key = ctx.original(mode.keyColumn());
+        return key == null || key.isBlank() ? value : "key|" + key.trim();
+    }
+
     private String street(String salt, String value) {
         Random r = Determinism.rng(secret, salt + "|street", normalize(value));
         int no = 1 + r.nextInt(9899);
@@ -822,9 +875,11 @@ public class MaskingEngine {
      * while obfuscating the rest of the address to a valid city/state/ZIP tuple for that state.
      */
     private String usAddress(String salt, String value, String part, String mode, MaskContext ctx) {
-        String[] geo = cityTriplet(value, mode, ctx);
-        String line1 = street(salt + ".line1", value);
-        Random r = Determinism.rng(secret, salt + "|line2", normalize(value));
+        AddressMode options = addressMode(mode);
+        String source = addressSource(value, options, ctx);
+        String[] geo = cityTriplet(value, source, options, ctx);
+        String line1 = street(salt + ".line1", source);
+        Random r = Determinism.rng(secret, salt + "|line2", normalize(source));
         String line2 = "Apt " + (100 + r.nextInt(899));
         String which = part == null || part.isBlank() ? "FULL" : part.trim().toUpperCase(Locale.ROOT);
         return switch (which) {
@@ -845,7 +900,8 @@ public class MaskingEngine {
      * or simply mask one combined column with FULL.
      */
     private String cityStateZip(String salt, String value, String part, String mode, MaskContext ctx) {
-        String[] p = cityTriplet(value, mode, ctx);
+        AddressMode options = addressMode(mode);
+        String[] p = cityTriplet(value, addressSource(value, options, ctx), options, ctx);
         String which = part == null ? "FULL" : part.toUpperCase();
         switch (which) {
             case "CITY": return p[0];
@@ -855,15 +911,21 @@ public class MaskingEngine {
         }
     }
 
-    private String[] cityTriplet(String value, String mode, MaskContext ctx) {
+    private String[] cityTriplet(String value, String source, AddressMode mode, MaskContext ctx) {
         List<String> rows = SeedLists.get("cities_us.csv");
-        String preserveState = stateToPreserve(value, mode, ctx);
+        String stateOfRow = null;
+        if (mode.preserveState()) {
+            // Keyed columns must all land in one state, so the row's state column wins over the text of the value.
+            if (mode.keyColumn() != null && ctx != null) stateOfRow = stateFromRow(ctx);
+            if (stateOfRow == null) stateOfRow = stateToPreserve(value, "PRESERVE_STATE", ctx);
+        }
+        final String preserveState = stateOfRow;
         List<String> candidates = preserveState == null ? rows : rows.stream()
                 .filter(r -> r.split(",")[1].equalsIgnoreCase(preserveState))
                 .toList();
         if (candidates.isEmpty()) candidates = rows;
         String row = candidates.get(Determinism.pick(secret, "geo.triplet|" + (preserveState == null ? "any" : preserveState),
-                normalize(value), candidates.size()));
+                normalize(source), candidates.size()));
         String[] p = row.split(",");
         return new String[]{p[0], preserveState == null ? p[1].toUpperCase(Locale.ROOT) : preserveState.toUpperCase(Locale.ROOT), p[2]};
     }
@@ -877,14 +939,17 @@ public class MaskingEngine {
             String state = m.group(1).toUpperCase(Locale.ROOT);
             if (US_STATES.contains(state)) return state;
         }
-        if (ctx != null) {
-            String country = firstPresent(ctx, "country", "country_code", "billing_country", "shipping_country");
-            if (country != null && !isUsCountry(country)) return null;
-            String state = firstPresent(ctx, "state", "state_code", "province", "region", "billing_state", "shipping_state");
-            if (state != null && state.trim().matches("[A-Za-z]{2}")) {
-                String upper = state.trim().toUpperCase(Locale.ROOT);
-                if (US_STATES.contains(upper)) return upper;
-            }
+        return ctx == null ? null : stateFromRow(ctx);
+    }
+
+    /** US state from the row's state column (original value), or null when the row is not a US address. */
+    private static String stateFromRow(MaskContext ctx) {
+        String country = firstPresent(ctx, "country", "country_code", "billing_country", "shipping_country");
+        if (country != null && !isUsCountry(country)) return null;
+        String state = firstPresent(ctx, "state", "state_code", "province", "region", "billing_state", "shipping_state");
+        if (state != null && state.trim().matches("[A-Za-z]{2}")) {
+            String upper = state.trim().toUpperCase(Locale.ROOT);
+            if (US_STATES.contains(upper)) return upper;
         }
         return null;
     }

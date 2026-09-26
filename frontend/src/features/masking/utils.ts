@@ -16,6 +16,7 @@ export const maskParamMeta: Record<string, [string | null, string | null]> = {
   DATE_SPLIT: ['THIS column name', 'Role map: dd=dob_day,mm=dob_month,yyyy=dob_year'],
   AGE: ['Shift: +1y -2m +3w +10d', 'Date format'],
   SCRIPT: ['Script name (Policies -> Scripts)', 'Extra arg (script sees it as "param")'],
+  DERIVED: ['Template (built from the masked row)', 'Missing fields'],
   FIRST_NAME: [null, 'Output case'],
   LAST_NAME: [null, 'Output case'],
   FULL_NAME: ['Name format', 'Output case'],
@@ -25,7 +26,7 @@ export const maskParamMeta: Record<string, [string | null, string | null]> = {
   CREDIT_CARD: ['Card mode', 'Card format'],
   COMPANY: [null, 'Output case'],
   ADDRESS_STREET: [null, 'Output case'],
-  ADDRESS_US: ['Address part', 'State handling'],
+  ADDRESS_US: ['Address part', 'Address options'],
   FORMAT_PRESERVE: [null, 'Output case'],
   CHARACTER_MAP: ['Preserve characters', 'Output case'],
   TOKENIZE: ['Token prefix', 'Token length'],
@@ -45,7 +46,7 @@ export const maskParamMeta: Record<string, [string | null, string | null]> = {
   UUID: [null, null],
   DATE_SHIFT: ['Max days', 'Date format'],
   DOB_AGE_BAND: ['Band years', 'Date format'],
-  CITY_STATE_ZIP: ['Part: CITY/STATE/ZIP/FULL', 'State handling'],
+  CITY_STATE_ZIP: ['Part: CITY/STATE/ZIP/FULL', 'Address options'],
   HASH_LOV: ['Seedlist file', 'Output case'],
   FIXED: ['Fixed value', 'Output case'],
   SEQUENCE: ['Prefix', null]
@@ -123,6 +124,15 @@ const optionSets: Record<string, Array<string | [string, string]>> = {
   'State handling': [
     ['PRESERVE_STATE', 'Preserve source state'],
     ['', 'Obfuscate state']
+  ],
+  // Plain choices for editors without the key-column control (the masking editors use AddressOptionsControl).
+  'Address options': [
+    ['PRESERVE_STATE', 'Preserve source state'],
+    ['', 'Obfuscate state']
+  ],
+  'Missing fields': [
+    ['FAIL', 'Stop the run'],
+    ['EMPTY', 'Leave that part empty']
   ],
   'Part: CITY/STATE/ZIP/FULL': ['FULL', 'CITY', 'STATE', 'ZIP'],
   'Token length': ['16', '24', '32', '48', '64'],
@@ -236,6 +246,28 @@ export function optionDataForParam(label: string | null | undefined, scripts: Ma
   });
 }
 
+/** Other column names of the same table, for template and address-key pickers. */
+export function siblingColumns(items: Array<{ tableName?: string | null; columnName?: string | null }>, table?: string | null, self?: string | null) {
+  const wanted = String(table || '').toLowerCase();
+  const own = String(self || '').toLowerCase();
+  const names = items
+    .filter((item) => String(item.tableName || '').toLowerCase() === wanted && item.columnName && item.columnName.toLowerCase() !== own)
+    .map((item) => item.columnName as string);
+  return Array.from(new Set(names)).sort((a, b) => a.localeCompare(b));
+}
+
+/** ADDRESS_US / CITY_STATE_ZIP param2: "PRESERVE_STATE;KEY=customer_id" and its parts. */
+export function parseAddressOptions(raw: string | null | undefined) {
+  const tokens = String(raw || '').split(/[;,]/).map((token) => token.trim()).filter(Boolean);
+  const preserveState = tokens.some((token) => token.toUpperCase() === 'PRESERVE_STATE');
+  const keyToken = tokens.find((token) => /^KEY\s*[=:]/i.test(token));
+  return { preserveState, key: keyToken ? keyToken.replace(/^KEY\s*[=:]\s*/i, '') : '' };
+}
+
+export function composeAddressOptions(preserveState: boolean, key: string) {
+  return [preserveState ? 'PRESERVE_STATE' : '', key.trim() ? `KEY=${key.trim()}` : ''].filter(Boolean).join(';');
+}
+
 export function displayParam(value: string | null | undefined) {
   return value && value !== BLANK_PARAM ? value : '';
 }
@@ -253,6 +285,9 @@ export function defaultMaskParamsForMap(fn: string | null | undefined, pii: stri
     return { param1: pii === 'CITY' ? 'CITY' : pii === 'STATE' ? 'STATE' : pii === 'ZIP' ? 'ZIP' : 'FULL', param2: 'PRESERVE_STATE' };
   }
   if (fn === 'ADDRESS_US') return { param1: 'FULL', param2: 'PRESERVE_STATE' };
+  if (fn === 'DERIVED') return pii === 'FULL_NAME'
+    ? { param1: '${first_name} ${last_name}', param2: 'FAIL' }
+    : { param1: null, param2: 'FAIL' };
   if (fn === 'FULL_NAME') return { param1: 'FIRST LAST', param2: 'PROPER' };
   if (fn === 'EMAIL') return { param1: 'NAME_SAFE', param2: 'SAFE_DOMAIN' };
   if (fn === 'PHONE') return { param1: 'FORMAT_PRESERVE', param2: 'PRESERVE_COUNTRY' };
@@ -307,6 +342,7 @@ export function numberOrNull(value: string | number | null | undefined) {
 
 export function functionSummary(fn: string) {
   if (fn === 'SCRIPT') return 'Run a governed Lua masking exit by script name.';
+  if (fn === 'DERIVED') return 'Build the column from other masked fields of the row, e.g. ${first_name} ${last_name} or ${card | right(4)}.';
   if (fn === 'TOKENIZE') return 'Irreversible deterministic HMAC token with configurable length and prefix.';
   if (fn === 'SECURE_LOOKUP') return 'Stable cryptographic substitution from an approved list or seedlist.';
   if (fn === 'DIRECT_LOOKUP') return 'Exact join-style replacement from source keys to governed lookup values.';
@@ -322,7 +358,7 @@ export function functionSummary(fn: string) {
   if (fn.includes('NAME')) return 'Deterministic semantic substitution with reusable salts.';
   if (fn === 'EMAIL') return 'Safe email output with domain and local-part modes.';
   if (fn === 'SSN' || fn === 'CREDIT_CARD') return 'Valid-looking protected identifier with format controls.';
-  if (fn.includes('ADDRESS') || fn.includes('CITY')) return 'Geographic substitution with state/part controls.';
+  if (fn.includes('ADDRESS') || fn.includes('CITY')) return 'Geographic substitution with state/part controls; a key column keeps street, city, state, ZIP and full address on one fake address.';
   if (fn.includes('DATE') || fn.includes('AGE')) return 'Date-safe masking with shift or age-band behavior.';
   if (fn.includes('HASH')) return 'Deterministic tokenization / lookup style masking.';
   return 'Reusable masking function available to policies, DataScope, and scripts.';

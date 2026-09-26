@@ -24,6 +24,23 @@
 - Structured containers are excluded from bulk decisions. Review XML/JSON logical paths separately; All columns links back to the same structured review rather than approving the container wholesale.
 - Existing discovery.manage authorization remains required. Failed/loading findings cannot be bulk classified or exported as if they were a successful empty result.
 
+### Manual marks and Not PII
+
+- Every classification records its **origin**: `SCAN` (found by the scanner) or `MANUAL` (a reviewer used
+  **Mark PII** on a column the scanner did not flag). Flyway **V117** adds the column; existing
+  `MANUAL_PII` rows are backfilled as `MANUAL`. Earlier manual marks that chose a specific PII type
+  cannot be told apart from scanner findings and keep the scanner behaviour below.
+- **Not PII on a manual mark is an undo.** The classification is removed (single, bulk and reject-all
+  paths alike), `CLASSIFICATION_MANUAL_REMOVED` is written to the audit log with the column, type and
+  previous status, and the column returns to *Not classified · Configure to classify · Mark PII*.
+- **Not PII on a scanner finding is recorded.** The row stays `REJECTED` so rescans keep the decision
+  and evidence packs show it as reviewed. Its masking cell reads **Not masked**; the stored function is
+  kept only so **Mark PII again** restores it. A masking rule is shown as active only on a column that
+  is currently PII.
+- Configuring an existing scanner finding through the column editor keeps it a scanner finding. A column
+  the scanner later finds on its own becomes `SCAN`.
+- Masking policies were, and still are, generated from `APPROVED` classifications only.
+
 ## Privacy boundary
 
 Samples in the active Findings and All columns views are hidden until explicitly revealed; reveal state is not stored. This is **presentation privacy**, not a new backend access-control or sample-reveal audit feature. The existing discovery.read response still contains samples. A separately authorized/audited sample endpoint would be required for stronger protection. CSV does not include sample values.

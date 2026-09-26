@@ -10,7 +10,9 @@ public final class DiagnosticSafety {
             "engine", "engineRunId", "eventType", "loaderStrategy", "rowsRead", "rowsWritten", "rowsProcessed",
             "rowsRejected", "rowsTotal", "plannedRows", "chunk", "attempt", "elapsedMs", "httpStatus",
             "sqlState", "vendorCode", "expectedType", "actualType", "mappingVersion", "ruleId", "fileId",
-            "snapshotId", "executionPlanId", "executionRunId", "entityId", "batchSize", "eventCount", "actorUserId", "nodeStatus");
+            "snapshotId", "executionPlanId", "executionRunId", "entityId", "batchSize", "eventCount", "actorUserId", "nodeStatus",
+            // Target transaction log (synthetic loads): object names and counts only, never SQL or values.
+            "target", "commit", "commits", "operation", "rowsCommitted", "rowsRolledBack", "outcome");
 
     public static String text(String value, int max) {
         if (value == null) return "";

@@ -9,6 +9,7 @@ import { IconActivity, IconAlertTriangle, IconArrowRight, IconCheck, IconClock, 
 import { apiFetch } from '@/lib/api';
 import { keys } from '@/lib/keys';
 import styles from './dashboard.module.css';
+import { ExecutiveOverviewPanel } from './executive-overview';
 
 type Auth = { authenticated: boolean; user?: { permissions: string[] } };
 type Category = 'ALL' | 'ACTIVE' | 'ATTENTION' | 'APPROVAL' | 'COMPLETED' | 'OTHER';
@@ -27,7 +28,7 @@ export function DashboardPage() {
   const permissions = auth.data?.authenticated ? auth.data.user?.permissions || [] : [];
   const admin = permissions.includes('admin.all');
   const can = (permission: string) => admin || permissions.includes(permission);
-  const [tab, setTab] = useState<string | null>('operations');
+  const [tab, setTab] = useState<string | null>('overview');
   const [days, setDays] = useState('7');
   const [module, setModule] = useState('');
   const [search, setSearch] = useState('');
@@ -38,7 +39,7 @@ export function DashboardPage() {
   const overview = useQuery({
     queryKey: ['dashboard-operations', days, module, query, category, offset],
     queryFn: () => apiFetch<Overview>(`/api/diagnostics/overview?${new URLSearchParams({ days, module, q: query, category, offset: String(offset) })}`),
-    enabled: can('audit.read') && tab !== 'workspace', refetchInterval: paused ? false : 10000, retry: false
+    enabled: can('audit.read') && (tab === 'operations' || tab === 'health'), refetchInterval: paused ? false : 10000, retry: false
   });
   const choose = (value: Category) => { setCategory(value); setOffset(0); };
   const quickActions = [
@@ -54,7 +55,8 @@ export function DashboardPage() {
       <Group gap={6}>{quickActions.map(a => <Button key={a.href} component={Link} href={a.href} variant={a.href === '/self-service' ? 'filled' : 'default'} size="xs" leftSection={<a.icon size={15}/>}>{a.label}</Button>)}</Group>
     </Group>
     <Tabs value={tab} onChange={setTab} keepMounted={false}>
-      <Tabs.List mb="md"><Tabs.Tab value="operations">Operations</Tabs.Tab><Tabs.Tab value="workspace">Saved work</Tabs.Tab>{admin && <Tabs.Tab value="health">Diagnostics health</Tabs.Tab>}</Tabs.List>
+      <Tabs.List mb="md"><Tabs.Tab value="overview">Overview</Tabs.Tab><Tabs.Tab value="operations">Operations</Tabs.Tab><Tabs.Tab value="workspace">Saved work</Tabs.Tab>{admin && <Tabs.Tab value="health">Diagnostics health</Tabs.Tab>}</Tabs.List>
+      <Tabs.Panel value="overview"><ExecutiveOverviewPanel /></Tabs.Panel>
       <Tabs.Panel value="operations">
         {!can('audit.read') ? <Paper withBorder p="lg"><Title order={3} size="h4">Run history needs diagnostics access</Title><Text c="dimmed" size="sm" mt="xs">Ask your administrator for audit.read and the relevant module permission. You can still open the work available to you.</Text><Button mt="md" variant="light" onClick={() => setTab('workspace')}>Browse saved work</Button></Paper> : <Stack gap="sm">
           <div className={styles.filters}>

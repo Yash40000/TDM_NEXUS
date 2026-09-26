@@ -4,6 +4,7 @@ import io.forgetdm.common.ApiException;
 import io.forgetdm.core.mask.MaskContext;
 import io.forgetdm.core.mask.MaskFunction;
 import io.forgetdm.core.mask.MaskingEngine;
+import io.forgetdm.core.mask.MaskingSemantics;
 import io.forgetdm.core.mask.StructuredMaskingCodec;
 import io.forgetdm.dataset.DataSetDefinitionEntity;
 import io.forgetdm.dataset.DataSetService;
@@ -23,7 +24,6 @@ import java.sql.SQLXML;
 import java.sql.Statement;
 import java.util.Base64;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -97,8 +97,11 @@ public class DataScopeMaskPreviewService {
 
         // Same ordering trick as the job engine: name columns first so EMAIL NAME_SAFE can read
         // ctx.maskedOf("first_name"/"last_name") composed in the same row.
-        List<PreviewColumn> ordered = new ArrayList<>(cols);
-        ordered.sort(Comparator.comparingInt(c -> maskOrder(ruleFor(c, ruleByCol))));
+        // Same order as a job: names first, then the rest, then SCRIPT/FULL_NAME/EMAIL, then DERIVED templates.
+        List<PreviewColumn> ordered = MaskingSemantics.evaluationOrder(cols,
+                c -> { MaskingRuleEntity r = ruleFor(c, ruleByCol); return r == null || !"USE_POLICY".equals(normAction(c.action())) ? null : r.getFunction(); },
+                PreviewColumn::targetColumn,
+                c -> { MaskingRuleEntity r = ruleFor(c, ruleByCol); return r == null ? null : r.getParam1(); });
 
         int limit = Math.min(MAX_PREVIEW_ROWS, req.rows() == null || req.rows() <= 0 ? 5 : req.rows());
         MaskingEngine eng = engine.withSeed(req.seed());
@@ -140,15 +143,21 @@ public class DataScopeMaskPreviewService {
                             masked = original;
                         } else {
                             String col = rule.getColumnName() != null ? rule.getColumnName() : c.sourceColumn();
-                            masked = rule.getStructuredConfig() != null && !rule.getStructuredConfig().isBlank()
-                                    ? eng.maskStructured(rule.getStructuredConfig(), original, ctx)
-                                    : eng.mask(MaskFunction.valueOf(rule.getFunction()),
-                                        ProvisioningService.saltFor(rule, req.table(), col, Map.of()),
-                                        original, rule.getParam1(), rule.getParam2(), ctx);
-                            ctx.masked.put(c.targetColumn().toLowerCase(Locale.ROOT), masked);
+                            try {
+                                masked = rule.getStructuredConfig() != null && !rule.getStructuredConfig().isBlank()
+                                        ? eng.maskStructured(rule.getStructuredConfig(), original, ctx)
+                                        : eng.mask(MaskFunction.valueOf(rule.getFunction()),
+                                            ProvisioningService.saltFor(rule, req.table(), col, Map.of()),
+                                            original, rule.getParam1(), rule.getParam2(), ctx);
+                            } catch (io.forgetdm.core.expr.FieldTemplate.MissingFieldException missing) {
+                                // Template messages name fields only, never row values.
+                                throw ApiException.bad(c.targetColumn() + ": " + missing.getMessage());
+                            }
                         }
                     }
                 }
+                // Every output (copied, literal or masked) is what DERIVED / SCRIPT columns read.
+                if (masked != null) ctx.masked.put(c.targetColumn().toLowerCase(Locale.ROOT), masked);
                 maskedByTarget.put(c.targetColumn().toLowerCase(Locale.ROOT), masked);
             }
             List<Map<String, String>> cells = new ArrayList<>();
@@ -175,15 +184,6 @@ public class DataScopeMaskPreviewService {
         MaskingRuleEntity rule = c.sourceColumn() == null ? null
                 : ruleByCol.get(c.sourceColumn().toLowerCase(Locale.ROOT));
         return rule != null ? rule : ruleByCol.get(c.targetColumn().toLowerCase(Locale.ROOT));
-    }
-
-    private static int maskOrder(MaskingRuleEntity rule) {
-        if (rule == null) return 1;
-        return switch (rule.getFunction()) {
-            case "FIRST_NAME", "LAST_NAME" -> 0;
-            case "FULL_NAME", "EMAIL", "SCRIPT" -> 2;
-            default -> 1;
-        };
     }
 
     private static String normAction(String action) {

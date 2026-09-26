@@ -9,6 +9,7 @@ import { apiPost } from '@/lib/api';
 import { usePermissions } from '@/lib/use-permissions';
 import type { GeneratorSpec, SyntheticDraft } from '../types';
 import { GENERATOR_FALLBACKS, generatorName, safeInputValue, technicalInputProps } from '../utils';
+import { findSpec, GeneratorParamFields, paramFields } from './generator-params';
 
 type GeneratorCatalogPanelProps = {
   generators: GeneratorSpec[];
@@ -102,21 +103,24 @@ const FALLBACK_DETAILS: Record<string, Partial<CatalogItem>> = {
     description: 'Valid-looking SSN shape with invalid ranges avoided.',
     example: '318-42-0911'
   },
-  CREDIT_CARD: {
+  CREDIT_CARD_VISA: {
     category: 'Finance',
     description: 'Luhn-valid test card number shape.',
     example: '4111111111111111'
   },
-  ADDRESS_US: {
+  ADDRESS_BY_COUNTRY: {
     category: 'Location',
-    description: 'Coherent US-style street/city/state/zip value.',
-    param1: 'part',
+    description: 'Street, city, state and postcode of one place; agrees with CITY/STATE/POSTAL_BY_COUNTRY in the same row.',
+    param1: 'country',
+    param2: 'states',
     example: '42 Cedar Ave, Austin, TX 78701'
   },
-  CITY_STATE_ZIP: {
+  CITY_BY_COUNTRY: {
     category: 'Location',
-    description: 'Coherent city, state, and ZIP combination.',
-    example: 'Austin, TX 78701'
+    description: 'City of the row\'s location; agrees with the other *_BY_COUNTRY fields of the row.',
+    param1: 'country',
+    param2: 'states',
+    example: 'Austin'
   },
   INT_RANGE: {
     category: 'Distribution',
@@ -334,9 +338,9 @@ export function GeneratorCatalogPanel({ generators, draft }: GeneratorCatalogPan
                     <code>{item.example || 'Generated at run time'}</code>
                   </div>
                   <div className="syn-generator-meta">
-                    {[item.param1 && `Param 1: ${item.param1}`, item.param2 && `Param 2: ${item.param2}`]
-                      .filter(Boolean)
-                      .join('  |  ') || 'No parameters required'}
+                    {paramFields(findSpec(generators, item.name)).length
+                      ? `Settings: ${paramFields(findSpec(generators, item.name)).map((field) => field.label + (field.required ? ' (required)' : '')).join(', ')}`
+                      : 'No settings needed'}
                   </div>
                   <Group justify="space-between" align="center" gap="xs" mt="auto">
                     {item.used ? (
@@ -383,23 +387,19 @@ export function GeneratorCatalogPanel({ generators, draft }: GeneratorCatalogPan
 
             <div className="syn-generator-try">
               <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
-                {selectedItem.param1 ? (
-                  <TextInput
-                    {...technicalInputProps}
-                    label={`Param 1 - ${selectedItem.param1}`}
-                    placeholder="Optional"
-                    value={tryState.param1}
-                    onChange={(event) => setTryState((current) => ({ ...current, param1: safeInputValue(event) }))}
-                  />
-                ) : null}
-                {selectedItem.param2 ? (
-                  <TextInput
-                    {...technicalInputProps}
-                    label={`Param 2 - ${selectedItem.param2}`}
-                    placeholder="Optional"
-                    value={tryState.param2}
-                    onChange={(event) => setTryState((current) => ({ ...current, param2: safeInputValue(event) }))}
-                  />
+                {paramFields(findSpec(generators, selectedItem.name)).length ? (
+                  <div style={{ gridColumn: '1 / -1' }}>
+                    <GeneratorParamFields
+                      fields={paramFields(findSpec(generators, selectedItem.name))}
+                      param1={tryState.generator === selectedItem.name ? tryState.param1 : ''}
+                      param2={tryState.generator === selectedItem.name ? tryState.param2 : ''}
+                      onChange={(patch) => setTryState((current) => ({
+                        ...current,
+                        ...(current.generator === selectedItem.name ? {} : { generator: selectedItem.name, param1: '', param2: '', values: [] }),
+                        ...patch
+                      }))}
+                    />
+                  </div>
                 ) : null}
                 <TextInput
                   {...technicalInputProps}

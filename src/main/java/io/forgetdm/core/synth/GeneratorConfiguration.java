@@ -67,7 +67,10 @@ public final class GeneratorConfiguration {
                 required(p1, "DATE_AFTER requires a referenced date column");
                 boundedInteger(p2, 365, 0, Integer.MAX_VALUE - 1, "DATE_AFTER maximum days");
             }
-            case "TEMPLATE" -> required(p1, "TEMPLATE requires an expression");
+            case "TEMPLATE" -> {
+                required(p1, "TEMPLATE requires an expression");
+                io.forgetdm.core.expr.FieldTemplate.compile(p1);   // syntax and function names, with a clear message
+            }
             case "CASE" -> {
                 required(p1, "CASE requires a referenced column");
                 required(p2, "CASE requires a value=replacement mapping");

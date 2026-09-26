@@ -1,5 +1,6 @@
 package io.forgetdm.provision;
 
+import io.forgetdm.common.ApiException;
 import io.forgetdm.core.synth.Generators;
 import org.springframework.web.bind.annotation.*;
 
@@ -20,9 +21,10 @@ public class SyntheticController {
         this.profiler = profiler;
     }
 
+    /** Generator catalogue with typed parameter descriptions for the designer's parameter editor. */
     @GetMapping("/generators")
-    public List<Generators.GeneratorSpec> generators() {
-        return Generators.catalogDetails();
+    public List<io.forgetdm.core.synth.GeneratorParameters.GeneratorDetail> generators() {
+        return io.forgetdm.core.synth.GeneratorParameters.catalog();
     }
 
     /** Profile a real table and suggest realistic generators/params for each column (learn from production). */
@@ -50,6 +52,31 @@ public class SyntheticController {
         return gen.startGenerate(plan);
     }
 
+    /** Suggestions for fields that should agree in a row (full name, email, address, age, card last four). */
+    @PostMapping("/consistency-check")
+    public Map<String, Object> consistencyCheck(@RequestBody SyntheticGenService.GenPlan plan) {
+        return gen.consistencyCheck(plan);
+    }
+
+    /**
+     * Render a TEMPLATE with sample values for the designer: {template, values:{field:value}} →
+     * {fields, output} or {fields?, error}. Unknown fields render empty, as in a run.
+     */
+    @PostMapping("/template/preview")
+    public Map<String, Object> templatePreview(@RequestBody Map<String, Object> body) {
+        Object template = body == null ? null : body.get("template");
+        Map<String, String> values = new java.util.LinkedHashMap<>();
+        if (body != null && body.get("values") instanceof Map<?, ?> raw) {
+            if (raw.size() > 200) throw ApiException.bad("At most 200 sample values");
+            raw.forEach((k, v) -> {
+                String value = v == null ? null : String.valueOf(v);
+                if (value != null && value.length() > 512) throw ApiException.bad("Sample values are limited to 512 characters");
+                values.put(String.valueOf(k), value);
+            });
+        }
+        return SyntheticGenService.templatePreview(template == null ? null : String.valueOf(template), values);
+    }
+
     @PostMapping("/plan-summary")
     public Map<String, Object> planSummary(@RequestBody SyntheticGenService.GenPlan plan) {
         return gen.planSummary(plan);
@@ -63,6 +90,33 @@ public class SyntheticController {
     @GetMapping("/jobs/{id}")
     public Map<String, Object> generateJob(@PathVariable String id) {
         return gen.generateJob(id);
+    }
+
+    /** Transaction log of a run: phases, commits / rollbacks per table, target statements, outcome. */
+    @GetMapping("/jobs/{id}/log")
+    public Map<String, Object> generateJobLog(@PathVariable String id, @RequestParam(defaultValue = "0") long after) {
+        return gen.jobTransactionLog(id, after);
+    }
+
+    /** Names, sizes and row counts of a run's generated files; content is only served by /download. */
+    @GetMapping("/jobs/{id}/files")
+    public Map<String, Object> generateJobFiles(@PathVariable String id) {
+        return gen.jobOutputFiles(id);
+    }
+
+    /** Generated CSV / JSON / SQL files of a finished run: one file as-is, several as a ZIP. */
+    @GetMapping("/jobs/{id}/download")
+    public org.springframework.http.ResponseEntity<byte[]> downloadJobOutput(@PathVariable String id,
+                                                                            @RequestParam(required = false) String file) {
+        SyntheticGenService.JobOutput output = gen.jobOutput(id, file);
+        return org.springframework.http.ResponseEntity.ok()
+                .header(org.springframework.http.HttpHeaders.CONTENT_DISPOSITION,
+                        org.springframework.http.ContentDisposition.attachment()
+                                .filename(output.fileName(), java.nio.charset.StandardCharsets.UTF_8).build().toString())
+                .header("X-Content-Type-Options", "nosniff")
+                .header(org.springframework.http.HttpHeaders.CACHE_CONTROL, "no-store")
+                .contentType(org.springframework.http.MediaType.parseMediaType(output.contentType()))
+                .body(output.bytes());
     }
 
     @PostMapping("/jobs/{id}/cancel")
@@ -142,9 +196,16 @@ public class SyntheticController {
         int rows = Math.max(1, Math.min(25, (int) longOr(body.get("rows"), 5L)));
 
         Random rng = new Random(seed);
-        var fn = Generators.of(generator, param1, param2, seed, "preview." + generator);
         List<String> values = new ArrayList<>();
-        for (long i = 1; i <= rows; i++) values.add(fn.apply(i, rng));
+        try {
+            var fn = Generators.of(generator, param1, param2, seed, "preview." + generator);
+            for (long i = 1; i <= rows; i++) values.add(fn.apply(i, rng));
+        } catch (IllegalArgumentException | ArithmeticException invalid) {
+            // Configuration messages are produced by the generator library itself (no data), so the
+            // designer can show exactly which parameter is wrong instead of a generic server error.
+            throw io.forgetdm.common.ApiException.bad(invalid.getMessage() == null
+                    ? "These generator settings are not valid." : invalid.getMessage());
+        }
         return Map.of("generator", generator, "values", values);
     }
 

@@ -73,11 +73,11 @@ public final class MaskingRuleValidator {
             case ADDRESS_US -> {
                 optionalChoice(param1, "ADDRESS_US param1", Set.of(
                         "FULL", "LINE1", "LINE2", "CITY", "STATE", "ZIP", "COUNTRY"));
-                optionalChoice(param2, "ADDRESS_US param2", Set.of("PRESERVE_STATE"));
+                validateAddressMode(param2, "ADDRESS_US param2");
             }
             case CITY_STATE_ZIP -> {
                 optionalChoice(param1, "CITY_STATE_ZIP param1", Set.of("FULL", "CITY", "STATE", "ZIP"));
-                optionalChoice(param2, "CITY_STATE_ZIP param2", Set.of("PRESERVE_STATE"));
+                validateAddressMode(param2, "CITY_STATE_ZIP param2");
             }
             case CHARACTER_MAP -> {
                 validatePreserveRanges(param1);
@@ -87,6 +87,12 @@ public final class MaskingRuleValidator {
             case DIRECT_LOOKUP -> require(param1, "DIRECT_LOOKUP param1 needs source=>replacement pairs or @value-list");
             case HASH_LOOKUP -> require(param1, "HASH_LOOKUP param1 needs replacement rows or @value-list");
             case SCRIPT -> require(param1, "SCRIPT param1 needs a saved script name");
+            case DERIVED -> {
+                require(param1, "DERIVED param1 needs a template, e.g. ${first_name} ${last_name}");
+                try { io.forgetdm.core.expr.FieldTemplate.compile(param1); }
+                catch (IllegalArgumentException e) { throw ApiException.bad("DERIVED template: " + e.getMessage()); }
+                optionalChoice(param2, "DERIVED param2", Set.of("FAIL", "EMPTY"));
+            }
             case BY_INDICATOR -> validateIndicatorMap(param1, param2);
             case PARTIAL_MASK -> validatePartialMask(param1, param2);
             case PHONE_SPLIT -> validateSplitColumns(fn, param1, param2, 2);
@@ -308,4 +314,19 @@ public final class MaskingRuleValidator {
         if (value == null || value.isBlank()) throw ApiException.bad(message);
     }
 
+
+    /**
+     * PRESERVE_STATE (or OBFUSCATE_ALL, the default) and/or KEY=column, separated by ; or ,
+     * (e.g. "PRESERVE_STATE;KEY=customer_id").
+     */
+    private static void validateAddressMode(String param2, String label) {
+        if (param2 == null || param2.isBlank()) return;
+        for (String token : param2.split("[;,]")) {
+            String t = token.trim();
+            if (t.isEmpty() || t.equalsIgnoreCase("PRESERVE_STATE") || t.equalsIgnoreCase("OBFUSCATE_ALL")) continue;
+            String upper = t.toUpperCase(Locale.ROOT);
+            if ((upper.startsWith("KEY=") || upper.startsWith("KEY:")) && t.substring(4).trim().matches("[A-Za-z_][A-Za-z0-9_$#.]{0,127}")) continue;
+            throw ApiException.bad(label + " accepts PRESERVE_STATE and KEY=<column>, got '" + t + "'");
+        }
+    }
 }

@@ -14,7 +14,8 @@ import java.util.Set;
 @RequestMapping("/api/unstructured")
 public class UnstructuredFunctionController {
     private static final Set<MaskFunction> ROW_DEPENDENT = Set.of(
-            MaskFunction.BY_INDICATOR, MaskFunction.PHONE_SPLIT, MaskFunction.SSN_SPLIT, MaskFunction.DATE_SPLIT);
+            MaskFunction.BY_INDICATOR, MaskFunction.PHONE_SPLIT, MaskFunction.SSN_SPLIT, MaskFunction.DATE_SPLIT,
+            MaskFunction.DERIVED);
     private final MaskingScriptService scripts;
     public UnstructuredFunctionController(MaskingScriptService scripts) { this.scripts = scripts; }
     public record ScriptOption(String name, String description) {}

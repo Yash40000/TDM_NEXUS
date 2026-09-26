@@ -193,6 +193,50 @@ public class RunDiagnostics {
                 "effectiveLevel", effectiveMode(run), "retentionDays", 45);
     }
 
+    /**
+     * Events of one engine run, for that engine's own page. The engine has already checked that the
+     * caller may see the run, so audit.read is not required here; developer detail (frames, trace)
+     * is never returned. Context is the allow-listed, redacted map written by {@link #emit}.
+     */
+    public Map<String, Object> nativeRunEvents(String module, String nativeId, long after, int limit) {
+        int pageSize = Math.max(1, Math.min(limit, 1000));
+        Map<String, Object> out = new LinkedHashMap<>();
+        var runs = jdbc.queryForList("SELECT id,observed_status,event_count,suppressed_count,created_at,updated_at FROM diagnostic_run WHERE module=? AND native_run_id=?",
+                code(module, 40), DiagnosticSafety.text(nativeId, 160));
+        if (runs.isEmpty()) {
+            out.put("recorded", false); out.put("events", List.of()); out.put("hasMore", false); out.put("nextAfter", Math.max(0, after));
+            out.put("retentionDays", 45);
+            return out;
+        }
+        Map<String, Object> run = runs.get(0);
+        List<Map<String, Object>> rows = jdbc.queryForList("SELECT id,occurred_at,severity,event_type,observed_status,message,context_json,error_reference FROM diagnostic_event "
+                        + "WHERE run_id=? AND id>? AND occurred_at>=? ORDER BY id LIMIT ?",
+                run.get("id"), Math.max(0, after), Timestamp.from(Instant.now().minus(45, ChronoUnit.DAYS)), pageSize + 1);
+        boolean more = rows.size() > pageSize; if (more) rows.remove(pageSize);
+        List<Map<String, Object>> events = new ArrayList<>();
+        for (Map<String, Object> row : rows) {
+            Map<String, Object> event = new LinkedHashMap<>();
+            event.put("id", row.get("id"));
+            Object at = row.get("occurred_at");
+            event.put("occurredAt", at instanceof Timestamp t ? t.toInstant().toString() : String.valueOf(at));
+            event.put("severity", row.get("severity"));
+            event.put("type", row.get("event_type"));
+            event.put("status", row.get("observed_status"));
+            event.put("message", row.get("message"));
+            event.put("context", decode(String.valueOf(row.get("context_json"))));
+            if (row.get("error_reference") != null) event.put("errorReference", row.get("error_reference"));
+            events.add(event);
+        }
+        out.put("recorded", true);
+        out.put("events", events);
+        out.put("hasMore", more);
+        out.put("nextAfter", events.isEmpty() ? Math.max(0, after) : events.get(events.size() - 1).get("id"));
+        out.put("eventCount", run.get("event_count"));
+        out.put("suppressedCount", run.get("suppressed_count"));
+        out.put("retentionDays", 45);
+        return out;
+    }
+
     public Map<String, Object> configure(String id, String requested, int minutes) {
         AccessPrincipal p = principal(); if (!p.isAdmin()) throw ApiException.forbidden("Only administrators can enable diagnostic trace");
         visible(id, p);

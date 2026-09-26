@@ -11,8 +11,10 @@ import { useConfirm } from '@/components/confirm';
 import { keys } from '@/lib/keys';
 import { usePermissions } from '@/lib/use-permissions';
 import type { SyntheticJob, SyntheticPlan } from '../types';
-import { downloadTextFile, formatRows, formatTime, isJobDone, jobTone } from '../utils';
+import { downloadJobOutput, formatRows, formatTime, hasJobOutput, isJobDone, jobTone } from '../utils';
 import { FootballProgress } from './football-progress';
+import { RunOutputCard } from './run-output-card';
+import { RunLogPanel } from './run-transaction-log';
 
 type JobHistoryPanelProps = {
   jobs: SyntheticJob[];
@@ -65,6 +67,15 @@ export function JobHistoryPanel({ jobs, selectedJobId, activePlan, onSelectJob }
     }
   };
 
+  const downloadOutput = async (job: SyntheticJob) => {
+    try {
+      const name = await downloadJobOutput(job.id);
+      notifications.show({ color: 'green', title: 'Download started', message: name });
+    } catch (error) {
+      notifications.show({ color: 'red', title: 'Download failed', message: error instanceof Error ? error.message : 'Download failed' });
+    }
+  };
+
   const partitionAction = async (jobId: string, partitionId: string, action: 'cancel' | 'retry') => {
     if (action === 'cancel' ? !canCancelJobs : !canRetryPartitions) return;
     try {
@@ -107,6 +118,7 @@ export function JobHistoryPanel({ jobs, selectedJobId, activePlan, onSelectJob }
             onOpenMatch={(id) => setMatchJobId(id)}
             onOpenLog={(id) => setLogJobId(id)}
             onCancel={(id) => void cancelJob(id)}
+            onDownload={(job) => void downloadOutput(job)}
           />
         </Stack>
       </Modal>
@@ -169,14 +181,20 @@ export function JobHistoryPanel({ jobs, selectedJobId, activePlan, onSelectJob }
               Cancel run
             </Button>
           ) : null}
-          {canExport && monitoredJob?.result?.files?.length ? (
-            <Button
-              variant="light"
-              leftSection={<IconDownload size={16} />}
-              onClick={() => monitoredJob.result?.files?.forEach((file) => downloadTextFile(file.name, file.content))}
-            >
-              Download files
-            </Button>
+          {monitoredJob && isJobDone(monitoredJob.status) && hasJobOutput(monitoredJob) ? (
+            <Tooltip label={canExport ? 'Download the generated files' : 'Downloading generated files needs the synthetic.export permission.'}>
+              <span>
+                <Button
+                  variant="light"
+                  color="green"
+                  leftSection={<IconDownload size={16} />}
+                  disabled={!canExport}
+                  onClick={() => void downloadOutput(monitoredJob)}
+                >
+                  Download files
+                </Button>
+              </span>
+            </Tooltip>
           ) : null}
           <Button variant="light" leftSection={<IconRefresh size={16} />} onClick={() => queryClient.invalidateQueries({ queryKey: keys.synthetic.jobs })}>
             Refresh
@@ -196,6 +214,7 @@ export function JobHistoryPanel({ jobs, selectedJobId, activePlan, onSelectJob }
         onPartitionAction={monitoredJob && (canCancelJobs || canRetryPartitions) ? (partitionId, action) => void partitionAction(monitoredJob.id, partitionId, action) : undefined}
       />
 
+      <RunOutputCard job={monitoredJob} canExport={canExport} />
     </Stack>
   );
 }
@@ -209,7 +228,8 @@ function HistoryTable({
   onSelectJob,
   onOpenMatch,
   onOpenLog,
-  onCancel
+  onCancel,
+  onDownload
 }: {
   jobs: SyntheticJob[];
   selectedJob: SyntheticJob | null;
@@ -220,6 +240,7 @@ function HistoryTable({
   onOpenMatch: (id: string) => void;
   onOpenLog: (id: string) => void;
   onCancel: (id: string) => void;
+  onDownload: (job: SyntheticJob) => void;
 }) {
   return (
     <div className="forge-grid-panel syn-history-table-wrap">
@@ -303,15 +324,17 @@ function HistoryTable({
                           <IconX size={16} />
                         </ActionIcon>
                       ) : null}
-                      {canExport && job.result?.files?.length ? (
-                        <ActionIcon
-                          variant="light"
-                          title="Download generated files"
-                          aria-label={`Download files from ${job.dataset || job.id}`}
-                          onClick={() => job.result?.files?.forEach((file) => downloadTextFile(file.name, file.content))}
-                        >
-                          <IconDownload size={16} />
-                        </ActionIcon>
+                      {canExport && isJobDone(job.status) && hasJobOutput(job) ? (
+                        <Tooltip label="Download generated files">
+                          <ActionIcon
+                            variant="light"
+                            color="green"
+                            aria-label={`Download files from ${job.dataset || job.id}`}
+                            onClick={() => onDownload(job)}
+                          >
+                            <IconDownload size={16} />
+                          </ActionIcon>
+                        </Tooltip>
                       ) : null}
                     </Group>
                   </td>
@@ -329,150 +352,4 @@ function HistoryTable({
       </ScrollArea>
     </div>
   );
-}
-
-type RunLogEntry = {
-  time?: string | null;
-  level: 'INFO' | 'SUCCESS' | 'WARN' | 'ERROR';
-  source: string;
-  message: string;
-  detail?: string;
-};
-
-function RunLogPanel({ job, canExport }: { job?: SyntheticJob | null; canExport: boolean }) {
-  const entries = useMemo(() => buildRunLog(job), [job]);
-  if (!job) {
-    return <Text c="dimmed">Select a run to inspect its log.</Text>;
-  }
-
-  const logText = entries
-    .map((entry) => `${entry.time || '-'} [${entry.level}] ${entry.source} - ${entry.message}${entry.detail ? ` | ${entry.detail}` : ''}`)
-    .join('\n');
-
-  return (
-    <Stack gap="md" className="syn-run-log-workspace">
-      <Group justify="space-between" align="flex-start">
-        <div>
-          <Group gap="xs">
-            <Text fw={900} size="lg">{job.dataset || 'Synthetic run'}</Text>
-            <Badge color={jobTone(job.status)} variant="light">{job.status || 'UNKNOWN'}</Badge>
-          </Group>
-          <Text size="sm" c="dimmed">
-            Persisted job, stage, and partition evidence for run {job.id}.
-          </Text>
-        </div>
-        {canExport ? (
-          <Button
-            variant="light"
-            leftSection={<IconDownload size={16} />}
-            onClick={() => downloadTextFile(`${job.dataset || 'synthetic'}-${job.id}-run.log`, logText)}
-          >
-            Download log
-          </Button>
-        ) : null}
-      </Group>
-
-      <div className="syn-run-log-summary">
-        <LogMetric label="Started" value={formatTime(job.startedAt)} />
-        <LogMetric label="Finished" value={formatTime(job.finishedAt)} />
-        <LogMetric label="Rows" value={`${formatRows(job.rowsDone)} / ${formatRows(job.rowsTotal || job.plannedRows)}`} />
-        <LogMetric label="Partitions" value={String(job.partitions?.length || 0)} />
-      </div>
-
-      <div className="forge-grid-panel syn-run-log-table-wrap">
-        <ScrollArea h="calc(100vh - 285px)">
-          <table className="forge-table syn-run-log-table">
-            <thead>
-              <tr>
-                <th>Time</th>
-                <th>Level</th>
-                <th>Source</th>
-                <th>Event</th>
-                <th>Detail</th>
-              </tr>
-            </thead>
-            <tbody>
-              {entries.map((entry, index) => (
-                <tr key={`${entry.source}-${entry.time || index}-${index}`}>
-                  <td>{formatTime(entry.time)}</td>
-                  <td><Badge size="xs" color={logTone(entry.level)} variant="light">{entry.level}</Badge></td>
-                  <td><Text size="sm" fw={750}>{entry.source}</Text></td>
-                  <td>{entry.message}</td>
-                  <td><Text size="sm" c={entry.level === 'ERROR' ? 'red' : 'dimmed'}>{entry.detail || '-'}</Text></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </ScrollArea>
-      </div>
-    </Stack>
-  );
-}
-
-function LogMetric({ label, value }: { label: string; value: string }) {
-  return (
-    <div>
-      <span>{label}</span>
-      <b>{value || '-'}</b>
-    </div>
-  );
-}
-
-function buildRunLog(job?: SyntheticJob | null): RunLogEntry[] {
-  if (!job) return [];
-  const entries: RunLogEntry[] = [
-    {
-      time: job.startedAt,
-      level: 'INFO',
-      source: 'Run',
-      message: 'Synthetic generation started',
-      detail: `${job.tableCount || 0} table(s) · ${formatRows(job.plannedRows)} planned rows · ${job.executionMode || 'SINGLE'}`
-    }
-  ];
-
-  if (job.stage || job.message) {
-    entries.push({
-      time: job.updatedAt,
-      level: job.error ? 'ERROR' : isJobDone(job.status) ? 'SUCCESS' : 'INFO',
-      source: job.currentTable || 'Coordinator',
-      message: job.stage || job.status || 'Progress update',
-      detail: job.message || job.detail || undefined
-    });
-  }
-
-  for (const partition of job.partitions || []) {
-    const status = String(partition.status || 'QUEUED').toUpperCase();
-    entries.push({
-      time: partition.finishedAt || partition.startedAt || job.updatedAt,
-      level: ['FAILED'].includes(status) ? 'ERROR' : ['CANCELLED', 'CANCELED'].includes(status) ? 'WARN' : status === 'COMPLETED' ? 'SUCCESS' : 'INFO',
-      source: `${partition.table || 'partition'} #${partition.number ?? '-'}`,
-      message: status,
-      detail: partition.error || `${formatRows(partition.rowsCompleted)} / ${formatRows(partition.plannedRows)} rows · worker ${partition.workerId || 'unassigned'} · attempt ${partition.attemptCount || 0}`
-    });
-  }
-
-  if (job.error) {
-    entries.push({ time: job.finishedAt || job.updatedAt, level: 'ERROR', source: 'Run', message: 'Generation failed', detail: job.error });
-  } else if (isJobDone(job.status)) {
-    entries.push({
-      time: job.finishedAt || job.updatedAt,
-      level: String(job.status || '').toUpperCase() === 'COMPLETED' ? 'SUCCESS' : 'WARN',
-      source: 'Run',
-      message: `Generation ${String(job.status || 'finished').toLowerCase()}`,
-      detail: `${formatRows(job.rowsDone || job.rowsTotal)} rows processed`
-    });
-  }
-
-  return entries.sort((a, b) => {
-    const left = a.time ? Date.parse(a.time) : 0;
-    const right = b.time ? Date.parse(b.time) : 0;
-    return left - right;
-  });
-}
-
-function logTone(level: RunLogEntry['level']) {
-  if (level === 'ERROR') return 'red';
-  if (level === 'WARN') return 'yellow';
-  if (level === 'SUCCESS') return 'green';
-  return 'blue';
 }

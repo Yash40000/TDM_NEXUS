@@ -7,6 +7,7 @@ import io.forgetdm.common.ApiException;
 import io.forgetdm.core.mask.MaskContext;
 import io.forgetdm.core.mask.MaskFunction;
 import io.forgetdm.core.mask.MaskingEngine;
+import io.forgetdm.core.mask.MaskingSemantics;
 import io.forgetdm.datasource.ConnectionFactory;
 import io.forgetdm.datasource.DataSourceEntity;
 import io.forgetdm.datasource.DataSourceService;
@@ -1040,29 +1041,32 @@ public class BusinessEntityCapsuleService {
         Map<String, MaskingRuleEntity> ruleByCol = rules.stream()
                 .collect(Collectors.toMap(r -> r.getColumnName().toLowerCase(Locale.ROOT), r -> r, (a, b) -> a));
         List<Map<String, Object>> out = new ArrayList<>();
+        java.util.LinkedHashSet<String> columnNames = new java.util.LinkedHashSet<>();
+        for (Map<String, String> text : textRows) columnNames.addAll(text.keySet());
+        List<String> evaluationOrder = MaskingSemantics.evaluationOrder(new ArrayList<>(columnNames),
+                col -> ruleByCol.containsKey(col) ? ruleByCol.get(col).getFunction() : null,
+                col -> col,
+                col -> ruleByCol.containsKey(col) ? ruleByCol.get(col).getParam1() : null);
         for (int i = 0; i < rows.size(); i++) {
             Map<String, String> text = textRows.get(i);
             MaskContext ctx = new MaskContext(i);
             ctx.row.putAll(text);
             Map<String, Object> outRow = new LinkedHashMap<>(rows.get(i));
-            for (String col : text.keySet()) {
+            // Names first, then other rules, then FULL_NAME/EMAIL/SCRIPT, then DERIVED templates (which read
+            // the row as written, so copied columns are visible to them too).
+            for (String col : evaluationOrder) {
                 MaskingRuleEntity rule = ruleByCol.get(col);
-                if (rule == null || isDerivedRule(rule) || text.get(col) == null) continue;
-                outRow.put(col, applyRule(rule, table, col, text.get(col), ctx));
-            }
-            for (String col : text.keySet()) {
-                MaskingRuleEntity rule = ruleByCol.get(col);
-                if (rule == null || !isDerivedRule(rule) || text.get(col) == null) continue;
-                outRow.put(col, applyRule(rule, table, col, text.get(col), ctx));
+                String value = text.get(col);
+                if (rule == null) {
+                    if (value != null) ctx.masked.put(col, value);
+                    continue;
+                }
+                if (value == null && !MaskingSemantics.isDerived(rule.getFunction())) continue;
+                outRow.put(col, applyRule(rule, table, col, value, ctx));
             }
             out.add(outRow);
         }
         return out;
-    }
-
-    private static boolean isDerivedRule(MaskingRuleEntity rule) {
-        String function = rule.getFunction() == null ? "" : rule.getFunction().toUpperCase(Locale.ROOT);
-        return function.equals("FULL_NAME") || function.equals("EMAIL") || function.equals("SCRIPT");
     }
 
     private String applyRule(MaskingRuleEntity rule, String table, String col, String value, MaskContext ctx) {

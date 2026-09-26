@@ -23,6 +23,11 @@ public class ClassificationEntity {
     @Column(name = "logical_paths", length = 4000) private String logicalPaths;
     @Column(name = "structured_review", columnDefinition = "text") private String structuredReview;
     @Column(name = "path_review_required", nullable = false) private boolean pathReviewRequired;
+    /** SCAN when the scanner found the column, MANUAL when a reviewer marked it by hand. */
+    @Column(name = "origin", nullable = false, length = 16) private String origin = ORIGIN_SCAN;
+
+    public static final String ORIGIN_SCAN = "SCAN";
+    public static final String ORIGIN_MANUAL = "MANUAL";
     @Column(name = "discovered_at") private Instant discoveredAt = Instant.now();
 
     public Long getId() { return id; }
@@ -56,6 +61,11 @@ public class ClassificationEntity {
     public void setLogicalPaths(String v) { logicalPaths = v; }
     public String getStructuredReview() { return structuredReview; }
     public void setStructuredReview(String v) { structuredReview = v; }
+    public String getOrigin() { return origin; }
+    public void setOrigin(String v) { origin = v == null || v.isBlank() ? ORIGIN_SCAN : v; }
+    /** A reviewer's own mark: rejecting it undoes the mark instead of recording a rejection. */
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    public boolean isManual() { return ORIGIN_MANUAL.equals(origin); }
     public boolean isPathReviewRequired() { return pathReviewRequired; }
     public void setPathReviewRequired(boolean v) { pathReviewRequired = v; }
     public Instant getDiscoveredAt() { return discoveredAt; }

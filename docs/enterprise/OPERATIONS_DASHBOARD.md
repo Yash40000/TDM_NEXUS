@@ -1,7 +1,7 @@
 # Operations dashboard
 
-The home page separates **Operations**, **Saved work**, and admin-only
-**Diagnostics health**. The previous setup/readiness score and duplicate module
+The home page separates **Overview**, **Operations**, **Saved work**, and admin-only
+**Diagnostics health**. Overview is the first tab and is described in its own section below. The previous setup/readiness score and duplicate module
 cards are removed. The dashboard never starts a run, approves a request, replays
 a failed operation, or probes a customer database.
 
@@ -67,3 +67,44 @@ Focused tests: `DashboardOverviewTest`, `RunDiagnosticsTest`,
 `ProvisioningTenancyTest`; frontend `dashboard-operations.spec.ts` uses mocked APIs
 to verify filtering, exact links, unavailable states, permission gating and mobile
 layout. Those browser tests do not certify production database connectivity.
+
+
+## Overview (executive view)
+
+`GET /api/dashboard/executive?months=6` requires `dashboard.read`. The months window is 1 to 24.
+Each section is scoped to what the caller can already see:
+
+| Section | Source | Shown when |
+|---|---|---|
+| **PII across your data sources**: one segment per PII type | Approved and awaiting-review classifications of the data sources the caller can see. Not PII is left out. | `discovery.read` |
+| **Data sources** | Data sources the caller can see (ownership rules). | always |
+| **Sources with PII** | Data sources with at least one approved or awaiting-review finding. | `discovery.read` |
+| **Unprotected PII** | Approved PII columns with no masking rule, not counting `PASSTHROUGH`. The rule can be in a policy of that data source or in a policy for any source, with a matching table and column, and the schema when both have one. | `discovery.read` |
+| **PII findings**, and under **More**: approved, awaiting review, not PII | Classification counts. | `discovery.read` |
+| **Data source scan status**: donut, grid, CSV | A data source counts as scanned when it has findings or a recorded `DISCOVERY_SCAN` audit event. The last scan is the latest of the two. | `discovery.read` |
+| **Runs by month**: stacked bars, plus a run-time line | The rows are listed after this table. | per series |
+| **Action required** | The items are listed after this table. | per item's section |
+| **Recent events** | The 8 newest scoped audit events in DISCOVERY, MASKING, PROVISIONING and SYNTHETIC, plus failures outside login and security. Each is shown as one readable sentence. | `audit.read` |
+
+**Runs by month** counts these runs:
+
+- **PII scans:** `DISCOVERY_SCAN` audit events. Background scan jobs add their run time, taken from their
+  QUEUED and COMPLETED/FAILED events, and failed jobs count as failures.
+- **Masking & provisioning:** `provision_jobs` that started in the month.
+- **Synthetic:** `SYNTHETIC_LOAD` provisioning jobs, plus the caller's own `synthetic_generation_jobs`
+  (all of them for admins).
+
+A run counts in the month it started. Queued jobs and jobs awaiting approval are not counted as runs.
+Months are UTC.
+
+**Action required** can show these items:
+
+- data sources with unprotected PII
+- findings awaiting review
+- source (non-target) data sources never scanned
+- failed runs in the period
+- provisioning jobs awaiting approval
+
+The overview reports recorded evidence. It is not a certification that data is protected, and
+*no findings* is not evidence of no PII. Charts are plain SVG that follow the theme variables; no chart
+library is added. The endpoint is covered by `ExecutiveDashboardServiceTest`.

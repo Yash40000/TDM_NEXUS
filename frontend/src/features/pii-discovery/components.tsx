@@ -60,9 +60,10 @@ import {
   defaultMaskParamsForMap,
   functionCategory,
   functionSummary,
-  maskParamLabel
+  maskParamLabel,
+  siblingColumns
 } from '@/features/masking/utils';
-import { isLookupOptionsFunction, LookupOptionsBuilder } from '@/features/masking/components';
+import { AddressOptionsControl, DerivedTemplateControl, isLookupOptionsFunction, LookupOptionsBuilder } from '@/features/masking/components';
 
 function MaskingFunctionPicker({
   functions,
@@ -437,6 +438,7 @@ export function FindingsTable({
               <Table.Td>
                 {canManage ? (
                   <ParamEditors
+                    columns={siblingColumns(rows, row.tableName, row.columnName)}
                     fn={row.suggestedFunction}
                     param1={row.suggestedParam1 ?? ''}
                     param2={row.suggestedParam2 ?? ''}
@@ -638,6 +640,7 @@ export function ColumnReviewPanel({
                       {canManage ? (
                         hasFinding && row.classificationId ? (
                           <ParamEditors
+                            columns={siblingColumns(rows, row.tableName, row.columnName)}
                             fn={row.suggestedFunction}
                             param1={row.suggestedParam1 || ''}
                             param2={row.suggestedParam2 || ''}
@@ -648,6 +651,7 @@ export function ColumnReviewPanel({
                           />
                         ) : (
                           <ParamEditors
+                            columns={siblingColumns(rows, row.tableName, row.columnName)}
                             fn={draft.suggestedFunction}
                             param1={draft.suggestedParam1}
                             param2={draft.suggestedParam2}
@@ -776,6 +780,8 @@ export function FindingsWorkspaceTable({
         const isStructured = Boolean(row.contentFormat && structuredFields.length);
         const structuredOpen = expandedStructured.has(row.id);
         const structuredCounts = countStructuredStatuses(structuredFields);
+        const rowStatus = String(row.status || '').toUpperCase();
+        const manual = String(row.origin || '').toUpperCase() === 'MANUAL';
         return <Fragment key={row.id}>
         <div className="pii-review-list-row">
           <Group gap="xs" wrap="nowrap">
@@ -798,13 +804,13 @@ export function FindingsWorkspaceTable({
               </Button> : <Text size="xs" c="dimmed">Structured leaves inspected</Text>}
             </Group> : null}
           </div>
-          <div><Badge color={isStructured ? 'teal' : 'blue'} variant="light">{isStructured ? 'STRUCTURED DATA' : row.piiType}</Badge><Confidence value={row.confidence} /></div>
-          <div className="pii-review-mask">{isStructured ? <><Text size="sm" fw={700}>Configured by logical field</Text><Text size="xs" c="dimmed">Expand to review {structuredFields.length} independent rules</Text></> : <><Text size="sm" fw={700}>{row.suggestedFunction || 'Not configured'}</Text><Text size="xs" c="dimmed" truncate="end">{[row.suggestedParam1, row.suggestedParam2].filter(Boolean).join(' / ') || 'No parameters'}</Text>{canManage ? <Button size="compact-xs" variant="subtle" onClick={() => openEditor(row)}>Configure</Button> : null}</>}</div>
+          <div><Group gap={6} wrap="nowrap"><Badge color={rowStatus === 'REJECTED' && !isStructured ? 'gray' : isStructured ? 'teal' : 'blue'} variant="light" td={rowStatus === 'REJECTED' && !isStructured ? 'line-through' : undefined}>{isStructured ? 'STRUCTURED DATA' : row.piiType}</Badge>{manual ? <Tooltip label="Marked by a reviewer, not found by the scanner"><Badge size="xs" color="gray" variant="outline">manual</Badge></Tooltip> : null}</Group><Confidence value={row.confidence} /></div>
+          <div className="pii-review-mask">{isStructured ? <><Text size="sm" fw={700}>Configured by logical field</Text><Text size="xs" c="dimmed">Expand to review {structuredFields.length} independent rules</Text></> : rowStatus === 'REJECTED' ? <><Text size="sm" fw={700} c="dimmed">Not masked</Text><Text size="xs" c="dimmed">Approve to mask{row.suggestedFunction ? ` with ${row.suggestedFunction}` : ''}</Text></> : <><Text size="sm" fw={700}>{row.suggestedFunction || 'Not configured'}</Text><Text size="xs" c="dimmed" truncate="end">{[row.suggestedParam1, row.suggestedParam2].filter(Boolean).join(' / ') || 'No parameters'}</Text>{canManage ? <Button size="compact-xs" variant="subtle" onClick={() => openEditor(row)}>Configure</Button> : null}</>}</div>
           <div><StatusIcon status={row.status} />{row.pathReviewRequired ? <Tooltip label="Review the detected leaf paths. Approval compiles them into one path-aware masking rule."><Badge mt={4} size="xs" color="yellow" variant="light">Path review</Badge></Tooltip> : null}</div>
           {canManage && !row.contentFormat && !row.pathReviewRequired ? (
             <Group gap={5} wrap="nowrap" justify="flex-end">
-              <Tooltip label={isStructured ? 'Approve every logical field' : 'Approve as PII'}><ActionIcon aria-label={`Approve ${row.tableName}.${row.columnName} as PII`} variant="light" color="green" disabled={updating} onClick={() => { if (canManage) onUpdate(row.id, { status: 'APPROVED' }); }}><IconCircleCheck size={17} /></ActionIcon></Tooltip>
-              <Tooltip label={isStructured ? 'Reject every logical field' : 'Mark as not PII'}><ActionIcon aria-label={`Mark ${row.tableName}.${row.columnName} as not PII`} variant="subtle" color="red" disabled={updating} onClick={() => { if (canManage) onUpdate(row.id, { status: 'REJECTED' }); }}><IconX size={17} /></ActionIcon></Tooltip>
+              <Tooltip label={isStructured ? 'Approve every logical field' : rowStatus === 'APPROVED' ? 'Already approved' : 'Approve as PII'}><ActionIcon aria-label={`Approve ${row.tableName}.${row.columnName} as PII`} variant="light" color="green" disabled={updating || (!isStructured && rowStatus === 'APPROVED')} onClick={() => { if (canManage) onUpdate(row.id, { status: 'APPROVED' }); }}><IconCircleCheck size={17} /></ActionIcon></Tooltip>
+              <Tooltip multiline w={240} label={isStructured ? 'Reject every logical field' : rowStatus === 'REJECTED' ? 'Already marked not PII' : manual ? 'Remove your PII mark; the column goes back to not classified' : 'Mark as not PII'}><ActionIcon aria-label={`Mark ${row.tableName}.${row.columnName} as not PII`} variant="subtle" color="red" disabled={updating || (!isStructured && rowStatus === 'REJECTED')} onClick={() => { if (canManage) onUpdate(row.id, { status: 'REJECTED' }); }}><IconX size={17} /></ActionIcon></Tooltip>
             </Group>
           ) : canManage && structuredFields.length ? <Button size="compact-xs" variant="light" aria-label="Review fields" onClick={() => toggleStructured(row.id)}>Review</Button> : <span />}
         </div>
@@ -879,6 +885,7 @@ export function FindingsWorkspaceTable({
           }}
         />
         <ParamEditors
+          columns={siblingColumns(rows, editing.row.tableName, editing.row.columnName)}
           fn={editing.fn}
           param1={editing.param1}
           param2={editing.param2}
@@ -1046,12 +1053,24 @@ export function ColumnReviewWorkspace({
           {rows.map((row, index) => {
             const hasFinding = Boolean(row.classificationId);
             const structured = hasFinding && Boolean(row.contentFormat || row.pathReviewRequired);
+            const rejected = hasFinding && String(row.status || '').toUpperCase() === 'REJECTED';
+            const approved = hasFinding && String(row.status || '').toUpperCase() === 'APPROVED';
+            const manual = String(row.origin || '').toUpperCase() === 'MANUAL';
             return <div className="pii-review-list-row" key={reviewKey(row, index)}>
               <div className="pii-review-primary"><Text size="sm" fw={760}>{row.columnName}</Text><Text size="xs" c="dimmed" className="pii-review-sample">{row.dataType || 'type unknown'}{row.nullable ? ' - nullable' : ''}</Text><SamplePreview key={`${row.tableName}:${row.columnName}:${row.sampleValue}`} value={row.sampleValue} label={`${row.tableName}.${row.columnName}`} /></div>
-              <div>{hasFinding ? <Badge color="blue" variant="light">{structured ? 'STRUCTURED DATA' : row.piiType}</Badge> : <Text size="sm" c="dimmed">Not classified</Text>}</div>
-              <div className="pii-review-mask"><Text size="sm" fw={700}>{structured ? 'Configured by logical field' : row.suggestedFunction || (hasFinding ? 'Not configured' : 'Configure to classify')}</Text>{canManage && !structured ? <Button size="compact-xs" variant="subtle" onClick={() => openEditor(row, index)}>Configure</Button> : null}</div>
+              <div>{!hasFinding ? <Text size="sm" c="dimmed">Not classified</Text>
+                : rejected ? <Group gap={6} wrap="nowrap"><Badge color="gray" variant="light" td="line-through">{structured ? 'STRUCTURED DATA' : row.piiType}</Badge><Text size="xs" c="dimmed">Reviewed: not PII</Text></Group>
+                  : <Group gap={6} wrap="nowrap"><Badge color="blue" variant="light">{structured ? 'STRUCTURED DATA' : row.piiType}</Badge>{manual ? <Tooltip label="Marked by a reviewer, not found by the scanner"><Badge size="xs" color="gray" variant="outline">manual</Badge></Tooltip> : null}</Group>}</div>
+              {/* A masking rule only applies to a column that is currently PII. */}
+              <div className="pii-review-mask">{rejected && !structured
+                ? <><Text size="sm" fw={700} c="dimmed">Not masked</Text><Text size="xs" c="dimmed">Mark PII again to mask{row.suggestedFunction ? ` with ${row.suggestedFunction}` : ''}</Text></>
+                : <><Text size="sm" fw={700}>{structured ? 'Configured by logical field' : row.suggestedFunction || (hasFinding ? 'Not configured' : 'Configure to classify')}</Text>{canManage && !structured ? <Button size="compact-xs" variant="subtle" onClick={() => openEditor(row, index)}>Configure</Button> : null}</>}</div>
               <StatusBadge status={row.status || (hasFinding ? 'SUGGESTED' : 'UNCLASSIFIED')} />
-              {structured ? <Button size="compact-xs" variant="light" onClick={() => onReviewStructured(row)}>Review fields</Button> : canManage ? <Group gap={5} wrap="nowrap" justify="flex-end">{hasFinding && row.classificationId ? <><Button size="compact-xs" variant="light" onClick={() => { if (canManage) onUpdate(row.classificationId as number, { status: 'APPROVED' }); }}>Approve</Button><Button size="compact-xs" variant="subtle" color="red" onClick={() => { if (canManage) onUpdate(row.classificationId as number, { status: 'REJECTED' }); }}>Not PII</Button></> : <Button size="compact-xs" onClick={() => openEditor(row, index)}>Mark PII</Button>}</Group> : <span />}
+              {structured ? <Button size="compact-xs" variant="light" onClick={() => onReviewStructured(row)}>Review fields</Button> : canManage ? <Group gap={5} wrap="nowrap" justify="flex-end">{hasFinding && row.classificationId
+                ? rejected
+                  ? <Tooltip label={`Restores ${row.piiType}${row.suggestedFunction ? ` masked with ${row.suggestedFunction}` : ''}`}><Button size="compact-xs" variant="light" onClick={() => { if (canManage) onUpdate(row.classificationId as number, { status: 'APPROVED' }); }}>Mark PII again</Button></Tooltip>
+                  : <>{approved ? null : <Button size="compact-xs" variant="light" onClick={() => { if (canManage) onUpdate(row.classificationId as number, { status: 'APPROVED' }); }}>Approve</Button>}<Tooltip multiline w={260} label={manual ? 'Removes your PII mark. The column goes back to not classified with no masking rule.' : 'Keeps the scanner finding on record as not PII, so rescans do not suggest it again. It is not masked.'}><Button size="compact-xs" variant="subtle" color="red" onClick={() => { if (canManage) onUpdate(row.classificationId as number, { status: 'REJECTED' }); }}>Not PII</Button></Tooltip></>
+                : <Button size="compact-xs" onClick={() => openEditor(row, index)}>Mark PII</Button>}</Group> : <span />}
             </div>;
           })}
         </div>}
@@ -1082,6 +1101,7 @@ export function ColumnReviewWorkspace({
           }}
         />
         <ParamEditors
+          columns={siblingColumns(rows, editing.row.tableName, editing.row.columnName)}
           fn={editing.draft.suggestedFunction}
           param1={editing.draft.suggestedParam1}
           param2={editing.draft.suggestedParam2}
@@ -1613,12 +1633,15 @@ function ParamEditors({
   fn,
   param1,
   param2,
-  onParam
+  onParam,
+  columns = []
 }: {
   fn?: string | null;
   param1: string;
   param2: string;
   onParam: (n: 1 | 2, value: string) => void;
+  /** Other columns of the same table (template fields, address key). */
+  columns?: string[];
 }) {
   const [lookupOpen, setLookupOpen] = useState(false);
   if (isLookupOptionsFunction(fn || '')) {
@@ -1668,6 +1691,12 @@ function ParamEditors({
     <Stack gap={4} className="pii-param-stack">
       {labels.map(({ label, n }) => {
         const value = n === 1 ? param1 : param2;
+        if (label.startsWith('Template')) {
+          return <div key={`${fn}-${label}-${n}`} style={{ width: 200 }}><DerivedTemplateControl label="Template" value={value} columns={columns} onChange={(next) => onParam(n, next)} /></div>;
+        }
+        if (label === 'Address options') {
+          return <div key={`${fn}-${label}-${n}`} style={{ width: 170 }}><AddressOptionsControl value={value} columns={columns} onChange={(next) => onParam(n, next)} /></div>;
+        }
         const options = paramOptions(label);
         return options.length ? (
           <Select

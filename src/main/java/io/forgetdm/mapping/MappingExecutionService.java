@@ -513,8 +513,11 @@ public class MappingExecutionService {
             if (columns == null || !columns.isArray() || columns.isEmpty()) return new LinkedHashMap<>(row);
             MaskContext context = new MaskContext(index);
             row.forEach((k, v) -> context.row.put(k.toLowerCase(Locale.ROOT), v == null ? null : String.valueOf(v)));
-            LinkedHashMap<String, Object> out = new LinkedHashMap<>();
-            for (JsonNode col : columns) {
+            // Evaluate names first and DERIVED templates last (they read the other outputs of the row);
+            // the output keeps the mapping's column order.
+            LinkedHashMap<String, Object> computed = new LinkedHashMap<>();
+            List<String> targetsInOrder = new java.util.ArrayList<>();
+            for (JsonNode col : evaluationOrder()) {
                 String action = col.path("action").asText("COPY").toUpperCase(Locale.ROOT);
                 if ("UNUSED".equals(action)) continue;
                 String target = col.path("target").asText();
@@ -528,9 +531,27 @@ public class MappingExecutionService {
                     value = masking.mask(fn, col.path("salt").asText(target), original == null ? null : String.valueOf(original),
                             textOrNull(col, "param1"), textOrNull(col, "param2"), context);
                 }
-                out.put(target, value); context.masked.put(target.toLowerCase(Locale.ROOT), value == null ? null : String.valueOf(value));
+                computed.put(target, value); context.masked.put(target.toLowerCase(Locale.ROOT), value == null ? null : String.valueOf(value));
+            }
+            LinkedHashMap<String, Object> out = new LinkedHashMap<>();
+            for (JsonNode col : columns) {
+                if ("UNUSED".equals(col.path("action").asText("COPY").toUpperCase(Locale.ROOT))) continue;
+                String target = col.path("target").asText();
+                out.put(target, computed.get(target));
             }
             return out;
+        }
+        private List<JsonNode> order;
+        private List<JsonNode> evaluationOrder() {
+            if (order == null) {
+                List<JsonNode> all = new java.util.ArrayList<>();
+                columns.forEach(all::add);
+                order = io.forgetdm.core.mask.MaskingSemantics.evaluationOrder(all,
+                        c -> "MASK".equalsIgnoreCase(c.path("action").asText("COPY")) ? c.path("maskFunction").asText(null) : null,
+                        c -> c.path("target").asText(),
+                        c -> textOrNull(c, "param1"));
+            }
+            return order;
         }
         private String summary() { return columns == null || !columns.isArray() ? "pass-through mapping" : columns.size() + " column actions"; }
     }

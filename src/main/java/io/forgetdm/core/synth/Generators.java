@@ -30,14 +30,14 @@ public final class Generators {
                                 String param1, String param2, String example) {}
 
     private static final List<GeneratorSpec> SPECS = List.of(
-            spec("FIRST_NAME", "Person", "Expanded seeded first name. Optional param1 locale US|IN|UK|GLOBAL; param2 gender M|F|ANY.", "locale", "gender", "Maya"),
-            spec("LAST_NAME", "Person", "Expanded seeded last name. Optional param1 locale US|IN|UK|GLOBAL.", "locale", "", "Patel"),
-            spec("FULL_NAME", "Person", "Expanded seeded first and last name. Optional param1 locale; param2 gender.", "locale", "gender", "Maya Patel"),
-            spec("MALE_FIRST_NAME", "Person", "Expanded seeded male first name. Optional param1 locale US|IN|UK|GLOBAL.", "locale", "", "Aarav"),
-            spec("FEMALE_FIRST_NAME", "Person", "Expanded seeded female first name. Optional param1 locale US|IN|UK|GLOBAL.", "locale", "", "Ananya"),
-            spec("FIRST_NAME_BY_LOCALE", "Person", "Locale-aware first name. param1 locale US|IN|UK|GLOBAL; param2 gender M|F|ANY.", "locale", "gender", "Diya"),
-            spec("LAST_NAME_BY_LOCALE", "Person", "Locale-aware last name. param1 locale US|IN|UK|GLOBAL.", "locale", "", "Sharma"),
-            spec("FULL_NAME_BY_LOCALE", "Person", "Locale-aware full name. param1 locale US|IN|UK|GLOBAL; param2 gender M|F|ANY.", "locale", "gender", "Diya Sharma"),
+            spec("FIRST_NAME", "Person", "Expanded seeded first name. Optional locale (US, IN, UK, GLOBAL) and gender (M, F, ANY).", "locale", "gender", "Maya"),
+            spec("LAST_NAME", "Person", "Expanded seeded last name. Optional locale (US, IN, UK, GLOBAL).", "locale", "", "Patel"),
+            spec("FULL_NAME", "Person", "Expanded seeded first and last name. Optional locale and gender.", "locale", "gender", "Maya Patel"),
+            spec("MALE_FIRST_NAME", "Person", "Expanded seeded male first name. Optional locale (US, IN, UK, GLOBAL).", "locale", "", "Aarav"),
+            spec("FEMALE_FIRST_NAME", "Person", "Expanded seeded female first name. Optional locale (US, IN, UK, GLOBAL).", "locale", "", "Ananya"),
+            spec("FIRST_NAME_BY_LOCALE", "Person", "Locale-aware first name by locale (US, IN, UK, GLOBAL) and gender (M, F, ANY).", "locale", "gender", "Diya"),
+            spec("LAST_NAME_BY_LOCALE", "Person", "Locale-aware last name by locale (US, IN, UK, GLOBAL).", "locale", "", "Sharma"),
+            spec("FULL_NAME_BY_LOCALE", "Person", "Locale-aware full name by locale (US, IN, UK, GLOBAL) and gender (M, F, ANY).", "locale", "gender", "Diya Sharma"),
             spec("USERNAME", "Person", "Lowercase username from expanded name parts and row number.", "locale", "gender", "m.patel42"),
             spec("EMAIL", "Person", "Safe synthetic email using expanded name parts and reserved/test seed domains.", "locale", "gender", "maya.patel42@example.test"),
             spec("PHONE", "Person", "Deterministic, privacy-safe US phone in the reserved fictional range.", "area code or RANDOM", "NATIONAL|E164|DIGITS|DASHED", "(415) 555-0184"),
@@ -46,7 +46,7 @@ public final class Generators {
             spec("DOB_ADULT", "Person", "Adult date of birth from 18 to 79 years old.", "", "", "1984-02-19"),
             spec("AGE", "Person", "Integer age range.", "min age", "max age", "37"),
             spec("GENDER", "Person", "Simple gender code from M/F/X.", "", "", "F"),
-            spec("GENDER_WEIGHTED", "Person", "Weighted gender pick. Example param1 F:40|M:60|X:0.", "F:40|M:60|X:0", "", "M"),
+            spec("GENDER_WEIGHTED", "Person", "Weighted gender pick, e.g. F 40, M 60, X 0.", "F:40|M:60|X:0", "", "M"),
 
             spec("STREET_ADDRESS", "Location", "House number plus seeded street.", "", "", "42 Cedar Ave"),
             spec("CITY", "Location", "City from a coherent US city/state/zip row.", "", "", "Austin"),
@@ -85,9 +85,9 @@ public final class Generators {
             spec("UUID", "Technical", "Name-based UUID derived from row and seed.", "", "", "7d9..."),
             spec("SEQUENCE", "Technical", "Prefix plus row number.", "prefix", "", "C42"),
 
-            spec("LITERAL", "Control", "Fixed literal value in every row (param1).", "value", "", "REDACTED"),
+            spec("LITERAL", "Control", "The same fixed value in every row.", "value", "", "REDACTED"),
             spec("NULL", "Control", "Always null / empty.", "", "", ""),
-            spec("API", "Control", "REST / microservice lookup, one call per row. param1 = URL (supports {row}); param2 = JSON field path, blank = whole response body.",
+            spec("API", "Control", "REST / microservice lookup, one call per row. URL supports {row}; the JSON field path picks one value (blank = whole response body).",
                     "https://svc.internal/account?seq={row}", "accountNumber", "928104550127"),
             spec("ALPHA", "Technical", "Random letters.", "length", "", "AbcDef"),
             spec("NUMERIC_STRING", "Technical", "Random digits preserving leading zeros.", "length", "", "004219"),
@@ -119,9 +119,9 @@ public final class Generators {
             spec("NORMAL_DECIMAL", "Distribution", "Decimal from a normal distribution (mean, stddev).", "500.0", "120.0", "517.42"),
             spec("WEIGHTED", "Distribution", "Probabilistic value selection by integer weights; observed counts are not exact quotas. E.g. ACTIVE:80|DORMANT:15|CLOSED:5.", "ACTIVE:80|DORMANT:15|CLOSED:5", "", "ACTIVE"),
             spec("PADDED_SEQUENCE", "Technical", "Zero-padded sequence for unique ids (width, prefix).", "10", "AC", "AC0000000001"),
-            spec("TEMPLATE", "Derived", "${column} / ${column:mod} (lower,upper,slug,nospace,initial); ${domain} = random email domain; ${rand:a|b|c} = random pick.", "${full_name:slug}@${domain}", "", "andrew.chen@qa-mail.test"),
+            spec("TEMPLATE", "Derived", "Text built from other fields of the same row, e.g. ${first_name} ${last_name}. Add fixed text anywhere and change a field with functions: upper, lower, title, left(n), right(n), substr(start,len), pad(n), replace(a,b), digits, mask(n), date(pattern), age. ${row} is the row number, ${domain} a test email domain, ${rand:A|B|C} a random pick.", "${first_name | lower}.${last_name | lower}@${domain}", "", "andrew.chen@qa-mail.test"),
             spec("COPY", "Derived", "Copy another column's value from the same row.", "first_name", "", "Maya"),
-            spec("LOOKUP", "Derived", "Copy a column from the referenced PARENT row (cross-table). param1=parent col (or col:first/last/rest/lower…), param2=FK column (optional).", "full_name:first", "customer_id", "Andrew"),
+            spec("LOOKUP", "Derived", "Copy a field from the parent row reached through a foreign key (optionally first/last word, lower/upper case ...).", "full_name:first", "customer_id", "Andrew"),
             spec("CASE", "Derived", "Map another column's value, e.g. CANCELLED=Y|*=N.", "status", "CANCELLED=Y|*=N", "N"),
             spec("DATE_AFTER", "Derived", "A date on/after another date column in the row (max days).", "open_date", "365", "2024-08-12")
     );
@@ -222,14 +222,16 @@ public final class Generators {
             case "LATITUDE": return (i, r) -> String.format(Locale.US, "%.6f", doubleBetween(r, doubleOr(p1, 24.5), doubleOr(p2, 49.5)));
             case "LONGITUDE": return (i, r) -> String.format(Locale.US, "%.6f", doubleBetween(r, doubleOr(p1, -124.8), doubleOr(p2, -66.9)));
             case "COUNTRY_CODE": return (i, r) -> (p1 == null || p1.isBlank()) ? "US" : p1.trim().toUpperCase(Locale.ROOT);
-            case "CITY_BY_COUNTRY": return (i, r) -> location(i, r, p1, p2)[0];
-            case "STATE_BY_COUNTRY": return (i, r) -> location(i, r, p1, p2)[1];
-            case "POSTAL_BY_COUNTRY": return (i, r) -> location(i, r, p1, p2)[2];
-            case "ADDRESS_BY_COUNTRY": return (i, r) -> {
-                String[] loc = location(i, r, p1, p2);
+            // Every *_BY_COUNTRY field of one table row reads the same city/state/postal tuple, so CITY_BY_COUNTRY
+            // and STATE_BY_COUNTRY in a row always agree (they used to draw different tuples).
+            case "CITY_BY_COUNTRY": { long key = locationKey(seed, namespace); return (i, r) -> location(i, key, p1, p2)[0]; }
+            case "STATE_BY_COUNTRY": { long key = locationKey(seed, namespace); return (i, r) -> location(i, key, p1, p2)[1]; }
+            case "POSTAL_BY_COUNTRY": { long key = locationKey(seed, namespace); return (i, r) -> location(i, key, p1, p2)[2]; }
+            case "ADDRESS_BY_COUNTRY": { long key = locationKey(seed, namespace); return (i, r) -> {
+                String[] loc = location(i, key, p1, p2);
                 return (1 + r.nextInt(9899)) + " " + pick(r, "streets.txt") + ", "
                         + loc[0] + ", " + loc[1] + " " + loc[2];
-            };
+            }; }
 
             case "COMPANY": return (i, r) -> pick(r, "companies.txt");
             case "PRODUCT_SKU": return (i, r) -> ((p1 == null || p1.isBlank()) ? "SKU" : p1.trim()) + "-" + alphanumeric(r, 6).toUpperCase(Locale.ROOT);
@@ -374,13 +376,20 @@ public final class Generators {
         return l.get(n).split(",")[idx];
     }
 
-    private static String[] location(long row, Random r, String country, String states) {
+    private static String[] location(long row, long key, String country, String states) {
         String c = country == null || country.isBlank() ? "US" : country.trim().toUpperCase(Locale.ROOT);
         List<String> rows = c.equals("IN") || c.equals("INDIA") ? INDIA_LOCATIONS : SeedLists.get("cities_us.csv");
         List<String> filtered = filterStates(rows, states);
         if (!filtered.isEmpty()) rows = filtered;
-        int n = Math.floorMod(Long.hashCode(row * 1103515245L + r.nextInt(9999)), rows.size());
+        int n = (int) Math.floorMod(mix64(row + key), (long) rows.size());
         return rows.get(n).split(",");
+    }
+
+    /** One key per plan seed and table: all location fields of a row share it, other tables differ. */
+    private static long locationKey(long seed, String namespace) {
+        String ns = namespace == null ? "" : namespace;
+        int dot = ns.lastIndexOf('.');
+        return mix64(seed ^ stableHash("LOCATION|" + (dot > 0 ? ns.substring(0, dot) : ns)));
     }
 
     private static List<String> filterStates(List<String> rows, String states) {

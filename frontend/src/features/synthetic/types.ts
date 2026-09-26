@@ -1,5 +1,22 @@
 import type { DataColumn, DataSource } from '@/lib/types';
 
+/** Typed description of one generator parameter (stored as param1 / param2 strings). */
+export type GeneratorParamField = {
+  slot: 1 | 2;
+  label: string;
+  kind: 'choice' | 'multi' | 'integer' | 'decimal' | 'date' | 'instant' | 'text' | 'values' | 'weights'
+    | 'pattern' | 'template' | 'column' | 'parentColumn' | 'fkColumn' | 'mapping' | 'url';
+  required?: boolean;
+  defaultValue?: string | null;
+  options?: string[];
+  optionsBy?: Record<string, string[]>;
+  dependsOn?: 1 | 2 | null;
+  min?: number | null;
+  max?: number | null;
+  placeholder?: string | null;
+  help?: string | null;
+};
+
 export type GeneratorSpec = {
   name?: string;
   id?: string;
@@ -9,6 +26,7 @@ export type GeneratorSpec = {
   param1?: string;
   param2?: string;
   example?: string;
+  params?: GeneratorParamField[];
 };
 
 export type SyntheticColumn = {
@@ -169,6 +187,10 @@ export type SyntheticJob = {
   startedAt?: string | null;
   finishedAt?: string | null;
   updatedAt?: string | null;
+  /** File receivers: the run kept generated files (download them from /jobs/{id}/download). */
+  outputAvailable?: boolean;
+  /** Names and sizes only; present while the run is still held by this server process. */
+  outputFiles?: SyntheticOutputFile[];
   result?: {
     receiver?: string;
     files?: Array<{ name: string; content: string }>;
@@ -179,6 +201,38 @@ export type SyntheticJob = {
   lineage?: Record<string, unknown>;
   constraintSnapshot?: Record<string, unknown>;
   approvalSnapshot?: Record<string, unknown>;
+};
+
+export type SyntheticOutputFile = { name: string; bytes: number; rows?: number };
+
+export type SyntheticJobFiles = {
+  receiver?: string | null;
+  status?: string | null;
+  available: boolean;
+  files: SyntheticOutputFile[];
+};
+
+/** One transaction-log event; context holds object names and counts only (never SQL or values). */
+export type SyntheticLogEvent = {
+  id: number;
+  occurredAt: string;
+  severity: string;
+  type: string;
+  status?: string | null;
+  message?: string | null;
+  context: Record<string, string | number | boolean | undefined>;
+  errorReference?: string | null;
+};
+
+export type SyntheticRunLog = {
+  recorded: boolean;
+  events: SyntheticLogEvent[];
+  hasMore: boolean;
+  nextAfter: number;
+  eventCount?: number;
+  suppressedCount?: number;
+  retentionDays?: number;
+  jobStatus?: string | null;
 };
 
 export type SyntheticSavedJob = {

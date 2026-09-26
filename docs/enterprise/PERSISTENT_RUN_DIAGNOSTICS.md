@@ -19,7 +19,7 @@ The downloaded JSON is diagnostic evidence, not a recovery instruction or databa
 |---|---|
 | Entity Architecture | Existing coordinator/application/table/chunk timeline is mirrored with plan, entity and child-run references. Existing scoped log endpoint remains unchanged. |
 | Provisioning / masking / load | Existing application, phase, table and retry events now also cover standalone provisioning; outer execution exceptions include sanitized cause metadata. |
-| Synthetic generation | Queued phase transitions, terminal state, outer execution exceptions and processed/planned counts; synchronous generation preflight/start/completion/failure under a distinct diagnostic ID. |
+| Synthetic generation | Queued run start, phase transitions, terminal state, outer execution exceptions and processed/planned counts; synchronous generation preflight/start/completion/failure under a distinct diagnostic ID. Database loads add a **target transaction log** (below). |
 | API / Agent Studio | Changed last-node activity, processed count, attempts, elapsed time, debug/trace checkpoint events, terminal outcome and execution exceptions. |
 | Mainframe masking | Run start/end, file start/completion, counts and file failure with exception metadata. |
 | Virtualization / snapshots | Async operation start/end, stage entry, cancellation requests and exception metadata. History in this viewer survives JVM restart, unlike the original live in-memory tracker. |
@@ -31,12 +31,50 @@ decisions, partition-level generator events, full nested-agent lineage, HTTP ret
 internals and every lifecycle/CDC adapter still require additional instrumentation.
 The original engine's run/evidence views remain authoritative.
 
+## Synthetic target transaction log
+
+Every connection a synthetic database load opens on its target (single runner, partition
+workers, streaming loads, multi-target runs and the partition coordinator) is wrapped by
+`SyntheticTransactionJournal`, which records under the run's `GENERATION` diagnostic run:
+
+| Event | Context (names and counts only) |
+|---|---|
+| `TARGET_CONNECTED` / `TARGET_RELEASED` | target data source + schema, chunk, engine; on release the rows committed and commit count |
+| `TARGET_STATEMENT` / `TARGET_STATEMENT_FAILED` | operation (TRUNCATE, DELETE, DROP TABLE, CREATE TABLE, ALTER TABLE) and table; rows removed for DELETE |
+| `TRANSACTION_COMMITTED` | commit number, table, rows committed by that commit, rows written so far, rows rejected by continue-on-error (WARN), elapsed ms; target-preparation commits carry `phase=TARGET_PREPARATION` |
+| `TRANSACTION_ROLLED_BACK` (WARN) | table, rows not kept, outcome `ROLLED_BACK`, `ROLLED_BACK_ON_CLOSE` or `UNKNOWN_ON_CLOSE` |
+| `EXTERNAL_LOAD_COMMITTED` / `EXTERNAL_LOAD_FAILED` | native loader strategy, rows loaded / rejected (the loader commits on its own session) |
+
+Row counts come from the loader's own progress reports after each executed batch, so the
+wrapper adds no per-row work. Savepoint rollbacks used for row-level reject retries are not
+logged as transaction rollbacks. The first 20 commits of a connection are logged one by one;
+after that, checkpoint commits of a table are summarised (`commits` = how many) at most every
+10 seconds and when the table finishes, so a small commit interval cannot flood the store.
+Rejects, rollbacks and failures are always written immediately. SQL text, bind values and
+generated data are never recorded, and a diagnostics outage never changes the load.
+
+**Behaviour change:** when a load connection is closed with uncommitted work (the load threw
+before its final commit), the journal now rolls that work back explicitly before closing, so
+the logged outcome is the real outcome on every driver. Previously some drivers (notably
+Oracle JDBC) committed the uncommitted tail on close. Checkpoint commits already made are kept.
+
+The synthetic page reads this log through `GET /api/synthetic/jobs/{id}/log?after=` (visible
+to anyone who can see the run, `synthetic.read`; no developer frames). The **Run log** view
+shows per-table committed / rejected / rolled-back totals, filters and a text download, and
+falls back to the persisted job summary for runs recorded before this log existed.
+
+File receivers (CSV / JSON / SQL) keep their generated files with the run. The page lists
+them from `GET /api/synthetic/jobs/{id}/files` (names, sizes, rows) and downloads them from
+`GET /api/synthetic/jobs/{id}/download[?file=]` — one file as-is, several as a ZIP. Download
+requires `synthetic.export` and is audited as `SYNTHETIC_OUTPUT_DOWNLOADED`.
+
 ## Persistence and transaction boundaries
 
 Events are written in an independent transaction so a failed business transaction
 does not erase its diagnostics. Run registration races are isolated from the event
 transaction; writes for one diagnostic run serialize on its row. The common store
-does not change job execution, rollback or retry behavior.
+does not change job execution, rollback or retry behavior (the synthetic target
+transaction log's explicit rollback-on-close is described above).
 
 Database outages cannot produce durable events. Failed writes are counted per
 backend process and surfaced to administrators as degraded logging; only a generic

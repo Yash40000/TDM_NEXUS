@@ -260,7 +260,7 @@ public class UnstructuredMaskingService {
             job.setOutputSha256(output.sha256()); job.setOutputName(maskedName(job.getOriginalFilename(), processed.extension()));
             job.setOutputStrategy(processed.strategy()); job.setFindingsCount(processed.findings().values().stream().mapToLong(Long::longValue).sum());
             job.setFindingsJson(json.writeValueAsString(processed.findings())); job.setCharsProcessed(processed.charsProcessed());
-            job.setStatus("COMPLETED"); job.setStage("COMPLETED"); job.setProgress(100); job.setMessage("Masked output is ready; the encrypted source copy was destroyed");
+            job.setStatus("COMPLETED"); job.setStage("COMPLETED"); job.setProgress(100); job.setMessage(completionMessage(processed.note()));
             job.setFinishedAt(Instant.now()); jobs.save(job); vault.delete(job.getSourceStorageKey()); clearSource(job);
             audit.record(job.getCreatedBy(), "UNSTRUCTURED_JOB_COMPLETED", "MASKING", "UNSTRUCTURED_JOB", String.valueOf(id),
                     job.getOriginalFilename(), "SUCCESS", "findings=" + job.getFindingsCount() + " strategy=" + job.getOutputStrategy(), job.getFindingsJson());
@@ -272,6 +272,11 @@ public class UnstructuredMaskingService {
         } catch (Throwable e) {
             failJob(id, e, "Masking failed closed; no unmasked output was released");
         }
+    }
+
+    private static String completionMessage(String note) {
+        String message = "Masked output is ready; the encrypted source copy was destroyed" + (note == null || note.isBlank() ? "" : ". " + note);
+        return message.length() > 1000 ? message.substring(0, 997) + "..." : message;
     }
 
     private void failJob(Long id, Throwable error, String message) {
@@ -295,6 +300,7 @@ public class UnstructuredMaskingService {
             byte[] bytes = json.writerWithDefaultPrettyPrinter().writeValueAsBytes(root);
             return new Processed(bytes, "json", "NATIVE_JSON", bytes.length, findings);
         }
+        if (ExcelWorkbookMasker.isExcel(mediaType)) return processExcel(job, rules, engine, findings);
         if (isCsv(mediaType, lowerName)) return processCsv(job, rules, engine, findings, lowerName.endsWith(".tsv") ? '\t' : ',');
         if (isXml(mediaType, lowerName)) return processXml(job, rules, engine, findings);
         if (isHtml(mediaType, lowerName)) return processHtml(job, rules, engine, findings);
@@ -332,6 +338,22 @@ public class UnstructuredMaskingService {
             }
         }
         return new Processed(out.toByteArray(), delimiter == '\t' ? "tsv" : "csv", "NATIVE_DELIMITED", chars, findings);
+    }
+
+    /** Excel in, Excel out: .xlsx, .xlsm, .xltx, .xltm and .xls are rebuilt as a masked .xlsx workbook. */
+    private Processed processExcel(UnstructuredJobEntity job, List<Rule> rules, MaskingEngine engine,
+                                   Map<String, Long> findings) throws Exception {
+        update(job, "RUNNING", "EXTRACT", 28, "Reading workbook sheets, cells, notes and links");
+        ExcelWorkbookMasker masker = new ExcelWorkbookMasker(
+                (text, selector) -> maskText(text, selector, rules, engine, findings).text(), maxExtractedChars,
+                rows -> {
+                    if (rows % 200 == 0) checkCanceled(job.getId());
+                    if (rows % 5000 == 0) update(job, "RUNNING", "MASK", Math.min(80, 35 + (int) Math.log10(rows + 1) * 10),
+                            "Masked " + rows + " workbook rows");
+                });
+        ExcelWorkbookMasker.Result result;
+        try (InputStream in = source(job)) { result = masker.mask(in); }
+        return new Processed(result.bytes(), "xlsx", "NATIVE_XLSX", result.charsProcessed(), findings, result.note());
     }
 
     private Processed processXml(UnstructuredJobEntity job, List<Rule> rules, MaskingEngine engine, Map<String, Long> findings) throws Exception {
@@ -384,16 +406,25 @@ public class UnstructuredMaskingService {
         }
     }
 
+    private final Map<String, Pattern> compiledPatterns = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Workbooks and delimited files call maskText per cell; compile each rule pattern once. */
+    private Pattern compiled(String pattern) {
+        if (compiledPatterns.size() > 2_000) compiledPatterns.clear();
+        return compiledPatterns.computeIfAbsent(pattern, p -> Pattern.compile(p, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE));
+    }
+
     private MaskResult maskText(String text, String selector, List<Rule> rules, MaskingEngine engine, Map<String, Long> findings) {
         String current = text == null ? "" : text; long total = 0; long rowIndex = 0;
         for (Rule rule : rules) {
             if (!rule.enabled() || !selectorMatches(rule.selector(), selector)) continue;
-            Matcher matcher = Pattern.compile(rule.pattern(), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE).matcher(current);
+            Matcher matcher = compiled(rule.pattern()).matcher(current);
             StringBuffer out = new StringBuffer(); long count = 0;
             while (matcher.find()) {
                 int valueGroup = rule.valueGroup();
                 String value = matcher.group(valueGroup);
-                if ("CREDIT_CARD".equals(rule.piiType()) && !PiiPatterns.looksLikeCard(value)) continue;
+                // Found-by-pattern card numbers must pass Luhn; an approved card column is masked whatever its values.
+                if ("CREDIT_CARD".equals(rule.piiType()) && !isColumnRule(rule) && !PiiPatterns.looksLikeCard(value)) continue;
                 String replacement = engine.mask(parseFunction(rule.function()), "unstructured." + rule.piiType().toLowerCase(Locale.ROOT),
                         value, blankToNull(rule.param1()), blankToNull(rule.param2()), new MaskContext(++rowIndex));
                 String replacementValue = replacement == null ? "" : replacement;
@@ -495,6 +526,9 @@ public class UnstructuredMaskingService {
         profile.setOwnerUsername("system"); profile.setVisibility(OwnershipGuard.SHARED); profiles.save(profile);
     }
 
+    /** The "Enterprise PII baseline" text rules, also used for free-text columns in file discovery. */
+    static List<Rule> baselineRules() { return defaultRules(); }
+
     private static List<Rule> defaultRules() {
         return List.of(
                 new Rule("Contextual full name", "FULL_NAME", "(?:(?:my\\s+)?name\\s*(?:is|[:=])\\s*|(?:customer|client|patient)\\s+)([\\p{L}][\\p{L}'-]{1,49}(?:\\s+(?!my\\b|ssn\\b|social\\b|phone\\b|email\\b|card\\b|account\\b|dob\\b|address\\b)[\\p{L}][\\p{L}'-]{1,49}){0,3})(?=\\s*(?:[,;:]|\\bmy\\b|\\b(?:ssn|social|phone|email|card|account|dob|address)\\b|$))", "FULL_NAME", "", "", "", true, 1),
@@ -536,13 +570,24 @@ public class UnstructuredMaskingService {
 
     public Map<String, Object> capabilities() {
         return Map.of(
-                "nativePreserving", List.of("TXT", "LOG", "CSV", "TSV", "JSON", "XML", "HTML"),
-                "safeTextRebuild", List.of("PDF", "DOC/DOCX", "XLS/XLSX", "PPT/PPTX", "RTF", "EPUB", "email", "archives and other Tika-readable documents"),
+                "nativePreserving", List.of("TXT", "LOG", "CSV", "TSV", "JSON", "XML", "HTML",
+                        "Excel XLSX/XLSM/XLS (masked .xlsx: cells, formulas, formatting, notes, links)"),
+                "safeTextRebuild", List.of("PDF", "DOC/DOCX", "PPT/PPTX", "RTF", "EPUB", "email", "archives and other Tika-readable documents"),
                 "blockedWithoutExtractor", List.of("image-only documents without approved OCR", "encrypted/password-protected documents", "audio/video without approved transcription"),
                 "guarantee", "Unsupported content fails closed. ForgeTDM never labels an unchanged binary as masked.");
     }
 
-    private static boolean selectorMatches(String configured, String actual) { return configured == null || configured.isBlank() || actual.toLowerCase(Locale.ROOT).contains(configured.toLowerCase(Locale.ROOT)); }
+    /**
+     * Blank applies everywhere. "=Customers.ssn" (or "=ssn" for CSV) matches that column exactly; this is how
+     * approved column rules from file discovery are stored. Anything else is a case-insensitive substring.
+     */
+    static boolean selectorMatches(String configured, String actual) {
+        if (configured == null || configured.isBlank()) return true;
+        if (actual == null) return false;
+        if (configured.startsWith("=")) return actual.trim().equalsIgnoreCase(configured.substring(1).trim());
+        return actual.toLowerCase(Locale.ROOT).contains(configured.toLowerCase(Locale.ROOT));
+    }
+    static boolean isColumnRule(Rule rule) { return rule.selector() != null && rule.selector().startsWith("="); }
     private static MaskFunction parseFunction(String value) { try { return MaskFunction.valueOf(value.toUpperCase(Locale.ROOT)); } catch (Exception e) { throw ApiException.bad("Unknown masking function: " + value); } }
     private static String normalizeStatus(String value) { String s = value == null ? "DRAFT" : value.toUpperCase(Locale.ROOT); if (!Set.of("DRAFT", "ACTIVE", "RETIRED").contains(s)) throw ApiException.bad("Profile status must be DRAFT, ACTIVE, or RETIRED"); return s; }
     private static String normalizeVisibility(String value) {
@@ -553,11 +598,23 @@ public class UnstructuredMaskingService {
     }
     private static boolean isJson(String media, String name) { return media.contains("json") || name.endsWith(".json"); }
     private static boolean isCsv(String media, String name) { return media.contains("csv") || media.contains("tab-separated") || name.endsWith(".csv") || name.endsWith(".tsv"); }
-    private static boolean isXml(String media, String name) { return (media.contains("xml") && !media.contains("html")) || name.endsWith(".xml"); }
+    /**
+     * Plain XML documents only. Office Open XML files (xlsx, docx, pptx) are zip packages whose media type
+     * merely contains "xml" (application/vnd.openxmlformats-...); parsing them as XML failed with
+     * "Content is not allowed in prolog". They go to text extraction instead.
+     */
+    static boolean isXml(String media, String name) {
+        if (name != null && name.endsWith(".xml")) return true;
+        String type = media == null ? "" : media.toLowerCase(Locale.ROOT);
+        int parameters = type.indexOf(';');
+        if (parameters >= 0) type = type.substring(0, parameters).trim();
+        return type.equals("application/xml") || type.equals("text/xml")
+                || (type.endsWith("+xml") && !type.contains("html"));
+    }
     private static boolean isHtml(String media, String name) { return media.contains("html") || name.endsWith(".html") || name.endsWith(".htm"); }
     private static String extension(String name, String fallback) { int dot = name.lastIndexOf('.'); return dot >= 0 && dot + 1 < name.length() ? name.substring(dot + 1).replaceAll("[^a-z0-9]", "") : fallback; }
     private static String maskedName(String original, String extension) { String base = original.replaceAll("(?i)\\.[a-z0-9]{1,8}$", "").replaceAll("[^A-Za-z0-9._-]", "_"); return base + ".masked." + extension; }
-    private static String contentType(String name) { String n = name == null ? "" : name.toLowerCase(Locale.ROOT); if (n.endsWith(".json")) return "application/json"; if (n.endsWith(".xml")) return "application/xml"; if (n.endsWith(".html")) return "text/html"; if (n.endsWith(".csv")) return "text/csv"; return "text/plain"; }
+    private static String contentType(String name) { String n = name == null ? "" : name.toLowerCase(Locale.ROOT); if (n.endsWith(".json")) return "application/json"; if (n.endsWith(".xml")) return "application/xml"; if (n.endsWith(".html")) return "text/html"; if (n.endsWith(".csv")) return "text/csv"; if (n.endsWith(".tsv")) return "text/tab-separated-values"; if (n.endsWith(".xlsx")) return ExcelWorkbookMasker.XLSX; return "text/plain"; }
     private static String safeFilename(String filename) { String s = filename == null ? "document" : filename.replace('\\', '/'); s = s.substring(s.lastIndexOf('/') + 1).replaceAll("[\\r\\n\\t]", "_"); return s.isBlank() ? "document" : s.substring(0, Math.min(500, s.length())); }
     private static String blankToNull(String v) { return v == null || v.isBlank() ? null : v; }
     private static String safeError(Throwable e) { String s = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage(); return s.length() > 4000 ? s.substring(0, 4000) : s; }
@@ -591,6 +648,11 @@ public class UnstructuredMaskingService {
     public record Rule(String name, String piiType, String pattern, String function, String param1, String param2,
                        String selector, boolean enabled, int valueGroup) {}
     private record MaskResult(String text, long count, Map<String, Long> findings) {}
-    private record Processed(byte[] bytes, String extension, String strategy, long charsProcessed, Map<String, Long> findings) {}
+    private record Processed(byte[] bytes, String extension, String strategy, long charsProcessed, Map<String, Long> findings,
+                             String note) {
+        Processed(byte[] bytes, String extension, String strategy, long charsProcessed, Map<String, Long> findings) {
+            this(bytes, extension, strategy, charsProcessed, findings, null);
+        }
+    }
     private static final class Canceled extends RuntimeException {}
 }

@@ -37,7 +37,9 @@ public final class PiiPatterns {
         name("DOB", "(^|_)(dob|birth_?date|date_of_birth|birthdate)(_|$)?");
         name("PHONE", "(^|_)(phone|mobile|cell|contact_no|telephone)(_|$)?");
         name("FULL_ADDRESS", "(^|_)(full_?address|mailing_?address|billing_?address|shipping_?address|address_full)(_|$)?|^(address|addr)$");
-        name("ADDRESS", "(^|_)(address|addr|street)(_|$)?|address_line");
+        // Network and electronic addresses (ip_address, mac_addr, email_address, web_address) are not postal
+        // addresses; the look-behind keeps them for IP_ADDRESS, MAC_ADDRESS, EMAIL and URL.
+        name("ADDRESS", "(^|_)(?<!(?:^|_)(?:ip|ipv4|ipv6|mac|email|e_mail|web)_)(address|addr|street)(_|$)?|address_line");
         name("CITY", "(^|_)city(_|$)?");
         name("ZIP", "(^|_)(zip|postal|pincode|postcode)(_|$)?");
         name("STATE", "(^|_)state(_|$)?");
@@ -95,7 +97,13 @@ public final class PiiPatterns {
         value("SSN", "^\\d{3}-\\d{2}-\\d{4}$");                       // require the dashed shape (bare 9-digit is too id-like)
         value("CREDIT_CARD", "^[\\d][\\d -]{11,21}[\\d]$");
         value("DOB", "^\\d{4}-\\d{2}-\\d{2}$|^\\d{2}/\\d{2}/\\d{4}$");
-        value("PHONE", "^\\+?[\\d().\\- ]{7,18}$");
+        // A phone value needs phone structure: a North American 3-3-4 number (optional +1, brackets,
+        // separators, extension) or an international number written with a leading +. The old
+        // "7-18 digits, dots and dashes" shape also matched account, routing and passport numbers,
+        // IPv4 addresses, ZIP+4 codes and dates. Bare digit strings still need a phone column name;
+        // see looksLikePhone.
+        value("PHONE", "^(?:\\+?1[ .-]?)?(?:\\([2-9]\\d{2}\\)|[2-9]\\d{2})[ .-]?[2-9]\\d{2}[ .-]?\\d{4}"
+                + "(?:\\s*(?:x|ext\\.?)\\s*\\d{1,6})?$|^\\+[1-9][\\d ().-]{6,20}\\d$");
         value("ZIP", "^\\d{5}-\\d{4}$");                              // dashed ZIP+4; bare 5/6 digits stay name-driven only
         value("IBAN", "^[A-Z]{2}\\d{2}[A-Z0-9]{10,30}$");
         value("SWIFT_BIC", "^[A-Z]{6}[A-Z0-9]{2}([A-Z0-9]{3})?$");
@@ -168,6 +176,25 @@ public final class PiiPatterns {
 
     private static void name(String t, String re) { NAME_HINTS.put(t, Pattern.compile(re, Pattern.CASE_INSENSITIVE)); }
     private static void value(String t, String re) { VALUE_HINTS.put(t, Pattern.compile(re)); }
+
+    /** The original, loose phone shape. Only used for columns whose name already says phone. */
+    private static final Pattern LOOSE_PHONE = Pattern.compile("^\\+?[\\d().\\- ]{7,18}$");
+    private static final Pattern SSN_SHAPE = Pattern.compile("^\\d{3}-\\d{2}-\\d{4}$");
+
+    /**
+     * Phone value check. A value in a phone-named column may use any common phone shape, including
+     * bare digits and local formats. Elsewhere it must match the phone value pattern and carry some
+     * phone formatting (a leading +, brackets, spaces, dots or dashes): a bare 10-digit string is as
+     * likely an account number as a phone number. An SSN-shaped value is never taken as a phone.
+     */
+    public static boolean looksLikePhone(Pattern valuePattern, String value, boolean phoneNamedColumn) {
+        if (value == null) return false;
+        String v = value.trim();
+        if (v.isEmpty()) return false;
+        boolean matches = valuePattern != null && valuePattern.matcher(v).matches();
+        if (phoneNamedColumn) return matches || (LOOSE_PHONE.matcher(v).matches() && !SSN_SHAPE.matcher(v).matches());
+        return matches && !v.chars().allMatch(Character::isDigit);
+    }
 
     /** Credit-card value check stronger than regex: digits length + Luhn. */
     public static boolean looksLikeCard(String v) {

@@ -1,11 +1,13 @@
 'use client';
 
 import { useMemo, useState, type ReactNode } from 'react';
-import { ActionIcon, Autocomplete, Badge, Button, Collapse, Divider, Group, Modal, Paper, SegmentedControl, Select, SimpleGrid, Stack, Switch, Text, TextInput, ThemeIcon, Tooltip } from '@mantine/core';
-import { IconArrowRight, IconPlus, IconSearch, IconShieldCheck, IconSparkles, IconTrash } from '@tabler/icons-react';
+import { ActionIcon, Autocomplete, Badge, Button, Collapse, Divider, Group, Input, Modal, Paper, SegmentedControl, Select, SimpleGrid, Stack, Switch, Text, TextInput, ThemeIcon, Tooltip } from '@mantine/core';
+import { IconArrowRight, IconBraces, IconPlus, IconSearch, IconShieldCheck, IconSparkles, IconTrash } from '@tabler/icons-react';
 
+import { TemplateBuilder, type TemplatePreview } from '@/components/template-builder';
+import { apiPost } from '@/lib/api';
 import type { MaskingScript } from '@/lib/types';
-import { displayParam, functionCategory, functionSummary, maskParamLabel, normalizeParam, optionDataForParam, safeInputValue, technicalInputProps } from './utils';
+import { composeAddressOptions, displayParam, functionCategory, functionSummary, maskParamLabel, normalizeParam, optionDataForParam, parseAddressOptions, safeInputValue, technicalInputProps } from './utils';
 
 export function MaskingHeader({
   title,
@@ -58,6 +60,7 @@ export function ParamControl({
   scripts,
   valueLists,
   lookupReferences,
+  columns,
   size = 'xs'
 }: {
   functionName: string;
@@ -67,9 +70,17 @@ export function ParamControl({
   scripts?: MaskingScript[];
   valueLists?: Array<{ name: string }>;
   lookupReferences?: string[];
+  /** Other columns of the same table, offered by the template and address-key editors. */
+  columns?: string[];
   size?: 'xs' | 'sm';
 }) {
   const label = maskParamLabel(functionName, index);
+  if (label && label.startsWith('Template')) {
+    return <DerivedTemplateControl label={shortLabel(label)} value={value} onChange={onChange} columns={columns || []} size={size} />;
+  }
+  if (label === 'Address options') {
+    return <AddressOptionsControl value={value} onChange={onChange} columns={columns || []} size={size} />;
+  }
   if (!label) {
     return (
       <TextInput
@@ -706,8 +717,124 @@ export function InlineDanger({ children, onClick }: { children: ReactNode; onCli
   );
 }
 
+/** Masking preview of a DERIVED template, with stand-in values for the fields it reads. */
+const previewDerivedTemplate: TemplatePreview = async (template, samples) => {
+  const body: Record<string, string | null> = { function: 'DERIVED', param1: template, param2: 'EMPTY', value: null };
+  for (const [field, sample] of Object.entries(samples)) body[`field.${field}`] = sample;
+  const result = await apiPost<{ masked?: string | null }>('/api/policies/preview', body);
+  return { output: result.masked ?? '' };
+};
+
+/**
+ * DERIVED template: a one-line summary that opens the template builder. Changes apply on Apply, so
+ * editors that save on every change (policy rule rows) save the finished template once.
+ */
+export function DerivedTemplateControl({ label, value, onChange, columns, size = 'xs' }: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  columns: string[];
+  size?: 'xs' | 'sm';
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  return (
+    <>
+      <Input.Wrapper size={size} label={label}>
+        <Button
+          size={size === 'xs' ? 'xs' : 'sm'}
+          variant={value ? 'default' : 'light'}
+          color={value ? undefined : 'red'}
+          leftSection={<IconBraces size={14} />}
+          onClick={() => setDraft(value || '')}
+          fullWidth
+          justify="flex-start"
+          styles={{ label: { minWidth: 0, overflow: 'hidden' } }}
+          aria-label={value ? `Edit template ${value}` : 'Set template'}
+        >
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', lineHeight: 1.6, fontFamily: 'var(--mantine-font-family-monospace)' }}>{value || 'Set template'}</span>
+        </Button>
+      </Input.Wrapper>
+      <Modal opened={draft !== null} onClose={() => setDraft(null)} title={<Text fw={800}>Build this column from other fields</Text>} size="lg" zIndex={520}>
+        <Stack gap="md">
+          <Text size="sm" c="dimmed">
+            The template reads the other columns of the same row as they are written: the masked value of a masked column, the original value of a column without a rule. It never reads the original of a masked column.
+          </Text>
+          <TemplateBuilder
+            label="Template"
+            value={draft || ''}
+            onChange={setDraft}
+            fields={columns}
+            placeholder="${first_name} ${last_name}"
+            preview={previewDerivedTemplate}
+          />
+          <Group justify="flex-end">
+            <Button variant="default" onClick={() => setDraft(null)}>Cancel</Button>
+            <Button disabled={!draft?.trim()} onClick={() => { if (draft?.trim()) onChange(draft); setDraft(null); }}>Apply</Button>
+          </Group>
+        </Stack>
+      </Modal>
+    </>
+  );
+}
+
+/**
+ * ADDRESS_US / CITY_STATE_ZIP options: keep the source state, and a key column so that every address
+ * column keyed on it (street, city, state, ZIP, full address, in any table) gets the same fake address.
+ */
+export function AddressOptionsControl({ value, onChange, columns, size = 'xs' }: {
+  value: string;
+  onChange: (value: string) => void;
+  columns: string[];
+  size?: 'xs' | 'sm';
+}) {
+  const options = parseAddressOptions(value);
+  const [keyDraft, setKeyDraft] = useState<string | null>(null);
+  const keyValue = keyDraft ?? options.key;
+  const commitKey = (next: string) => {
+    setKeyDraft(null);
+    const clean = next.trim();
+    if (clean === options.key) return;
+    if (clean && !/^[A-Za-z_][A-Za-z0-9_$#.]{0,127}$/.test(clean)) return;
+    onChange(composeAddressOptions(options.preserveState, clean));
+  };
+  const keyInvalid = Boolean(keyValue.trim()) && !/^[A-Za-z_][A-Za-z0-9_$#.]{0,127}$/.test(keyValue.trim());
+  return (
+    <Stack gap={4}>
+      <Select
+        size={size}
+        label="State"
+        data={[{ value: 'NEW', label: 'New state' }, { value: 'PRESERVE', label: 'Keep source state' }]}
+        value={options.preserveState ? 'PRESERVE' : 'NEW'}
+        allowDeselect={false}
+        onChange={(next) => onChange(composeAddressOptions(next === 'PRESERVE', options.key))}
+      />
+      <Tooltip
+        multiline
+        w={300}
+        withinPortal
+        label="Every address column keyed on the same column gets one fake address: street, city, state, ZIP and full address agree, also across tables. Leave empty to mask each column from its own value."
+      >
+        <Autocomplete
+          size={size}
+          label="Same address as key"
+          placeholder="e.g. customer_id"
+          data={columns}
+          value={keyValue}
+          error={keyInvalid ? 'Column name only' : undefined}
+          onChange={setKeyDraft}
+          onOptionSubmit={commitKey}
+          onBlur={() => { if (keyDraft != null) commitKey(keyDraft); }}
+          onKeyDown={(event) => { if (event.key === 'Enter' && keyDraft != null) { event.preventDefault(); commitKey(keyDraft); } }}
+          {...technicalInputProps}
+        />
+      </Tooltip>
+    </Stack>
+  );
+}
+
 function shortLabel(label: string) {
   if (label === 'Part: CITY/STATE/ZIP/FULL') return 'Part';
+  if (label.startsWith('Template')) return 'Template';
   if (label.startsWith('Script name')) return 'Script';
   return label.replace('Output ', '').replace(' handling', '');
 }

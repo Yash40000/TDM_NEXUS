@@ -258,8 +258,17 @@ public class PolicyController {
         validateLookupReference(fn, param1);
         validateLookupConfiguration(fn, param1, param2);
         try {
+            MaskContext context = new MaskContext(1);
+            if (fn == MaskFunction.DERIVED) {
+                // A single-value preview has no row: show each referenced field as a sample value
+                // ("field.<name>" in the body) or as a [name] placeholder, so the shape is visible.
+                for (String field : io.forgetdm.core.expr.FieldTemplate.compile(param1).fields()) {
+                    String sample = body.get("field." + field);
+                    context.masked.put(field.toLowerCase(java.util.Locale.ROOT), sample != null ? sample : "[" + field + "]");
+                }
+            }
             String masked = engine.withSeed(body.get("seed")).mask(fn, body.getOrDefault("salt", previewSalt(fn)),
-                    value, param1, param2, new MaskContext(1));
+                    value, param1, param2, context);
             return previewResponse(value, masked);
         } catch (IllegalArgumentException | IllegalStateException e) {
             throw ApiException.bad("Invalid " + fn.name() + " configuration: " + e.getMessage());

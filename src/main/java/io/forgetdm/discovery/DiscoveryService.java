@@ -192,6 +192,7 @@ public class DiscoveryService {
                         // Refresh the existing machine suggestion in place so rescans never collide with uq_class.
                         ClassificationEntity e = refreshable.remove(key);
                         if (e == null) e = new ClassificationEntity();
+                        e.setOrigin(ClassificationEntity.ORIGIN_SCAN);   // the scanner now vouches for this finding
                         e.setDataSourceId(dataSourceId);
                         e.setSchemaName(schema);
                         e.setTableName(table);
@@ -385,15 +386,38 @@ public class DiscoveryService {
         List<Long> uniqueIds = ids.stream().filter(Objects::nonNull).distinct().limit(10_000).toList();
         List<ClassificationEntity> rows = upgradeStructuredRows(classifications.findAllById(uniqueIds));
         assertClassificationSources(rows);
-        rows.forEach(row -> applyClassificationStatus(row, normalizedStatus, Set.of()));
-        classifications.saveAll(rows);
+        List<ClassificationEntity> kept = "REJECTED".equals(normalizedStatus) ? removeManualMarks(rows) : rows;
+        kept.forEach(row -> applyClassificationStatus(row, normalizedStatus, Set.of()));
+        classifications.saveAll(kept);
         audit.log("system", "CLASSIFICATIONS_BULK_UPDATED",
-                "status=" + normalizedStatus + " requested=" + uniqueIds.size() + " updated=" + rows.size());
+                "status=" + normalizedStatus + " requested=" + uniqueIds.size() + " updated=" + rows.size()
+                        + " manualMarksRemoved=" + (rows.size() - kept.size()));
         return rows.size();
     }
 
-    private record Scored(String piiType, double confidence, String sample, String contentFormat,
-                          String logicalPaths, boolean pathReviewRequired) {
+    /** Status reported for a manual mark that "not PII" removed; never stored. */
+    static final String REMOVED = "REMOVED";
+
+    /**
+     * "Not PII" on a reviewer's own mark is an undo: the scanner never flagged the column, so a
+     * REJECTED row would record nothing useful and would keep showing a masking rule. Remove those
+     * rows (each one audited) and return the scanner findings, which stay REJECTED so rescans keep
+     * the reviewer's decision.
+     */
+    private List<ClassificationEntity> removeManualMarks(List<ClassificationEntity> rows) {
+        List<ClassificationEntity> manual = rows.stream().filter(ClassificationEntity::isManual).toList();
+        if (manual.isEmpty()) return rows;
+        classifications.deleteAll(manual);
+        for (ClassificationEntity e : manual) {
+            audit.log("system", "CLASSIFICATION_MANUAL_REMOVED",
+                    "datasource=" + e.getDataSourceId() + " " + auditSchema(e.getSchemaName()) + "."
+                            + e.getTableName() + "." + e.getColumnName() + " was " + e.getPiiType() + "/" + e.getStatus());
+        }
+        return rows.stream().filter(e -> !e.isManual()).toList();
+    }
+
+    record Scored(String piiType, double confidence, String sample, String contentFormat,
+                  String logicalPaths, boolean pathReviewRequired) {
         private Scored(String piiType, double confidence, String sample) {
             this(piiType, confidence, sample, null, null, false);
         }
@@ -602,6 +626,43 @@ public class DiscoveryService {
     private Scored classifyLegacy(Connection c, String schema, String table, String column, String typeName,
                                   Map<String, Pattern> nameHints, Map<String, Pattern> valueHints,
                                   List<String> sample) {
+        return scoreLegacy(column, typeName, nameHints, valueHints, sample);
+    }
+
+    /** An uploaded file column (CSV header or Excel sheet column) and its sampled text values. */
+    public record FileColumnSample(String column, List<String> samples) {}
+
+    /** What discovery suggests for a file column; the sample is redacted as for table findings. */
+    public record FileColumnSuggestion(String piiType, double confidence, String function, String param1,
+                                       String param2, String sample) {}
+
+    /**
+     * Classifies uploaded CSV and Excel columns exactly like text table columns: built-in and the
+     * caller's custom name and value patterns, the same scoring, and the same type-safe masker and
+     * default parameters. A column with no signal gets a null entry.
+     */
+    public List<FileColumnSuggestion> classifyFileColumns(List<FileColumnSample> columns) {
+        PiiPatternService.Effective custom = customPatterns.resolveEffective();
+        Map<String, Pattern> nameHints = new LinkedHashMap<>(PiiPatterns.NAME_HINTS);
+        nameHints.putAll(custom.name());
+        Map<String, Pattern> valueHints = new LinkedHashMap<>(PiiPatterns.VALUE_HINTS);
+        valueHints.putAll(custom.value());
+        Map<String, String> suggested = new LinkedHashMap<>(PiiPatterns.SUGGESTED);
+        suggested.putAll(custom.suggested());
+        List<FileColumnSuggestion> out = new ArrayList<>();
+        for (FileColumnSample column : columns) {
+            Scored scored = scoreLegacy(column.column(), "VARCHAR", nameHints, valueHints, column.samples());
+            if (scored == null) { out.add(null); continue; }
+            String fn = typeSafeFunction(suggested.getOrDefault(scored.piiType(), "FORMAT_PRESERVE"), "VARCHAR");
+            out.add(new FileColumnSuggestion(scored.piiType(), Math.round(scored.confidence() * 100.0) / 100.0, fn,
+                    defaultParam1(fn, scored.piiType()), defaultParam2(fn, scored.piiType()), scored.sample()));
+        }
+        return out;
+    }
+
+    /** Name signal plus bounded-sample value signal for a scalar column. */
+    static Scored scoreLegacy(String column, String typeName, Map<String, Pattern> nameHints,
+                              Map<String, Pattern> valueHints, List<String> sample) {
         String category = typeCategory(typeName);
         // 1) name signal
         String best = null; double nameScore = 0;
@@ -624,9 +685,17 @@ public class DiscoveryService {
                 }
             }
             int n = sample.size();
-            for (Map.Entry<String, Integer> h : hits.entrySet()) {
-                double ratio = h.getValue() / (double) n;
-                if (ratio >= 0.6 && ratio > valueScore) { valueScore = ratio; bestValueType = h.getKey(); }
+            // When the values support the type the column name gives, keep it. Another pattern that also
+            // fits the same values is a coincidence of shape, not evidence against the name.
+            Integer nameTypeHits = best == null ? null : hits.get(best);
+            if (nameTypeHits != null && nameTypeHits / (double) n >= 0.6) {
+                bestValueType = best;
+                valueScore = nameTypeHits / (double) n;
+            } else {
+                for (Map.Entry<String, Integer> h : hits.entrySet()) {
+                    double ratio = h.getValue() / (double) n;
+                    if (ratio >= 0.6 && ratio > valueScore) { valueScore = ratio; bestValueType = h.getKey(); }
+                }
             }
         }
         // 3) combine — value evidence can confirm or override a name hint
@@ -649,6 +718,11 @@ public class DiscoveryService {
                                 String columnName, Pattern configuredNamePattern) {
         if ("CREDIT_CARD".equals(normalizeType(piiType))) return PiiPatterns.looksLikeCard(value);
         if ("IBAN".equals(normalizeType(piiType))) return PiiPatterns.looksLikeIban(value);
+        if ("PHONE".equals(normalizeType(piiType))) {
+            Pattern namePattern = configuredNamePattern == null ? PiiPatterns.NAME_HINTS.get("PHONE") : configuredNamePattern;
+            boolean phoneNamed = columnName != null && namePattern != null && namePattern.matcher(columnName).find();
+            return PiiPatterns.looksLikePhone(configuredPattern, value, phoneNamed);
+        }
         // A date-shaped value cannot distinguish a DOB from an effective, expiration, posting, or audit date.
         // Require the effective (built-in or custom) DOB name pattern as semantic evidence.
         if ("DOB".equals(normalizeType(piiType))) {
@@ -712,6 +786,11 @@ public class DiscoveryService {
         List<StructuredReviewCodec.Field> structuredFields = StructuredReviewCodec.decode(e.getStructuredReview());
         if (status != null) {
             validateClassificationStatus(status);
+            if ("REJECTED".equals(status) && e.isManual()) {
+                removeManualMarks(List.of(e));
+                e.setStatus(REMOVED);
+                return e;
+            }
             if (structuredFields.isEmpty()) {
                 e.setStatus(status);
             } else {
@@ -1146,8 +1225,9 @@ public class DiscoveryService {
     @Transactional
     public int rejectAll(Long dataSourceId, String schemaName, String tableFilter) {
         List<ClassificationEntity> rows = results(dataSourceId, schemaName, tableFilter);
-        rows.forEach(r -> applyClassificationStatus(r, "REJECTED", Set.of()));
-        classifications.saveAll(rows);
+        List<ClassificationEntity> kept = removeManualMarks(rows);
+        kept.forEach(r -> applyClassificationStatus(r, "REJECTED", Set.of()));
+        classifications.saveAll(kept);
         audit.log("system", "CLASSIFICATIONS_REJECTED",
                 "datasource=" + dataSourceId + " schema=" + schemaName + " tableFilter=" + tableFilter + " count=" + rows.size());
         return rows.size();
@@ -1156,8 +1236,9 @@ public class DiscoveryService {
     @Transactional
     public int rejectAll(Long dataSourceId, String schemaName, String tableFilter, Set<String> piiTypes) {
         List<ClassificationEntity> rows = results(dataSourceId, schemaName, tableFilter, piiTypes);
-        rows.forEach(r -> applyClassificationStatus(r, "REJECTED", piiTypes));
-        classifications.saveAll(rows);
+        List<ClassificationEntity> kept = removeManualMarks(rows);
+        kept.forEach(r -> applyClassificationStatus(r, "REJECTED", piiTypes));
+        classifications.saveAll(kept);
         audit.log("system", "CLASSIFICATIONS_REJECTED",
                 "datasource=" + dataSourceId + " schema=" + schemaName + " tableFilter=" + tableFilter +
                         " piiTypes=" + normalizeTypes(piiTypes) + " count=" + rows.size());
@@ -1209,6 +1290,7 @@ public class DiscoveryService {
                         row.put("contentFormat", cl.getContentFormat());
                         row.put("logicalPaths", cl.getLogicalPaths());
                         row.put("pathReviewRequired", cl.isPathReviewRequired());
+                        row.put("origin", cl.getOrigin());
                     }
                     out.add(row);
                 }
@@ -1242,9 +1324,11 @@ public class DiscoveryService {
                 throw ApiException.bad(fn + " can't be applied to " + colMeta.get("type") + " column "
                         + table + "." + actualColumn + " (" + cat + "). Use a " + cat.toLowerCase(Locale.ROOT)
                         + "-safe function such as " + safeDefaultForCategory(cat) + ".");
-            ClassificationEntity e = classifications
-                    .findByDataSourceIdAndSchemaNameAndTableNameAndColumnName(dataSourceId, schema, table, actualColumn)
-                    .orElseGet(ClassificationEntity::new);
+            Optional<ClassificationEntity> found = classifications
+                    .findByDataSourceIdAndSchemaNameAndTableNameAndColumnName(dataSourceId, schema, table, actualColumn);
+            ClassificationEntity e = found.orElseGet(ClassificationEntity::new);
+            // A scanner finding the reviewer configures stays a scanner finding; a new row is the reviewer's own mark.
+            if (found.isEmpty()) e.setOrigin(ClassificationEntity.ORIGIN_MANUAL);
             e.setDataSourceId(dataSourceId);
             e.setSchemaName(schema);
             e.setTableName(table);

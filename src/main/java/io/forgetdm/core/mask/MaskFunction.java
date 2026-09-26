@@ -62,6 +62,12 @@ public enum MaskFunction {
                        // preserved (unlike DATE_SHIFT's per-value pseudo-random shift). param1 = shift spec
                        // "+1y -2m +3w +10d" (no sign = plus); param2 = date format (blank = auto-detect)
 
+    DERIVED,           // build this column from other MASKED columns of the same row: param1 = template
+                       // "${first_name} ${last_name}", "${card_number | right(4)}", "${street}, ${city} ${zip}"
+                       // (functions: upper, lower, left, right, substr, pad, replace, digits, mask, date ...).
+                       // param2 = FAIL (default: stop when a field is missing) or EMPTY. Evaluated after every
+                       // other rule of the row, so it always reads masked values, never originals.
+
     SCRIPT,            // user-defined Lua (Optim-style exit) for anything not covered out of the box.
                        // param1 = script name from the Masking Scripts registry, param2 = extra arg exposed
                        // to the script as "param". Sandboxed (no os/io/files); deterministic helpers via forge.*

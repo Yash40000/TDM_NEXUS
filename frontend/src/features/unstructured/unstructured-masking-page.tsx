@@ -10,6 +10,7 @@ import { useConfirm } from '@/components/confirm';
 import { QueryErrorBanner } from '@/components/query-error-banner';
 import { useUnstructuredCapabilities, useUnstructuredJobs, useUnstructuredProfiles } from './hooks';
 import { ProfileEditor } from './profile-editor';
+import { ColumnDiscovery, discoverable } from './column-discovery';
 import type { UnstructuredCapabilities, UnstructuredJob, UnstructuredProfile } from './types';
 import styles from './unstructured-workspace.module.css';
 
@@ -130,7 +131,7 @@ export function UnstructuredMaskingPage() {
           <Paper p="sm" withBorder className={styles.panel}>
             {mode === 'file' ? <>
               <Text fw={700}>Upload a document or data file</Text>
-              <Text size="sm" c="dimmed" mt={5}>Review format support first: some document formats produce masked text rather than the original file layout.</Text>
+              <Text size="sm" c="dimmed" mt={5}>CSV comes back as CSV and Excel as an .xlsx workbook. For CSV and Excel, discover and approve columns below, as for a table. Some document formats produce masked text; see Format support.</Text>
               <FileInput mt="sm" label="File to mask" placeholder="Choose a file" value={file} onChange={value => { setFile(value); setError(null); }} disabled={!can('unstructured.run') || starting} clearable leftSection={<IconFile size={16} />} />
               {file && <Text size="xs" mt={6}>{(file.size / 1024).toLocaleString(undefined, { maximumFractionDigits: 1 })} KB · upload limits are enforced by the server.</Text>}
               <Button mt="md" leftSection={<IconPlayerPlay size={16} />} loading={starting} disabled={!can('unstructured.run') || !file?.size || profile?.status !== 'ACTIVE' || profilesQuery.isError} onClick={() => void start()}>Start masking</Button>
@@ -156,6 +157,8 @@ export function UnstructuredMaskingPage() {
             </>}
           </Paper>
         </div>
+        {mode === 'file' && file && discoverable(file) && <ColumnDiscovery file={file} canScan={can('unstructured.run')} canSave={can('unstructured.manage')}
+          onSaved={saved => { void queryClient.invalidateQueries({ queryKey: keys.unstructured.profiles }); selectProfile(saved.id ?? null); }} />}
       </Tabs.Panel>
       <Tabs.Panel value="profiles" pt="sm">
         <QueryErrorBanner title="Profiles could not be loaded" errors={[profilesQuery.error]} onRetry={() => profilesQuery.refetch()} />
