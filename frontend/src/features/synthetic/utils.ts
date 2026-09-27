@@ -26,6 +26,7 @@ export const GENERATOR_FALLBACKS = [
   'EMAIL',
   'PHONE',
   'SSN',
+  'CREDIT_CARD',
   'CREDIT_CARD_VISA',
   'ADDRESS_BY_COUNTRY',
   'CITY_BY_COUNTRY',
@@ -672,7 +673,13 @@ function suggestGenerator(column: string, type?: string | null) {
   if (name.includes('email')) return 'EMAIL';
   if (name.includes('phone') || name.includes('mobile')) return 'PHONE';
   if (name.includes('ssn')) return 'SSN';
-  if (name.includes('card')) return 'CREDIT_CARD_VISA';
+  if (/cvv|cvc/.test(name)) return 'CVV';
+  if (name.includes('card') && name.includes('exp')) return 'CARD_EXPIRY';
+  // card_type / card_brand follow the card number: the consistency check offers ${card | cardbrand}.
+  if (name.includes('card') && !/type|brand|network|scheme/.test(name)) return 'CREDIT_CARD';
+  if (/passw|passwd|pwd/.test(name)) return 'PASSWORD';
+  if (name.includes('username') || name.includes('user_name') || name === 'login') return 'USERNAME';
+  if (name === 'dob' || name.includes('birth')) return 'DATE_OF_BIRTH';
   if (name.includes('first')) return 'FIRST_NAME';
   if (name.includes('last')) return 'LAST_NAME';
   if (name.includes('name')) return 'FULL_NAME';
@@ -727,4 +734,9 @@ function psQuote(value: string) {
 
 function shQuote(value: string) {
   return `'${value.replace(/'/g, `'\"'\"'`)}'`;
+}
+
+/** Parts of an identifier or value list with a line-break opportunity after each _ and | (render with <wbr />). */
+export function breakableName(text: string): string[] {
+  return text.split(/(?<=[_|])/);
 }

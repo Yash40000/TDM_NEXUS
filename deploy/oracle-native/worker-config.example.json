@@ -1,0 +1,29 @@
+{
+  "enabled": false,
+  "isolatedLabAcknowledged": false,
+  "machineId": "REPLACE_WITH_ISOLATED_HOST_ETC_MACHINE_ID",
+  "workerUid": 1001,
+  "stateDirectory": "/var/lib/scenara/oracle-native",
+  "profiles": {
+    "oracle19-lab": {
+      "enabled": false,
+      "lifecycleEnabled": false,
+      "networkQuarantineAcknowledged": false,
+      "allowSourceIdentityRecovery": false,
+      "stagingHost": "oracle-stage.example.test",
+      "stagingDatabaseName": "STAGE1",
+      "stagingRoot": "/scenara/oracle/stage1",
+      "backupDirectory": "/backup/oracle/native",
+      "oracleHome": "/u01/oracle/product/19/dbhome_1",
+      "oracleVersion": "19.24.0.0.0",
+      "zfsDataset": "tank/scenara/stage1",
+      "datasetGuid": "REPLACE_WITH_ZFS_GUID",
+      "minimumFreeBytes": 21474836480,
+      "memoryTargetMb": 768,
+      "sourceDatabaseName": "PROD",
+      "sourceDbid": "REPLACE_WITH_SOURCE_DBID",
+      "sourceResetlogsScn": "REPLACE_WITH_SOURCE_RESETLOGS_SCN",
+      "scope": "WHOLE_CDB_ALL_PDBS"
+    }
+  }
+}

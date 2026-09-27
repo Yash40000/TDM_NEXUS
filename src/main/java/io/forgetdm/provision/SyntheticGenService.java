@@ -58,6 +58,9 @@ import java.util.function.BiFunction;
  */
 @Service
 public class SyntheticGenService {
+    private io.forgetdm.environment.EnvironmentExecutionGuard environmentGuard;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setEnvironmentGuard(io.forgetdm.environment.EnvironmentExecutionGuard guard) {environmentGuard=guard;}
     // Oracle exposes TIMESTAMP WITH TIME ZONE / LOCAL TIME ZONE through its
     // proprietary JDBC codes instead of java.sql.Types.TIMESTAMP_WITH_TIMEZONE.
     private static final int ORACLE_TIMESTAMP_WITH_TIME_ZONE = -101;
@@ -401,6 +404,7 @@ public class SyntheticGenService {
     // --------------------------------------------------------------- entry point
 
     public Map<String, Object> generate(GenPlan plan) {
+        if(environmentGuard!=null)environmentGuard.generation(plan,null);
         String actor = requesterName();
         String diagnosticId = "direct-" + UUID.randomUUID();
         Long diagnosticOwner = io.forgetdm.security.AccessContext.current().map(io.forgetdm.security.AccessPrincipal::userId).orElse(null);
@@ -759,7 +763,19 @@ public class SyntheticGenService {
 
     private Map<String, Object> startGenerate(GenPlan plan, SavedJobRunContext savedJob,
                                              ExecutionCorrelation executionCorrelation) {
+        Long environmentId=null;
+        if(environmentGuard!=null && executionCorrelation!=null) {
+            var ids=jdbc.queryForList("SELECT environment_id FROM be_entity_execution_plans WHERE id=?",Long.class,executionCorrelation.planId());
+            if(ids.isEmpty())throw ApiException.notFound("Execution plan not found");
+            environmentId=ids.get(0);
+        }
+        return startGenerate(plan,savedJob,executionCorrelation,environmentId);
+    }
+
+    private Map<String, Object> startGenerate(GenPlan plan, SavedJobRunContext savedJob,
+                                             ExecutionCorrelation executionCorrelation,Long environmentId) {
         if (plan == null) throw ApiException.bad("Synthetic plan is required");
+        if(environmentGuard!=null)environmentGuard.generation(plan,environmentId);
         assertAuthorizedTargets(plan);
         enforceControlledTargetGovernance(plan, savedJob);
         cleanupSyntheticJobs();
@@ -814,6 +830,10 @@ public class SyntheticGenService {
                     toJson(Map.of("receiver", job.receiver, "plannedRows", job.plannedRows,
                             "planHash", job.planHash == null ? "" : job.planHash)));
             try {
+                if(environmentGuard!=null)AccessContext.callAs(
+                        job.ownerUserId==null?null:accessControl.principal(job.ownerUserId),null,()->{
+                            environmentGuard.generation(effectivePlan,environmentId);return null;
+                        });
                 if (syntheticCancelRequested(job)) throw new SyntheticJobCancelledException();
                 ProgressSink sink = new ProgressSink() {
                     private void abortIfCancelled() {
@@ -1321,6 +1341,16 @@ public class SyntheticGenService {
     }
 
     public Map<String, Object> runSavedJob(String id) {
+        querySavedJob(id,true);
+        if(taskAdoption!=null)taskAdoption.requireUnmanaged("SYNTHETIC",id);
+        return runSavedJob(id,null);
+    }
+
+    private io.forgetdm.tasks.TaskAdoptionGuard taskAdoption;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setTaskAdoption(io.forgetdm.tasks.TaskAdoptionGuard guard){taskAdoption=guard;}
+
+    public Map<String, Object> runSavedJob(String id,Long environmentId) {
         Map<String, Object> saved = querySavedJob(id, true);
         String approvalStatus = String.valueOf(saved.getOrDefault("approvalStatus", "DRAFT"));
         GenPlan plan = (GenPlan) saved.get("plan");
@@ -1336,7 +1366,7 @@ public class SyntheticGenService {
             throw ApiException.bad("Saved job was rejected and cannot run until it is updated.");
         }
         SavedJobRunContext context = savedJobRunContext(saved);
-        Map<String, Object> started = startGenerate(plan, context, null);
+        Map<String, Object> started = startGenerate(plan, context, null,environmentId);
         Object runId = started.get("id");
         if (runId != null) {
             jdbc.update("UPDATE synthetic_saved_jobs SET last_run_job_id = ?, updated_at = ? WHERE id = ?",
@@ -3715,14 +3745,30 @@ public class SyntheticGenService {
         return def != null ? def : src;
     }
 
-    private static String dateAfter(String base, String maxDaysStr, Random rng) {
+    /**
+     * A random moment 0..amount after the base: days for "30" or "30d", hours for "8h", minutes for "90m".
+     * A date base gives a date (whole days) or, for hours/minutes, a timestamp; a timestamp base keeps its shape.
+     */
+    static String dateAfter(String base, String amount, Random rng) {
         try {
             String b = base == null ? "" : base.trim();
-            java.time.LocalDate d = b.isEmpty() ? java.time.LocalDate.now()
-                    : java.time.LocalDate.parse(b.substring(0, Math.min(10, b.length())));
-            int max = 30;
-            try { if (maxDaysStr != null && !maxDaysStr.isBlank()) max = Integer.parseInt(maxDaysStr.trim()); } catch (Exception ignore) { }
-            return d.plusDays(rng.nextInt(Math.max(1, max) + 1)).toString();
+            String a = amount == null || amount.isBlank() ? "30" : amount.trim().toLowerCase(Locale.ROOT).replace(" ", "");
+            char unit = Character.isLetter(a.charAt(a.length() - 1)) ? a.charAt(a.length() - 1) : 'd';
+            long max = Long.parseLong(Character.isLetter(a.charAt(a.length() - 1)) ? a.substring(0, a.length() - 1) : a);
+            boolean zoned = b.endsWith("Z");
+            boolean timestamp = b.length() > 10 && (b.charAt(10) == 'T' || b.charAt(10) == ' ');
+            if (!timestamp && unit == 'd') {
+                java.time.LocalDate d = b.isEmpty() ? java.time.LocalDate.now() : java.time.LocalDate.parse(b.substring(0, Math.min(10, b.length())));
+                return d.plusDays(rng.nextLong(Math.max(0, max) + 1)).toString();
+            }
+            java.time.LocalDateTime t = b.isEmpty() ? java.time.LocalDateTime.now().withNano(0)
+                    : timestamp ? java.time.LocalDateTime.parse((zoned ? b.substring(0, b.length() - 1) : b).replace(' ', 'T'))
+                    : java.time.LocalDate.parse(b.substring(0, 10)).atStartOfDay();
+            long minutes = Math.max(0, max) * (unit == 'm' ? 1 : unit == 'h' ? 60 : 1440);
+            java.time.LocalDateTime out = t.plusMinutes(rng.nextLong(minutes + 1));
+            String text = out.format(java.time.format.DateTimeFormatter.ISO_LOCAL_DATE_TIME);
+            if (b.length() > 10 && b.charAt(10) == ' ') text = text.replace('T', ' ');
+            return zoned ? text + "Z" : text;
         } catch (Exception e) { return base; }
     }
 
@@ -3749,7 +3795,7 @@ public class SyntheticGenService {
     private static boolean isInherentlyUnique(GenColumn c) {
         String g = c.generator() == null ? "" : c.generator().trim().toUpperCase(Locale.ROOT);
         return switch (g) {
-            case "SEQUENCE", "PADDED_SEQUENCE", "UUID", "GUID", "ROW_NUMBER", "AUTOINCREMENT",
+            case "SEQUENCE", "PADDED_SEQUENCE", "UUID", "GUID", "ROW_NUMBER", "AUTOINCREMENT", "CREDIT_CARD",
                  "CREDIT_CARD_VISA", "CREDIT_CARD_MC", "CREDIT_CARD_AMEX", "CREDIT_CARD_DISCOVER",
                  "CREDIT_CARD_JCB", "CREDIT_CARD_DINERS", "CREDIT_CARD_UNIONPAY" -> true;
             default -> false;

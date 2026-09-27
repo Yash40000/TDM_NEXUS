@@ -37,8 +37,13 @@ public class DiscoveryJobService {
         return start(dataSourceId, schemaName, selectedTypes, Set.of());
     }
 
+    public JobSnapshot start(Long dataSourceId, String schemaName, Set<String> selectedTypes,
+                             Set<String> selectedTables) {
+        return start(dataSourceId, schemaName, selectedTypes, selectedTables, false);
+    }
+
     public synchronized JobSnapshot start(Long dataSourceId, String schemaName, Set<String> selectedTypes,
-                                          Set<String> selectedTables) {
+                                          Set<String> selectedTables, boolean includeViews) {
         if (dataSourceId == null) throw ApiException.bad("dataSourceId is required");
         AccessPrincipal caller = AccessContext.current().orElse(null);
         String token = AccessContext.currentToken().orElse(null);
@@ -53,7 +58,8 @@ public class DiscoveryJobService {
                     + " is already running for this data source and schema. Wait for it to finish before regenerating.");
         }
         try {
-            discovery.validateScanScope(dataSourceId, schemaName, selectedTables);
+            if (includeViews) discovery.validateScanScope(dataSourceId, schemaName, selectedTables, true);
+            else discovery.validateScanScope(dataSourceId, schemaName, selectedTables);
         } catch (DiscoveryService.ScanScopeException e) {
             String safeSchema = auditSchema(schemaName);
             audit.record(owner, "DISCOVERY_JOB_REJECTED", "DISCOVERY", "DISCOVERY_SCOPE",
@@ -69,12 +75,14 @@ public class DiscoveryJobService {
                 selectedTypes == null ? Set.of() : Set.copyOf(selectedTypes),
                 selectedTables == null ? Set.of() : Set.copyOf(selectedTables),
                 owner,
-                Instant.now());
+                Instant.now(),
+                includeViews);
         jobs.put(job.jobId, job);
         trimFinishedJobs();
         audit.record(owner, "DISCOVERY_JOB_QUEUED", "DISCOVERY", "DISCOVERY_JOB", job.jobId,
                 job.requestedSchemaName, "SUCCESS", "dataSourceId=" + dataSourceId,
-                "{\"selectedTypes\":" + job.selectedTypes.size() + ",\"selectedTables\":" + job.selectedTables.size() + "}");
+                "{\"selectedTypes\":" + job.selectedTypes.size() + ",\"selectedTables\":" + job.selectedTables.size()
+                        + ",\"includeViews\":" + includeViews + "}");
 
         executor.submit(() -> AccessContext.callAs(caller, token, () -> {
             runJob(job);
@@ -114,12 +122,16 @@ public class DiscoveryJobService {
     private void runJob(DiscoveryJob job) {
         job.running("Opening source metadata");
         try {
-            List<ClassificationEntity> result = discovery.scan(job.dataSourceId, job.requestedSchemaName,
-                    job.selectedTypes.isEmpty() ? null : job.selectedTypes,
-                    job.selectedTables.isEmpty() ? null : job.selectedTables, job.progress());
+            Set<String> types = job.selectedTypes.isEmpty() ? null : job.selectedTypes;
+            Set<String> tables = job.selectedTables.isEmpty() ? null : job.selectedTables;
+            List<ClassificationEntity> result = job.includeViews
+                    ? discovery.scan(job.dataSourceId, job.requestedSchemaName, types, tables,
+                            new DiscoveryService.ScanOptions(true), job.progress())
+                    : discovery.scan(job.dataSourceId, job.requestedSchemaName, types, tables, job.progress());
             job.completed(result.size());
             audit.record(job.ownerUsername, "DISCOVERY_JOB_COMPLETED", "DISCOVERY", "DISCOVERY_JOB",
-                    job.jobId, job.schemaName, "SUCCESS", "findings=" + result.size(), null);
+                    job.jobId, job.schemaName, "SUCCESS", "findings=" + result.size()
+                            + " columnsNotSampled=" + job.skippedCount(), null);
         } catch (DiscoveryJobCancelledException e) {
             job.cancelled();
             audit.record(job.ownerUsername, "DISCOVERY_JOB_CANCELLED", "CANCEL", "DISCOVERY_JOB",
@@ -176,11 +188,17 @@ public class DiscoveryJobService {
                               Set<String> selectedTypes, Set<String> selectedTables, String ownerUsername, String status, Instant startedAt,
                               Instant finishedAt, int totalTables, int completedTables, String currentTable,
                               String currentColumn, int findings, int percent, String message, String error,
-                              List<TableSnapshot> tables) {}
+                              List<TableSnapshot> tables, boolean includeViews, int skippedColumnCount,
+                              List<SkippedColumn> skippedColumns) {}
+
+    /** A column the scan could not sample. It was classified by name only, so "no finding" is not "not PII". */
+    public record SkippedColumn(String tableName, String columnName, String reason) {}
+
+    private static final int MAX_SKIPPED_LISTED = 200;
 
     public record TableSnapshot(String tableName, String status, int percent, int scannedColumns,
                                 int totalColumns, int findings, String currentColumn, Instant startedAt,
-                                Instant finishedAt) {}
+                                Instant finishedAt, int skippedColumns) {}
 
     private static final class DiscoveryJob {
         private final String jobId;
@@ -191,6 +209,9 @@ public class DiscoveryJobService {
         private final String ownerUsername;
         private final Instant startedAt;
         private final Map<String, TableState> tables = new LinkedHashMap<>();
+        private final boolean includeViews;
+        private final List<SkippedColumn> skipped = new ArrayList<>();
+        private int skippedTotal;
 
         private String schemaName;
         private String status = "PENDING";
@@ -204,7 +225,8 @@ public class DiscoveryJobService {
         private volatile boolean cancelRequested;
 
         private DiscoveryJob(String jobId, Long dataSourceId, String requestedSchemaName, Set<String> selectedTypes,
-                             Set<String> selectedTables, String ownerUsername, Instant startedAt) {
+                             Set<String> selectedTables, String ownerUsername, Instant startedAt, boolean includeViews) {
+            this.includeViews = includeViews;
             this.jobId = jobId;
             this.dataSourceId = dataSourceId;
             this.requestedSchemaName = requestedSchemaName;
@@ -288,6 +310,15 @@ public class DiscoveryJobService {
                     }
                 }
 
+                @Override public void columnSkipped(String tableName, String columnName, String reason) {
+                    checkCancelled();
+                    synchronized (DiscoveryJob.this) {
+                        skippedTotal++;
+                        table(tableName).skippedColumns++;
+                        if (skipped.size() < MAX_SKIPPED_LISTED) skipped.add(new SkippedColumn(tableName, columnName, reason));
+                    }
+                }
+
                 @Override public void tableCompleted(String tableName, int findingsForTable) {
                     checkCancelled();
                     synchronized (DiscoveryJob.this) {
@@ -319,7 +350,9 @@ public class DiscoveryJobService {
                     t.finishedAt = finishedAt;
                 }
             }
-            message = "Discovery complete: " + resultCount + " finding" + (resultCount == 1 ? "" : "s");
+            message = "Discovery complete: " + resultCount + " finding" + (resultCount == 1 ? "" : "s")
+                    + (skippedTotal == 0 ? "" : "; " + skippedTotal + " column" + (skippedTotal == 1 ? "" : "s")
+                    + " could not be sampled and " + (skippedTotal == 1 ? "was" : "were") + " checked by name only");
         }
 
         synchronized void failed(String message) {
@@ -361,7 +394,11 @@ public class DiscoveryJobService {
             return new JobSnapshot(jobId, dataSourceId, requestedSchemaName, schemaName, selectedTypes, selectedTables,
                     ownerUsername,
                     status, startedAt, finishedAt, tables.size(), completedTables, currentTable, currentColumn,
-                    findings, percent(), message, error, tableSnapshots);
+                    findings, percent(), message, error, tableSnapshots, includeViews, skippedTotal, List.copyOf(skipped));
+        }
+
+        synchronized int skippedCount() {
+            return skippedTotal;
         }
 
         synchronized boolean active() {
@@ -401,6 +438,7 @@ public class DiscoveryJobService {
         private int scannedColumns;
         private int totalColumns;
         private int findings;
+        private int skippedColumns;
         private String currentColumn;
         private Instant startedAt;
         private Instant finishedAt;
@@ -411,7 +449,7 @@ public class DiscoveryJobService {
 
         private TableSnapshot snapshot() {
             return new TableSnapshot(tableName, status, percent, scannedColumns, totalColumns, findings,
-                    currentColumn, startedAt, finishedAt);
+                    currentColumn, startedAt, finishedAt, skippedColumns);
         }
     }
 }

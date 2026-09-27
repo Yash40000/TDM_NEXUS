@@ -35,6 +35,29 @@ import java.util.*;
  */
 @Service
 public class DataScopeJobService {
+    private io.forgetdm.environment.EnvironmentService taskEnvironments;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setTaskEnvironments(io.forgetdm.environment.EnvironmentService service) { taskEnvironments=service; }
+
+    /** A reusable Task still uses the saved-job ownership checks and normal provisioning approval. */
+    public Map<String,Object> runTask(String id,Long environmentId,int count) {
+        Map<String,Object> saved=query(id);
+        JsonNode spec=readSpec(id);
+        ProvisionJobEntity job=buildJob(spec,String.valueOf(saved.get("name")),Map.of("_requestedVolume",count));
+        try {
+            com.fasterxml.jackson.databind.node.ObjectNode plan=(com.fasterxml.jackson.databind.node.ObjectNode)json.readTree(job.getSpecJson()==null?"{}":job.getSpecJson());
+            var routes=job.getTargetId()==null?java.util.List.<io.forgetdm.environment.EnvironmentService.Route>of():java.util.List.of(
+                    new io.forgetdm.environment.EnvironmentService.Route("default",job.getTargetId(),plan.path("targetSchema").asText(null)));
+            var env=taskEnvironments.guardTargets(environmentId,io.forgetdm.environment.EnvironmentService.Action.LOAD,count,null,routes);
+            plan.put("environmentId",env.id());
+            plan.put("environmentRevision",env.revision());
+            if(job.getPolicyId()==null)job.setPolicyId(env.defaultPolicyId());
+            job.setSpecJson(plan.toString());
+            ProvisionJobEntity submitted=provisioning.submit(job);
+            jdbc.update("UPDATE datascope_saved_jobs SET last_run_job_id=?,updated_at=? WHERE id=?",submitted.getId(),Timestamp.from(Instant.now()),id);
+            return Map.of("runId",submitted.getId(),"status",submitted.getStatus());
+        } catch(com.fasterxml.jackson.core.JsonProcessingException invalid) {throw ApiException.bad("Invalid saved job spec");}
+    }
 
     private final JdbcTemplate jdbc;
     private final ProvisioningService provisioning;
@@ -147,6 +170,7 @@ public class DataScopeJobService {
     /** Manual run (from the UI or a downloaded runner). Ownership is checked, then delegated to submit(). */
     public Map<String, Object> run(String id) {
         Map<String, Object> saved = query(id);   // access-checks ownership
+        assertNotAdopted(id);
         return runInternal(id, saved, "manual");
     }
 
@@ -279,9 +303,14 @@ public class DataScopeJobService {
 
     // ─────────────────────────── Scheduling ───────────────────────────
 
+    @org.springframework.transaction.annotation.Transactional
     public Map<String, Object> setSchedule(String id, ScheduleRequest req) {
         query(id);   // access-checks ownership
         boolean enabled = req != null && Boolean.TRUE.equals(req.enabled());
+        if(taskEnvironments!=null) {
+            jdbc.queryForList("SELECT id FROM datascope_saved_jobs WHERE id=? FOR UPDATE",id);
+            if(enabled)assertNotAdopted(id);
+        }
         String cron = req == null ? null : blankNull(req.cron());
         String zone = req == null ? null : blankNull(req.zone());
         ZoneId zoneId = resolveZone(zone);
@@ -302,6 +331,12 @@ public class DataScopeJobService {
                         + "\",\"cronLength\":" + (cron == null ? 0 : cron.length())
                         + ",\"nextRunAt\":\"" + (next == null ? "" : next.toInstant()) + "\"}");
         return saved;
+    }
+
+    private void assertNotAdopted(String id) {
+        if(taskEnvironments!=null && jdbc.queryForObject(
+                "SELECT COUNT(*) FROM tdm_tasks WHERE engine='DATASCOPE' AND reference_id=?",Long.class,id)>0)
+            throw ApiException.conflict("This saved job is managed by Tasks. Run or schedule it from Tasks instead.");
     }
 
     /** Validate a cron expression and return its next run (for UI preview / validation), or throw. */
@@ -373,6 +408,7 @@ public class DataScopeJobService {
             if (claimed != 1) continue;
             try {
                 Map<String, Object> saved = new HashMap<>();
+                assertNotAdopted(id);
                 saved.put("name", row.get("name"));
                 Object ownerUserId = row.get("ownerUserId");
                 if (!(ownerUserId instanceof Number number)) {

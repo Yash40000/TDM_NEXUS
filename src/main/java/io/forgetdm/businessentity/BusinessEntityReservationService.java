@@ -33,6 +33,9 @@ public class BusinessEntityReservationService {
     private final BusinessEntityCapsuleService capsules;
     private final GovernedReferenceGuard references;
     private final ObjectMapper json = new ObjectMapper().findAndRegisterModules();
+    private io.forgetdm.environment.EnvironmentService environments;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setEnvironments(io.forgetdm.environment.EnvironmentService service) { environments=service; }
 
     public BusinessEntityReservationService(BusinessEntityService entities,
                                             BusinessEntityReservationRepository reservations,
@@ -58,7 +61,12 @@ public class BusinessEntityReservationService {
                                      String purpose, String environment, String criteria, Integer count,
                                      Integer ttlHours, String conflictPolicy, List<Map<String, Object>> businessKeys,
                                      Map<String, String> memberCriteria,
-                                     Boolean materializeCapsules, Long capsulePolicyId) {}
+                                     Boolean materializeCapsules, Long capsulePolicyId, Long environmentId) {
+        public ReservationRequest(String n,Long s,String by,String g,String p,String e,String c,Integer count,Integer ttl,String conflict,
+                                  List<Map<String,Object>> keys,Map<String,String> criteria,Boolean materialize,Long policy) {
+            this(n,s,by,g,p,e,c,count,ttl,conflict,keys,criteria,materialize,policy,null);
+        }
+    }
     public record ReservationDetail(BusinessEntityReservationEntity reservation,
                                     List<BusinessEntityReservationMemberEntity> members) {}
 
@@ -75,6 +83,25 @@ public class BusinessEntityReservationService {
     @Transactional
     public ReservationDetail reserve(Long entityId, ReservationRequest request) {
         BusinessEntityService.BusinessEntityDetail detail = entities.getDetail(entityId);
+        int count = Math.max(1, request == null || request.count() == null ? 1 : request.count());
+        var environment=request==null || request.environmentId()==null || environments==null?null:
+                environments.authorize(request.environmentId(),io.forgetdm.environment.EnvironmentService.Action.RESERVE,
+                        Math.max(count,request.businessKeys()==null?0:request.businessKeys().size()),request.ttlHours()==null?24:request.ttlHours());
+        if(environment!=null) {
+            if(Boolean.TRUE.equals(request.materializeCapsules()))throw ApiException.bad("Capture target capsules separately; environment reservations do not capture source capsules");
+            List<BusinessEntityMemberEntity> targetMembers=new ArrayList<>();
+            for(var member:detail.members()) {
+                var route=environment.connections().stream().filter(r->Objects.equals(r.applicationKey(),member.getSystemName())
+                        || Objects.equals(r.applicationKey(),member.getApplicationId())).findFirst()
+                        .orElseThrow(()->ApiException.bad("Register an environment route for application "+member.getSystemName()));
+                var target=new BusinessEntityMemberEntity();org.springframework.beans.BeanUtils.copyProperties(member,target);
+                target.setDataSourceId(route.dataSourceId());target.setSchemaName(route.schemaName());targetMembers.add(target);
+            }
+            detail=new BusinessEntityService.BusinessEntityDetail(detail.entity(),targetMembers,detail.primaryDatasetName(),detail.dataSourceNames());
+        } else if(environments!=null) {
+            environments.guardTargets(null,io.forgetdm.environment.EnvironmentService.Action.RESERVE,count,null,detail.members().stream()
+                    .map(m->new io.forgetdm.environment.EnvironmentService.Route(m.getSystemName(),m.getDataSourceId(),m.getSchemaName())).toList());
+        }
         if (detail.members().isEmpty()) throw ApiException.bad("Business Entity has no member tables to reserve.");
         if (detail.members().stream().anyMatch(member -> member.getDataSourceId() == null))
             throw ApiException.bad("Every reserved member must identify its data source");
@@ -82,7 +109,6 @@ public class BusinessEntityReservationService {
         List<Long> sourceIds = detail.members().stream().map(BusinessEntityMemberEntity::getDataSourceId).filter(Objects::nonNull).distinct().sorted().toList();
         if (sourceIds.isEmpty() || reservations.lockSources(sourceIds).size() != sourceIds.size())
             throw ApiException.bad("Reservation source configuration is incomplete");
-        int count = Math.max(1, request == null || request.count() == null ? 1 : request.count());
         String conflictPolicy = blankToDefault(request == null ? null : request.conflictPolicy(), "BLOCK").toUpperCase(Locale.ROOT);
         if (!"BLOCK".equals(conflictPolicy)) throw ApiException.bad("Only BLOCK conflict policy is supported for entity reservations.");
         String criteria = blankToNull(request == null ? null : request.criteria());
@@ -110,7 +136,7 @@ public class BusinessEntityReservationService {
         if (businessKeys.size() < count) {
             throw ApiException.conflict("Only " + businessKeys.size() + " unreserved entity key(s) found; requested " + count + ".");
         }
-        assertNoActiveConflict(entityId, businessKeys);
+        assertNoActiveConflict(entityId, environment==null?null:environment.id(), businessKeys);
 
         BusinessEntityReservationEntity r = new BusinessEntityReservationEntity();
         r.setEntityId(entityId);
@@ -120,6 +146,7 @@ public class BusinessEntityReservationService {
         r.setOwnerGroup(currentGroupName());
         r.setPurpose(blankToNull(request == null ? null : request.purpose()));
         r.setEnvironment(blankToNull(request == null ? null : request.environment()));
+        if(environment!=null) { r.setEnvironmentId(environment.id()); r.setEnvironment(environment.name()); }
         r.setCriteria(criteria);
         r.setRequestedCount(count);
         r.setConflictPolicy(conflictPolicy);
@@ -170,6 +197,8 @@ public class BusinessEntityReservationService {
     @Transactional
     public ReservationDetail release(Long id) {
         BusinessEntityReservationEntity r = get(id);
+        if(environments!=null && r.getEnvironmentId()!=null)
+            environments.authorizeRelease(r.getEnvironmentId());
         r.setStatus("RELEASED");
         r.setReleasedAt(Instant.now());
         r = reservations.save(r);
@@ -192,9 +221,11 @@ public class BusinessEntityReservationService {
         }
     }
 
-    private void assertNoActiveConflict(Long entityId, List<Map<String, Object>> requested) {
+    private void assertNoActiveConflict(Long entityId, Long environmentId, List<Map<String, Object>> requested) {
         Set<String> requestedKeys = canonicalSet(requested);
         for (BusinessEntityReservationEntity existing : reservations.findByEntityIdAndStatus(entityId, "ACTIVE")) {
+            // Physical member checks below still catch the same target shared by two environments.
+            if(!Objects.equals(environmentId,existing.getEnvironmentId()))continue;
             if (existing.getExpiresAt() != null && existing.getExpiresAt().isBefore(Instant.now())) continue;
             Set<String> active = canonicalSet(readKeys(existing.getBusinessKeyValuesJson()));
             active.retainAll(requestedKeys);

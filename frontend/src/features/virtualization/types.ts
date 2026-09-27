@@ -98,6 +98,10 @@ export type VirtPool = {
 };
 
 export type VirtZfs = {
+  postgresNativeEnabled?: boolean;
+  postgresNativeVersion?: number;
+  postgresPitrReady?: boolean;
+  postgresNativeStatus?: string;
   available?: boolean;
   engineHost?: string;
   pool?: string;

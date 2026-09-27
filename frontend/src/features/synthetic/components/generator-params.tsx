@@ -63,6 +63,20 @@ export function paramFields(spec?: GeneratorSpec | null): GeneratorParamField[] 
   return out;
 }
 
+/** Stored value → the number the form shows (SEQUENCE keeps an offset but asks for the first number). */
+function shown(field: GeneratorParamField, raw: string) {
+  const value = raw.trim();
+  if (!field.shift || !/^-?\d+$/.test(value)) return raw;
+  return String(Number(value) + field.shift);
+}
+
+/** Entered number → stored value. */
+function stored(field: GeneratorParamField, entered: string) {
+  const value = entered.trim();
+  if (!field.shift || !/^-?\d+$/.test(value)) return entered;
+  return String(Number(value) - field.shift);
+}
+
 const splitList = (raw: string, commas = false) =>
   raw.split(commas ? /[|,]/ : /\|/).map((part) => part.trim()).filter(Boolean);
 const valueOf = (slot: 1 | 2, p1?: string | null, p2?: string | null) => String((slot === 1 ? p1 : p2) ?? '');
@@ -103,6 +117,7 @@ function display(field: GeneratorParamField, raw: string) {
       const { rows, otherwise } = parseMapping(raw);
       return short([...rows.map((row) => `${row.when}→${row.write || '(empty)'}`), ...(otherwise == null ? [] : [`else→${otherwise || '(empty)'}`])]);
     }
+    case 'integer': return shown(field, raw);
     default: return raw.length > 40 ? `${raw.slice(0, 40)}…` : raw;
   }
 }
@@ -127,7 +142,7 @@ export function summarizeParams(fields: GeneratorParamField[], param1?: string |
 
 /** Quick checks that mirror the backend rules, so obvious mistakes show before a preview or run. */
 export function fieldError(field: GeneratorParamField, raw: string): string | null {
-  const value = raw.trim();
+  const value = shown(field, raw).trim();
   if (!value) return field.required ? 'Required' : null;
   const bounds = (n: number) => {
     if (field.min != null && n < field.min) return `Must be at least ${field.min}`;
@@ -289,12 +304,12 @@ function ParamInput({
       return (
         <NumberInput
           {...common}
-          value={raw}
+          value={shown(field, raw)}
           min={field.min ?? undefined}
           max={field.max ?? undefined}
           allowDecimal={field.kind === 'decimal'}
           placeholder={field.defaultValue ? `Default: ${field.defaultValue}` : undefined}
-          onChange={(value) => onChange(value === '' || value == null ? '' : String(value))}
+          onChange={(value) => onChange(value === '' || value == null ? '' : stored(field, String(value)))}
         />
       );
     case 'date':

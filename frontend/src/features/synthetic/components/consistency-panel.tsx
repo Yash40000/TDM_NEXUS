@@ -17,7 +17,8 @@ const KIND_LABEL: Record<string, string> = {
   LOCATION: 'City / state / postcode',
   ADDRESS: 'Full address',
   AGE: 'Age',
-  CARD_LAST4: 'Card last four'
+  CARD_LAST4: 'Card last four',
+  CARD_BRAND: 'Card brand'
 };
 
 /** The table as the check endpoint expects it (a one-table plan). */

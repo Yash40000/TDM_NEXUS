@@ -1,0 +1,5 @@
+# The API images copy only pom.xml and src/. Keep everything else out of the build context
+# (node_modules, target, backups and local config would otherwise be sent to Docker).
+*
+!pom.xml
+!src

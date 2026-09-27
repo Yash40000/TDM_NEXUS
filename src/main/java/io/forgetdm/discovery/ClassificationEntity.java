@@ -29,6 +29,10 @@ public class ClassificationEntity {
     public static final String ORIGIN_SCAN = "SCAN";
     public static final String ORIGIN_MANUAL = "MANUAL";
     @Column(name = "discovered_at") private Instant discoveredAt = Instant.now();
+    /** TABLE, VIEW, MATERIALIZED_VIEW or SYNONYM. Only TABLE findings become masking rules. */
+    @Column(name = "object_type", nullable = false, length = 30) private String objectType = "TABLE";
+    /** Why the scanner flagged the column: name form, value counts, alternatives, FK inheritance, sampling. */
+    @Column(name = "evidence", length = 2000) private String evidence;
 
     public Long getId() { return id; }
     public Long getDataSourceId() { return dataSourceId; }
@@ -53,12 +57,18 @@ public class ClassificationEntity {
     public void setSuggestedParam2(String v) { suggestedParam2 = v; }
     public String getStatus() { return status; }
     public void setStatus(String v) { status = v; }
+    /** Not serialized: samples are read through the audited reveal endpoint, which needs discovery.manage. */
+    @com.fasterxml.jackson.annotation.JsonIgnore
     public String getSampleValue() { return sampleValue; }
+    @com.fasterxml.jackson.annotation.JsonProperty("sampleAvailable")
+    public boolean isSampleAvailable() { return sampleValue != null && !sampleValue.isBlank(); }
     public void setSampleValue(String v) { sampleValue = v; }
     public String getContentFormat() { return contentFormat; }
     public void setContentFormat(String v) { contentFormat = v; }
     public String getLogicalPaths() { return logicalPaths; }
     public void setLogicalPaths(String v) { logicalPaths = v; }
+    /** Serialized without the per-field samples; see {@link #getSampleValue()}. */
+    @com.fasterxml.jackson.databind.annotation.JsonSerialize(using = StructuredReviewCodec.WithoutSamples.class)
     public String getStructuredReview() { return structuredReview; }
     public void setStructuredReview(String v) { structuredReview = v; }
     public String getOrigin() { return origin; }
@@ -69,5 +79,11 @@ public class ClassificationEntity {
     public boolean isPathReviewRequired() { return pathReviewRequired; }
     public void setPathReviewRequired(boolean v) { pathReviewRequired = v; }
     public Instant getDiscoveredAt() { return discoveredAt; }
+    public String getObjectType() { return objectType; }
+    public void setObjectType(String v) { objectType = v == null || v.isBlank() ? "TABLE" : v; }
+    @com.fasterxml.jackson.annotation.JsonIgnore
+    public boolean isBaseTable() { return objectType == null || "TABLE".equals(objectType); }
+    public String getEvidence() { return evidence; }
+    public void setEvidence(String v) { evidence = v == null || v.length() <= 2000 ? v : v.substring(0, 2000); }
     public void setDiscoveredAt(Instant v) { discoveredAt = v; }
 }

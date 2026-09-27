@@ -6,6 +6,9 @@ Local secrets, compiled output and saved metadata-database contents are not incl
 
 ## Technical specification and client onboarding
 
+- [Linux installation without the source repository](docs/INSTALL_LINUX.md) — runtime-only images, offline installation helper, HTTPS, backup and upgrade commands.
+- [Private Linux release build](docs/BUILD_LINUX_RELEASE.md) — build the distributable privately; do not send the source ZIP to customers.
+
 - [Technical slide deck](docs/client/SCENARA_TECHNICAL_SPECIFICATION.pptx) — 34 slides covering architecture, database adapters, masking/generation, AI, security, deployment and acceptance.
 - [Detailed technical specification](docs/client/SCENARA_TECHNICAL_SPECIFICATION.md) — setup commands, configuration, evidence boundaries, source references and remaining qualification work.
 - [Deck source](scripts/docs/build-technical-deck.cjs) — reproducible editable PowerPoint with detailed speaker notes. Install `pptxgenjs` in a separate build directory and set `NODE_PATH` to its `node_modules` before running it.
@@ -248,14 +251,16 @@ and no point-in-time provisioning between snapshots.
 
 ### ZFS engine provider (real block-level storage pool — all five DB types)
 
-The ZFS provider mirrors the Delphix architecture 1:1 — including the part Delphix
-ships as a separate appliance. Scenara is the management plane; a Linux **engine
-host** (reached over SSH, or local when Scenara runs on it) owns a real ZFS pool:
+The ZFS provider uses storage snapshots and clones; it is **not verified Delphix feature parity**.
+Scenara is the management plane; a Linux **engine host** (reached over pinned-host-key
+SSH, or local when Scenara runs on it) owns a real ZFS pool. PostgreSQL physical
+execution is opt-in and experimental; see [PostgreSQL physical recovery](docs/enterprise/POSTGRES_PHYSICAL_VIRTUALIZATION.md)
+for the current supported scope, safety changes, and acceptance requirements.
 
 | Delphix | ZFS provider |
 |---|---|
 | Engine appliance + dedicated storage pool | Linux host with an OpenZFS pool (`tank/forgetdm`), driven over SSH |
-| Incremental backup ingestion | `pg_basebackup` to staging, then `rsync --inplace --no-whole-file` into the dSource dataset — only changed blocks are rewritten |
+| PostgreSQL backup ingestion | Full `pg_basebackup` into a new dataset, then `pg_verifybackup` before snapshotting. Native incremental network capture is not implemented. |
 | TimeFlow snapshot = metadata + changed blocks | `zfs snapshot` — instant, block-level; per-snapshot delta reported from `written@prev` |
 | Thin VDB, minutes, ~no space at any size | `zfs clone` — instant; the VDB's PostgreSQL container serves datafiles directly off the clone mountpoint; reads hit shared pool blocks |
 | Per-VDB copy-on-write writable layer | the clone itself — ZFS block-level CoW |
@@ -269,7 +274,7 @@ host** (reached over SSH, or local when Scenara runs on it) owns a real ZFS pool
 
 | Kind | Snapshot mechanism | VDB container | Notes |
 |---|---|---|---|
-| `POSTGRES` | `pg_basebackup` → `rsync --inplace` → ZFS snapshot | `postgres:<major>` | LogSync (WAL streaming) + PITR supported |
+| `POSTGRES` | Full `pg_basebackup` → manifest/checksum/WAL verification → retained ZFS snapshot | `postgres:17` | Opt-in Linux PostgreSQL 17 lab; verified snapshot/bookmark recovery. Timestamp PITR and new LogSync are blocked. |
 | `SQLSERVER` | `BACKUP DATABASE TO DISK` → RESTORE into ZFS → detach | `mcr.microsoft.com/mssql/server:2022-latest` | Backup mount required (see config) |
 | `DB2` / `DB2UDB` | JDBC logical ingest → ChunkStore → marker on ZFS dataset | `icr.io/db2_community/db2` | Real DB2 LUW engine; ~5 min start-up |
 | `DB2ZOS` | Same JDBC logical ingest as DB2 LUW | `icr.io/db2_community/db2` | VDB runs on DB2 LUW (cross-platform for dev/test) |
@@ -330,15 +335,16 @@ which is suitable for dev/test cross-platform usage.
 Scenara uses Oracle Free 23c (XE-compatible). The container signals readiness via Docker
 health check. Connect as `system/<oracle-sys-password>` to the VDB.
 
-Refresh and rewind follow Delphix timeflow semantics: each one branches a new timeflow
-(a fresh clone from the chosen snapshot) and keeps the old clone, so every bookmark on
-every branch remains rewindable forever.
+PostgreSQL refresh/rewind stage a separate candidate, verify SQL recovery and cluster
+identity, then switch the endpoint while retaining the previous stopped container and
+dataset. An uncertain operation is fenced for operator review, not automatically retried.
+Retention is not a promise that every historical image is recoverable forever.
 
 #### LogSync — continuous WAL streaming (Postgres + ZFS)
 
-Enable LogSync on a ZFS dSource to ship WAL continuously between snapshots. Scenara
-starts a `pg_receivewal` container with a dedicated replication slot on the source
-Postgres:
+New LogSync receivers and timestamp PITR are blocked until archive identity, timeline
+and recovery coverage are verified. These endpoints remain available to inspect and
+stop a previously configured receiver; `/enable` now refuses safely:
 
 ```
 POST /api/virtualization/datasources/{id}/logsync/enable
@@ -346,18 +352,15 @@ GET  /api/virtualization/datasources/{id}/logsync
 POST /api/virtualization/datasources/{id}/logsync/disable
 ```
 
-**Postgres prerequisites:** the source must have `wal_level = replica` and allow
-replication connections from the engine host. Add to `pg_hba.conf`:
-```
-host  replication  all  <engine-ip>/32  md5
-```
-
-Once LogSync is running, provision a VDB with a `pointInTime` field
-(`2024-06-01T14:30:00`) and Scenara will clone the nearest snapshot ≤ the target
-time, write `recovery.signal` + `recovery_target_time` into the clone, and start
-Postgres — it replays WAL to the exact second then promotes.
+Physical capture still needs replication connectivity and source permissions, using
+SCRAM authentication and an allowlisted engine address. A running receiver alone is
+not proof that a requested timestamp can be recovered. Use a verified snapshot/bookmark.
 
 #### NFS export + target environments
+
+**PostgreSQL physical recovery currently rejects remote NFS environments.** The legacy
+setup below is not a qualified PostgreSQL configuration; do not enable unrestricted NFS
+exports for the new adapter.
 
 Register SSH-reachable Linux hosts where VDB containers should run instead of on the
 engine:

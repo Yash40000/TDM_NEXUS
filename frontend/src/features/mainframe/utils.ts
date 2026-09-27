@@ -83,6 +83,7 @@ export const FALLBACK_GENERATORS = [
   'EMAIL',
   'PHONE_US',
   'SSN',
+  'CREDIT_CARD',
   'CREDIT_CARD_VISA',
   'CREDIT_CARD_MC',
   'CREDIT_CARD_AMEX',
@@ -198,12 +199,54 @@ export function parsePicture(type: string | null | undefined) {
   return { total, scale, intDigits: Math.max(1, total - scale) };
 }
 
+/** Last segment of a copybook path, e.g. CUSTOMER-REC.CUST-SSN -> CUST-SSN. */
+function leafName(path: string) {
+  const parts = String(path || '').toUpperCase().split('.');
+  return parts[parts.length - 1] || '';
+}
+
+/**
+ * Width-aware settings for a generator on a copybook field, so a newly chosen generator fits the field:
+ * text and digit strings take the field width, decimals the largest value the PIC holds, and SSN drops
+ * its dashes when the field is shorter than 11 bytes.
+ */
+export function defaultGeneratorParams(field: CopybookField, generator: string): { param1: string; param2: string } {
+  const gen = String(generator || '').toUpperCase();
+  const parsed = parsePicture(field.type);
+  const width = field.numeric ? parsed.total || field.length || 10 : field.length || 10;
+  switch (gen) {
+    case 'ALPHA':
+    case 'ALPHANUMERIC':
+    case 'NUMERIC_STRING':
+    case 'ACCOUNT_NUMBER':
+      return { param1: String(width), param2: '' };
+    case 'PADDED_SEQUENCE':
+      return { param1: String(width), param2: '' };
+    case 'PASSWORD':
+      return { param1: String(Math.max(4, Math.min(width, 128))), param2: '' };
+    case 'SSN':
+      return { param1: width < 11 ? 'DIGITS' : '', param2: '' };
+    case 'DECIMAL_RANGE':
+      return field.numeric ? { param1: '0', param2: String(Math.max(1, Math.pow(10, parsed.intDigits) - 1)) } : { param1: '', param2: '' };
+    default:
+      return { param1: '', param2: '' };
+  }
+}
+
+function draftFor(field: CopybookField, generator: string): GeneratorDraft {
+  return { field: field.path, generator, ...defaultGeneratorParams(field, generator) };
+}
+
 export function suggestGenerator(field: CopybookField): GeneratorDraft {
   const name = String(field.path || '').toUpperCase();
+  const leaf = leafName(field.path);
+  if (leaf.includes('SSN')) return draftFor(field, 'SSN');
   if (!field.numeric) {
-    if (name.includes('CARD')) return { field: field.path, generator: 'CREDIT_CARD_VISA', param1: '', param2: '' };
-    if (name.includes('PHONE')) return { field: field.path, generator: 'PHONE_US', param1: '', param2: '' };
-    if (name.includes('SSN')) return { field: field.path, generator: 'SSN', param1: '', param2: '' };
+    if (/CVV|CVC/.test(leaf)) return draftFor(field, 'CVV');
+    if (leaf.includes('CARD') && /EXP/.test(leaf)) return draftFor(field, 'CARD_EXPIRY');
+    if (leaf.includes('CARD') && !/TYPE|BRAND|NETWORK|SCHEME/.test(leaf)) return draftFor(field, 'CREDIT_CARD');
+    if (leaf.includes('PHONE')) return draftFor(field, 'PHONE_US');
+    if (/DOB|BIRTH/.test(leaf) && field.length >= 10) return draftFor(field, 'DATE_OF_BIRTH');
     if (name.includes('EMAIL')) return { field: field.path, generator: 'EMAIL', param1: '', param2: '' };
     if (name.includes('FIRST')) return { field: field.path, generator: 'FIRST_NAME', param1: '', param2: '' };
     if (name.includes('LAST')) return { field: field.path, generator: 'LAST_NAME', param1: '', param2: '' };

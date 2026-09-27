@@ -349,9 +349,10 @@ export function CaptureDrawer({
   const selectedUrl = (selectedSource?.jdbcUrl || '').toLowerCase();
   const isDb2Zos = selectedKind.includes('db2zos') || selectedKind.includes('db2_zos') || selectedKind.includes('z/os');
   const isPostgres = selectedKind.includes('postgres') || selectedUrl.startsWith('jdbc:postgresql:');
+  const isOracle = selectedKind.includes('oracle') || selectedUrl.startsWith('jdbc:oracle:');
   const providerOptions = [
     { value: 'POOL', label: 'Storage pool (portable logical VDB)' },
-    { value: 'ZFS', label: isDb2Zos ? 'ZFS manifest clone + isolated Db2 runtime' : 'ZFS copy-on-write' },
+    { value: 'ZFS', label: isDb2Zos ? 'ZFS manifest clone + isolated Db2 runtime' : isOracle ? 'ZFS logical manifest + Oracle runtime (not RMAN)' : 'ZFS copy-on-write' },
     ...(isPostgres ? [{ value: 'CONTAINER', label: 'Container image' }] : [])
   ];
 
@@ -359,7 +360,7 @@ export function CaptureDrawer({
     if (!dataSourceId) return;
     onSubmit({
       dataSourceId: Number(dataSourceId),
-      schemaName: schemaName.trim() || undefined,
+      schemaName: isPostgres && provider === 'ZFS' ? undefined : schemaName.trim() || undefined,
       name: name.trim() || undefined,
       note: note.trim() || undefined,
       provider
@@ -370,7 +371,7 @@ export function CaptureDrawer({
     <Drawer opened={opened} onClose={onClose} position="right" size="md" title="Capture snapshot">
       <Stack gap="md">
         <Text size="sm" c="dimmed">
-          Take a space-efficient snapshot of a source database. Only changed data blocks are stored (deduplicated).
+          Capture a source snapshot. Logical providers read selected tables and deduplicate stored row chunks; this does not eliminate source scans.
         </Text>
         <TextInput
           label="Source database"
@@ -389,6 +390,7 @@ export function CaptureDrawer({
         />
         <TextInput
           label="Schema"
+          disabled={isPostgres && provider === 'ZFS'}
           description="Optional — blank captures the whole database"
           placeholder="public"
           value={schemaName}
@@ -397,7 +399,7 @@ export function CaptureDrawer({
             <Tooltip label={dataSourceId ? 'Browse schemas' : 'Pick a source first'}>
               <ActionIcon
                 variant="subtle"
-                disabled={!dataSourceId}
+                disabled={!dataSourceId || (isPostgres && provider === 'ZFS')}
                 onClick={() => setSchemaBrowse(true)}
                 aria-label="Browse schemas"
               >
@@ -418,7 +420,7 @@ export function CaptureDrawer({
         {provider === 'ZFS' ? (
           <Alert color={zfs?.available ? 'green' : 'yellow'} title={zfs?.available ? 'ZFS engine ready' : 'ZFS engine required'}>
             {zfs?.available
-              ? `Snapshots and writable clones use block-level copy-on-write on ${zfs.pool || 'the configured ZFS pool'}.`
+              ? isOracle ? 'This Oracle path captures tables through JDBC and materializes them into an Oracle runtime. It is not a physical Oracle backup or native database clone.' : `Snapshots and writable clones use block-level copy-on-write on ${zfs.pool || 'the configured ZFS pool'}.`
               : 'Configure a Linux OpenZFS engine over SSH and run Test engine first. This path does not fall back to H2.'}
           </Alert>
         ) : null}
@@ -427,6 +429,13 @@ export function CaptureDrawer({
             Logical chunk-store snapshots are portable and deduplicated, but they are not storage-level copy-on-write clones.
           </Text>
         ) : null}
+        {isPostgres && provider === 'ZFS' ? <Alert color="yellow" title="Experimental PostgreSQL 17 physical recovery">
+          {zfs?.postgresNativeEnabled ? 'Enabled for the configured lab. ' : 'Disabled until a dedicated Linux/ZFS lab is qualified. '}
+          Captures the whole cluster, not just the selected schema. Full backups are checksum/WAL verified;
+          writable clones, clean bookmarks and staged refresh/rewind retain previous branches.
+          Timestamp PITR, remote NFS, native incremental capture and automatic retirement are not available on this path.
+        </Alert> : null}
+        {isOracle ? <Alert color="blue" title="Looking for native Oracle recovery?">Use the Oracle native tab to inspect readiness and prepare an RMAN staging plan. Native execution remains unavailable until the recovery adapter is qualified.</Alert> : null}
         {isDb2Zos ? (
           <Alert color="indigo" title="Db2 for z/OS virtualization path">
             Scenara captures a read-only, schema-aware logical baseline over JDBC. POOL can materialize it into a registered target;
@@ -438,7 +447,7 @@ export function CaptureDrawer({
           <Button variant="default" onClick={onClose}>
             Cancel
           </Button>
-          <Button onClick={submit} loading={submitting} disabled={!dataSourceId || (provider === 'ZFS' && !zfs?.available)}>
+          <Button onClick={submit} loading={submitting} disabled={!dataSourceId || (provider === 'ZFS' && (!zfs?.available || (isPostgres && !zfs?.postgresNativeEnabled)))}>
             Capture
           </Button>
         </Group>
@@ -504,6 +513,7 @@ export function ProvisionDrawer({
   const snapshotSource = dataSources.find((source) => source.id === snapshot?.sourceId) || null;
   const snapshotKind = (snapshotSource?.kind || '').toLowerCase();
   const isDb2ZosSnapshot = snapshotKind.includes('db2zos') || snapshotKind.includes('db2_zos') || snapshotKind.includes('z/os');
+  const isPhysicalPostgres = snapshot?.provider === 'ZFS' && (snapshotKind.includes('postgres') || snapshot?.manifestHash?.startsWith('PG17:'));
 
   const canSubmit = Boolean(snapshot) && name.trim().length > 0;
   const submit = () => {
@@ -511,9 +521,9 @@ export function ProvisionDrawer({
     onSubmit({
       snapshotId: snapshot.id,
       name: name.trim(),
-      targetDataSourceId: targetDataSourceId ? Number(targetDataSourceId) : null,
-      environmentId: environmentId ? Number(environmentId) : null,
-      pointInTime: pointInTime.trim() || null
+      targetDataSourceId: !isPhysicalPostgres && targetDataSourceId ? Number(targetDataSourceId) : null,
+      environmentId: !isPhysicalPostgres && environmentId ? Number(environmentId) : null,
+      pointInTime: isPhysicalPostgres ? null : pointInTime.trim() || null
     });
   };
 
@@ -542,13 +552,17 @@ export function ProvisionDrawer({
           value={name}
           onChange={(event) => setName(event.currentTarget.value)}
         />
+        {isPhysicalPostgres ? <Alert color="yellow" title="Verified snapshot only">
+          The database starts on the dedicated engine. Legacy snapshots must be recaptured. Recovery to an arbitrary
+          timestamp and remote NFS mounting are blocked until WAL coverage and storage behavior are qualified.
+        </Alert> : null}
         <TextInput
           label="Target data source"
           description="Optional — where the clone is mounted/registered"
           placeholder="Default target — browse to pick"
           value={selectedTarget ? `${selectedTarget.name} (${selectedTarget.kind || 'db'})` : ''}
           readOnly
-          disabled={isDb2ZosSnapshot && snapshot?.provider === 'ZFS'}
+          disabled={Boolean(isPhysicalPostgres) || (isDb2ZosSnapshot && snapshot?.provider === 'ZFS')}
           onClick={() => setTargetBrowse(true)}
           styles={{ input: { cursor: 'pointer' } }}
           rightSectionWidth={targetDataSourceId ? 58 : 34}
@@ -577,7 +591,7 @@ export function ProvisionDrawer({
           value={environmentId}
           onChange={setEnvironmentId}
           clearable
-          disabled={isDb2ZosSnapshot}
+          disabled={isDb2ZosSnapshot || Boolean(isPhysicalPostgres)}
         />
         <TextInput
           label="Point in time"
@@ -585,7 +599,7 @@ export function ProvisionDrawer({
           placeholder="2026-07-12T10:00:00Z"
           value={pointInTime}
           onChange={(event) => setPointInTime(event.currentTarget.value)}
-          disabled={isDb2ZosSnapshot}
+          disabled={isDb2ZosSnapshot || Boolean(isPhysicalPostgres)}
         />
         <Group justify="flex-end">
           <Button variant="default" onClick={onClose}>

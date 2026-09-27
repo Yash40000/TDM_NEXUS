@@ -24,7 +24,7 @@ class EntityRuleCatalogControllerTest {
     @Test
     void staticCatalogRouteDoesNotGetTreatedAsAnEntityIdentifier() throws Exception {
         mvc.perform(get("/api/entity-architectures/rule-catalog").param("kind", "GENERATE")
-                        .param("q", "LUHN visa").param("dataType", "VARCHAR(19)"))
+                        .param("q", "LUHN visa trillion").param("dataType", "VARCHAR(19)"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.items", hasSize(1)))
                 .andExpect(jsonPath("$.items[0].id").value("GENERATE:CREDIT_CARD_VISA"))
                 .andExpect(jsonPath("$.items[0].compatibility").value("COMPATIBLE"));

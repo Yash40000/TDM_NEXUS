@@ -5,6 +5,8 @@ const distDir = process.env.FORGETDM_NEXT_DIST_DIR?.trim();
 
 const nextConfig: NextConfig = {
   output: 'standalone',
+  // Customer runtime distributions must not expose original source through browser maps.
+  productionBrowserSourceMaps: false,
   turbopack: {
     // Keep module discovery and the persistent task graph inside this package.
     root: process.cwd()

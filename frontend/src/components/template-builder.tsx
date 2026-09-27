@@ -36,6 +36,8 @@ export const TEMPLATE_FUNCTIONS: TemplateFunction[] = [
   { name: 'mask', label: 'Hide all but the last N', group: 'Format', example: 'mask(4): 4111 1111 1111 1234 → **** **** **** 1234', args: [{ name: 'Keep last', kind: 'number', defaultValue: '4' }, { name: 'Character', kind: 'text', defaultValue: '*', optional: true }] },
   { name: 'date', label: 'Date format', group: 'Format', example: "date('dd/MM/yyyy'): 1990-04-12 → 12/04/1990", args: [{ name: 'Pattern', kind: 'text', defaultValue: 'dd/MM/yyyy' }] },
   { name: 'age', label: 'Age from a date of birth', group: 'Format', example: '1990-04-12 → 36', args: [] },
+  { name: 'cardbrand', label: 'Card brand from a card number', group: 'Format', example: '4111 1111 1111 1111 → VISA', args: [] },
+  { name: 'sha256', label: 'SHA-256 hash (hex)', group: 'Format', example: 'maria → 94aec9fbed98…', args: [] },
   { name: 'default', label: 'Fallback when empty', group: 'Fallback', example: "default('N/A')", args: [{ name: 'Text', kind: 'text', allowEmpty: true }] }
 ];
 

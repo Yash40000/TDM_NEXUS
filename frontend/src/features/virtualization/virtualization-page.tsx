@@ -56,6 +56,7 @@ import {
 } from './hooks';
 import type { VirtEngineTest, VirtEnvironment, VirtSnapshot, VirtVdb } from './types';
 import { formatBytes, formatRows, formatWhen, vdbStatusColor } from './utils';
+import { OracleNativePanel } from './oracle-native-panel';
 
 export function VirtualizationPage() {
   const snapshotsQuery = useSnapshots();
@@ -243,9 +244,8 @@ export function VirtualizationPage() {
             Data Virtualization
           </Title>
           <Text c="dimmed" size="sm" maw={780}>
-            Capture space-efficient snapshots of source databases, then provision writable thin-clone virtual databases (VDBs) in
-            seconds. Refresh to the latest data, rewind to any point on a timeflow, and hand teams isolated copies without
-            duplicating storage.
+            Capture snapshots and provision isolated writable databases. Storage sharing, recovery points and refresh behavior
+            depend on the provider. Logical copies rebuild tables; physical recovery requires a qualified native path.
           </Text>
         </div>
 
@@ -292,7 +292,14 @@ export function VirtualizationPage() {
               <Tabs.Tab value="activity" leftSection={<IconRefresh size={15} />}>
                 Activity
               </Tabs.Tab>
+              <Tabs.Tab value="oracle-native" leftSection={<IconServer2 size={15} />}>
+                Oracle native
+              </Tabs.Tab>
             </Tabs.List>
+
+            <Tabs.Panel value="oracle-native" pt="md">
+              <OracleNativePanel dataSources={dataSources} canManage={canManage} />
+            </Tabs.Panel>
 
             <Tabs.Panel value="snapshots" pt="md">
               <Paper className="forge-card" p={0}>
@@ -340,6 +347,7 @@ export function VirtualizationPage() {
                             </Badge>
                           </Table.Td>
                           <Table.Td>
+                            {snapshot.manifestHash?.startsWith('PG17:') ? <Text size="sm">Verified physical cluster · row counts not measured</Text> : <>
                             <Text size="sm" c={snapshot.tableCount > 0 ? undefined : 'red'} fw={snapshot.tableCount > 0 ? undefined : 700}>
                               {snapshot.tableCount} tbl · {formatRows(snapshot.rowCount)} rows
                             </Text>
@@ -348,6 +356,7 @@ export function VirtualizationPage() {
                                 Empty snapshot. Re-capture with the correct schema.
                               </Text>
                             ) : null}
+                            </>}
                           </Table.Td>
                           <Table.Td>
                             <Text size="sm">{formatBytes(snapshot.storedBytes)}</Text>
@@ -364,13 +373,13 @@ export function VirtualizationPage() {
                             <Group gap={4} wrap="nowrap" justify="flex-end">
                               {canManage ? (
                                 <>
-                                  <Tooltip label={snapshot.tableCount > 0 ? 'Provision a writable VDB' : 'No tables were captured. Re-capture this source using the schema browser.'}>
+                                  <Tooltip label={snapshot.tableCount > 0 || snapshot.manifestHash?.startsWith('PG17:') ? 'Provision a writable VDB' : 'No tables were captured. Re-capture this source using the schema browser.'}>
                                     <span>
                                       <Button
                                         size="compact-xs"
                                         variant="light"
                                         leftSection={<IconDatabaseExport size={13} />}
-                                        disabled={snapshot.tableCount <= 0}
+                                        disabled={snapshot.tableCount <= 0 && !snapshot.manifestHash?.startsWith('PG17:')}
                                         onClick={() => setProvisionSnapshot(snapshot)}
                                       >
                                         Provision

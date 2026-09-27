@@ -1,0 +1,5 @@
+# Linux release tooling must survive Windows checkouts without CRLF shell scripts.
+deploy/linux/** text eol=lf
+scripts/release/** text eol=lf
+frontend/Dockerfile text eol=lf
+frontend/.dockerignore text eol=lf

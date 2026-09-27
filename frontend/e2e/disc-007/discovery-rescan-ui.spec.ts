@@ -48,7 +48,10 @@ test('findings workspace and CSV agree with the current rescan results', async (
   await expect(page.getByRole('region', { name: 'Findings review workspace' })).toBeVisible();
   await expect(page.locator('.pii-review-list-row')).toHaveCount(apiRows.length);
   for (const row of apiRows) {
-    const renderedRow = page.locator('.pii-review-list-row').filter({ hasText: row.columnName });
+    // Match the column cell itself: evidence text on another row (an FK-inherited finding) can name this column too.
+    const renderedRow = page.locator('.pii-review-list-row')
+      .filter({ has: page.getByTitle(row.columnName, { exact: true }) })
+      .filter({ hasText: row.tableName });
     await expect(renderedRow).toHaveCount(1);
     await expect(renderedRow).toContainText(row.tableName);
     await expect(renderedRow).toContainText(row.columnName);

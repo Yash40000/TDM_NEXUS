@@ -101,6 +101,8 @@ export const navigationGroups: NavigationGroup[] = [
     items: [
       { label: 'Request Data', href: '/test-data', icon: IconWand, permission: requireAll('provision.read') },
       { label: 'DataScope', href: '/datascope', icon: IconDatabase, permission: requireAll('datascope.read') },
+      { label: 'Tasks', href: '/tasks', icon: IconChecklist, permission: requireAll('datascope.read') },
+      { label: 'Environments', href: '/environments', icon: IconServerCog, permission: requireAll('datascope.read') },
       {
         label: 'Auto Provision',
         href: '/auto-provision',

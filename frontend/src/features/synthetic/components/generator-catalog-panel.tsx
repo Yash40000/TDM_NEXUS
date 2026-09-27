@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import { ActionIcon, Alert, Badge, Button, Card, Drawer, Group, Loader, Select, SimpleGrid, Stack, Text, TextInput } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import { IconFlask, IconSearch, IconX } from '@tabler/icons-react';
@@ -8,7 +8,7 @@ import { IconFlask, IconSearch, IconX } from '@tabler/icons-react';
 import { apiPost } from '@/lib/api';
 import { usePermissions } from '@/lib/use-permissions';
 import type { GeneratorSpec, SyntheticDraft } from '../types';
-import { GENERATOR_FALLBACKS, generatorName, safeInputValue, technicalInputProps } from '../utils';
+import { breakableName, GENERATOR_FALLBACKS, generatorName, safeInputValue, technicalInputProps } from '../utils';
 import { findSpec, GeneratorParamFields, paramFields } from './generator-params';
 
 type GeneratorCatalogPanelProps = {
@@ -324,34 +324,34 @@ export function GeneratorCatalogPanel({ generators, draft }: GeneratorCatalogPan
             <div className="syn-generator-grid is-browser">
               {filtered.map((item) => (
                 <article key={item.name} className="syn-generator-card">
-                  <Group justify="space-between" align="flex-start" wrap="nowrap">
-                    <div>
-                      <Text fw={850}>{item.name}</Text>
-                      <Text size="sm" c="dimmed" className="syn-generator-description">
-                        {item.description}
-                      </Text>
-                    </div>
-                    <Badge size="xs" variant="light">{item.category}</Badge>
-                  </Group>
+                  <div className="syn-generator-card-head">
+                    <Text fw={850} className="syn-generator-name">{breakableName(item.name).map((part, index) => <Fragment key={index}>{index ? <wbr /> : null}{part}</Fragment>)}</Text>
+                    <Badge size="xs" variant="light" className="syn-generator-category" title={item.category}>{item.category}</Badge>
+                  </div>
+                  {/* Vocabulary descriptions list every value; clamp here, the Try panel shows it in full. */}
+                  <Text size="sm" c="dimmed" className="syn-generator-description" lineClamp={4} title={item.description}>
+                    {breakableName(item.description).map((part, index) => <Fragment key={index}>{index ? <wbr /> : null}{part}</Fragment>)}
+                  </Text>
                   <div className="syn-generator-example">
                     <span>Example</span>
-                    <code>{item.example || 'Generated at run time'}</code>
+                    <code title={item.example || undefined}>{item.example || 'Generated at run time'}</code>
                   </div>
                   <div className="syn-generator-meta">
                     {paramFields(findSpec(generators, item.name)).length
                       ? `Settings: ${paramFields(findSpec(generators, item.name)).map((field) => field.label + (field.required ? ' (required)' : '')).join(', ')}`
                       : 'No settings needed'}
                   </div>
-                  <Group justify="space-between" align="center" gap="xs" mt="auto">
+                  <div className="syn-generator-card-foot">
                     {item.used ? (
                       <Badge size="xs" color="green" variant="light">Used {item.used}</Badge>
                     ) : (
                       <Text size="xs" c="dimmed">Available in table design</Text>
                     )}
-                    <Button size="compact-sm" variant="light" leftSection={<IconFlask size={14} />} disabled={!canRead} onClick={() => openTry(item)}>
+                    <Button size="compact-sm" variant="light" leftSection={<IconFlask size={14} />} disabled={!canRead} onClick={() => openTry(item)}
+                      aria-label={`Try ${item.name}`}>
                       Try
                     </Button>
-                  </Group>
+                  </div>
                 </article>
               ))}
             </div>
@@ -372,11 +372,11 @@ export function GeneratorCatalogPanel({ generators, draft }: GeneratorCatalogPan
           <Stack gap="lg" className="syn-generator-drawer">
             <div>
               <Group justify="space-between" align="flex-start" wrap="nowrap">
-                <div>
-                  <Text fw={900} size="xl">{selectedItem.name}</Text>
-                  <Text size="sm" c="dimmed">{selectedItem.description}</Text>
+                <div style={{ minWidth: 0 }}>
+                  <Text fw={900} size="xl" style={{ overflowWrap: 'anywhere' }}>{breakableName(selectedItem.name).map((part, index) => <Fragment key={index}>{index ? <wbr /> : null}{part}</Fragment>)}</Text>
+                  <Text size="sm" c="dimmed" style={{ overflowWrap: 'anywhere' }}>{breakableName(selectedItem.description).map((part, index) => <Fragment key={index}>{index ? <wbr /> : null}{part}</Fragment>)}</Text>
                 </div>
-                <Group gap="xs" wrap="nowrap">
+                <Group gap="xs" wrap="nowrap" style={{ flex: 'none' }}>
                   <Badge variant="light">{selectedItem.category}</Badge>
                   <ActionIcon variant="subtle" color="gray" aria-label="Close generator test" onClick={() => setTryOpened(false)}>
                     <IconX size={18} />

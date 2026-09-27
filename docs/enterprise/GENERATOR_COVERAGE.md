@@ -48,6 +48,51 @@ leading zeros is not offered as an integer simply because its characters are dig
   override choices. Independent field choices do not enforce lifecycle transitions,
   clinical correctness, accounting identities or cross-table relationships.
 
+## 2026-09-27 additions: people, users, calendar and finance
+
+A gap review of names, addresses, dates, financial, account, card, phone and email
+generators added 16 entries. The shared catalogue now has 196. Every entry has typed
+settings (choices, numbers, dates, weights), validation and a live sample, and the same
+settings dialog appears in Synthetic data, Entity Architecture → Field intelligence and
+Mainframe → MF File Generator.
+
+| Area | Generator | Settings | Notes |
+| --- | --- | --- | --- |
+| Person | `SSN` | Format `DASHED`/`DIGITS`/`SPACES`; Range `VALID`/`NEVER_ISSUED` | `NEVER_ISSUED` uses areas 900–999, which are never assigned |
+| Person | `DATE_OF_BIRTH` | Minimum and maximum age (18–80) | `yyyy-MM-dd`, relative to today |
+| Person | `NATIONAL_ID` | `UK_NINO`, `CA_SIN`, `IN_PAN`, `IN_AADHAAR`; `PLAIN`/`SPACED` | Format- and checksum-valid (Luhn, Verhoeff); values may coincide with real ones, so use them in test environments only |
+| Person | `PHONE_BY_COUNTRY` | `US`/`UK`/`IN`; `NATIONAL`/`E164`/`DIGITS` | US 555-01xx and UK 07700 900xxx are fictional ranges |
+| Person | `NAME_TITLE` (preset) | Allowed values | Mr, Ms, Mrs, Miss, Dr, Mx |
+| Address | `ADDRESS_LINE2` | Share of rows that have one (%) | Apt / Suite / Unit / Floor; the rest are empty |
+| User | `PASSWORD` | Length 4–128; `STRONG`/`ALNUM`/`LETTERS`/`PIN` | Seeded test data, not a secret. Existing `USERNAME` and `EMAIL` cover the rest |
+| User | `USER_AGENT` | none | Common desktop and mobile browser strings |
+| Calendar | `TIMESTAMP_SEQUENCE` | Start instant; step (`15m`, `1h`, `1d`, `1w`) | Ordered event stream: row 1 is the start |
+| Calendar | `BUSINESS_HOURS_TIMESTAMP` | Start and end date | Monday–Friday, 09:00–17:00; no holiday calendar |
+| Calendar | `DATE_AFTER` (changed) | Amount now accepts `m`, `h` or `d` (`30`, `8h`, `90m`) | Keeps the base value's shape (date, or timestamp with `T`/space/`Z`) |
+| Card | `CREDIT_CARD` | Brand mix (weights); `DIGITS`/`SPACES`/`DASHES` | Mixed Visa, Mastercard, Amex, Discover, JCB, Diners, UnionPay; Luhn-valid and collision-free per column |
+| Card | `CARD_EXPIRY` | Months ahead, minimum and maximum | `MM/yy` |
+| Card | `CVV` | 3 or 4 digits | |
+| Banking | `IFSC`, `SORT_CODE`, `EIN` | Bank code (IFSC); `DASHED`/`DIGITS` | Shape-valid. IFSC uses public bank codes with random branch codes; EIN uses IRS-assigned prefixes. Values may coincide with real ones |
+| Finance | `CURRENCY_CODE` (preset) | Allowed values | USD, EUR, GBP, INR, JPY, AUD, CAD, CHF, SGD, AED |
+
+Related changes:
+
+- `SEQUENCE` asks for **Start at** (for example 7). It is stored as the offset before the
+  first number, so saved plans are unchanged.
+- Template functions `cardbrand` (VISA, MASTERCARD, AMEX, DISCOVER, JCB, DINERS, UNIONPAY
+  or empty) and `sha256` (hex). The consistency check suggests
+  `TEMPLATE ${card | cardbrand}` for a card type/brand column next to a card number.
+- Name-based suggestions: `card` → `CREDIT_CARD`, `cvv` → `CVV`, card expiry →
+  `CARD_EXPIRY`, `password` → `PASSWORD`, `username` → `USERNAME`, `dob`/`birth` →
+  `DATE_OF_BIRTH`. Mainframe suggestions also fit the field: SSN in a field shorter than 11
+  bytes uses `DIGITS`, and a newly chosen text or digit generator takes the field width.
+- Entity Architecture: row-derived generators (`TEMPLATE`, `COPY`, `CASE`, `DATE_AFTER`,
+  `LOOKUP`, `API`) are marked **Synthetic designs only** and cannot be applied. Entity
+  copies and generation runs stop at preflight (`FIELD_ACTION_MODE` /
+  `ARCHITECTURE_GENERATION_MAPPING`) and name the fields, instead of writing NULL.
+- The MF File Generator accepts row-derived generators, because it runs the synthetic
+  engine on one record. Templates refer to other fields by copybook path.
+
 ## Usage without AI or a source database
 
 Open **Self Service → Data from test cases**, choose the banking example, edit a field
@@ -76,7 +121,7 @@ fixture or vocabulary. A unique constraint fails honestly when the domain is exh
 | --- | --- |
 | Every vendor generator | No name-by-name equivalence certification; public category audit only |
 | Comprehensive country data | Add licensed/provenanced name/address corpora and country-specific identifier algorithms, with independent validators |
-| National identifiers | Not covered by new locale fixtures; generic patterns must not be advertised as compliant national IDs |
+| National identifiers | `SSN`, `NATIONAL_ID` (UK NINO, Canadian SIN, Indian PAN and Aadhaar) and `EIN` are format-valid. Other countries are not covered; generic patterns must not be advertised as compliant national IDs |
 | Stateful restart across runs | [Linked banking data](LINKED_BANKING_DATA.md) now has durable allocation and exact snapshot replay. Existing governed insert/sequence controls remain; general cyclic/distribution rules are not durable global allocators |
 | General linked-generator pipelines | Existing COPY/CASE/TEMPLATE/date dependencies work; arbitrary transform chains and a reusable composition designer remain |
 | Automatic cross-table population allocation | Entity Architecture owns general relationships. Linked banking offers one bounded verified composition; generic JSON remains same-record/fixed-array, not an arbitrary multi-table RI engine |

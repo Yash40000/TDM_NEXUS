@@ -30,6 +30,23 @@ final class StructuredReviewCodec {
         }
     }
 
+    /** API form of the review JSON: same fields, samples removed. Invalid JSON is passed through as null. */
+    static final class WithoutSamples extends com.fasterxml.jackson.databind.JsonSerializer<String> {
+        @Override
+        public void serialize(String value, com.fasterxml.jackson.core.JsonGenerator gen,
+                              com.fasterxml.jackson.databind.SerializerProvider serializers) throws java.io.IOException {
+            if (value == null || value.isBlank()) { gen.writeString(value); return; }
+            try {
+                gen.writeString(encode(decode(value).stream()
+                        .map(f -> new Field(f.selector(), f.piiType(), f.confidence(), null, f.status(),
+                                f.suggestedFunction(), f.suggestedParam1(), f.suggestedParam2()))
+                        .toList()));
+            } catch (IllegalArgumentException e) {
+                gen.writeNull();
+            }
+        }
+    }
+
     static String encode(List<Field> fields) {
         try {
             return JSON.writeValueAsString(fields == null ? List.of() : List.copyOf(fields));

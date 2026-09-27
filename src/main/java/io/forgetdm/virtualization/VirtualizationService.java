@@ -137,10 +137,19 @@ public class VirtualizationService {
 
     // ------------------------------------------------ async ops with live progress
 
+    static String normalizeProvider(String provider) {
+        String value = provider == null || provider.isBlank() ? "POOL" : provider.trim().toUpperCase(Locale.ROOT);
+        if ("ORACLE_RMAN_ZFS".equals(value) || "ORACLE_NATIVE".equals(value))
+            throw ApiException.bad("Native Oracle RMAN/ZFS is planning-only. Use Oracle native readiness; no logical fallback was performed.");
+        if (!Set.of("POOL", "CONTAINER", "ZFS").contains(value))
+            throw ApiException.bad("Unknown snapshot provider. Choose POOL, CONTAINER or ZFS; native Oracle uses a separate planning workflow.");
+        return value;
+    }
+
     /** Kick off a dSource snapshot in the background; returns an opId to poll for live progress. */
     public Map<String, Object> startSnapshot(Long dataSourceId, String schemaName, String name, String note, String provider) {
         DataSourceEntity ds = dataSources.get(dataSourceId);   // validate now so a bad id fails fast (in the request)
-        String prov = provider == null || provider.isBlank() ? "POOL" : provider.trim().toUpperCase(java.util.Locale.ROOT);
+        String prov = normalizeProvider(provider);
         String label = "Snapshot " + ds.getName() + " · " + prov;
         String opId = submitOperation("SNAPSHOT", label, Set.of(dataSourceId), Set.of(), Set.of(),
                 () -> Map.of("snapshotId", snapshotDataSource(dataSourceId, schemaName, name, note, provider).getId()));
@@ -234,6 +243,7 @@ public class VirtualizationService {
      * provider CONTAINER: physical pg_basebackup into a Docker image layer (PostgreSQL only).
      */
     public VirtualSnapshotEntity snapshotDataSource(Long dataSourceId, String schemaName, String name, String note, String provider) {
+        provider = normalizeProvider(provider);
         DataSourceEntity ds = dataSources.get(dataSourceId);
         ops.stage("Capturing from " + ds.getName());   // no-op unless running inside an async op
         if ("CONTAINER".equalsIgnoreCase(provider)) {
@@ -335,6 +345,7 @@ public class VirtualizationService {
      */
     public VirtualDatabaseEntity provision(Long snapshotId, String name, Long targetDataSourceId,
                                            String pointInTime, Long environmentId) {
+        ops.stage("Validating VDB request");
         VirtualSnapshotEntity snapshot = getSnapshot(snapshotId);
         if (targetDataSourceId != null) dataSources.get(targetDataSourceId);
         String cleanName = requireName(name, "VDB name");
@@ -355,7 +366,10 @@ public class VirtualizationService {
         }
         requireTimeflowSnapshot(snapshot);
 
+        ops.stage("Reading saved snapshot");
         SnapshotManifest manifest = engine.loadManifest(snapshot.getManifestHash());
+        ops.stage("Validating snapshot content and timestamps");
+        engine.validateRestore(manifest);
         VirtualDatabaseEntity vdb = new VirtualDatabaseEntity();
         vdb.setName(cleanName);
         vdb.setSourceSnapshotId(snapshot.getId());
@@ -370,6 +384,7 @@ public class VirtualizationService {
                 Files.createDirectories(root.resolve("vdbs"));
                 Path base = root.resolve("vdbs").resolve(safeName(cleanName) + "-" + System.currentTimeMillis());
                 String materializeUrl = h2FileUrl(base);
+                ops.stage("Opening embedded VDB");
                 try (Connection h2 = DriverManager.getConnection(materializeUrl, "demo", "demo")) {
                     engine.materialize(h2, SqlDialect.H2, manifest);
                     vdb.setSchemaName(DataSourceService.normalizeSchema(h2, manifest.schemaName()));
@@ -406,6 +421,7 @@ public class VirtualizationService {
                 vdb.setStoragePath("target:" + target.getName());
                 vdb.setTargetKind(dialect.name());
             }
+            ops.stage("Registering restored VDB");
             VirtualDatabaseEntity saved = vdbs.save(vdb);
 
             TimeFlowEntity flow = new TimeFlowEntity();
@@ -421,6 +437,7 @@ public class VirtualizationService {
             audit.log("system", "VIRT_VDB_PROVISIONED", "vdb=" + cleanName + " snapshot=" + snapshot.getId()
                     + " target=" + saved.getTargetKind());
             return saved;
+        } catch (VirtualizationFailure e) { throw e;
         } catch (ApiException e) { throw new ApiException(e.getStatus(), safeMessage(e.getMessage())); }
         catch (Exception e) { throw safeFailure("Provision VDB", e); }
     }
@@ -452,6 +469,12 @@ public class VirtualizationService {
             return;
         }
         if ("ZFS".equals(vdb.getProvider())) {
+            // The physical PostgreSQL adapter owns its atomic maintenance claim and recovery fence.
+            // A rejected preflight/concurrent request must not overwrite another operation's state.
+            if ("ZFS_PG".equals(vdb.getTargetKind()) || "ZFS_NFS".equals(vdb.getTargetKind())) {
+                providerCall("VDB restore", () -> { zfsProvider.restore(vdb, snapshot, action); return null; });
+                return;
+            }
             try { zfsProvider.restore(vdb, snapshot, action); }
             catch (RuntimeException exception) { throw restoreFailure(vdb, exception); }
             return;
@@ -493,6 +516,7 @@ public class VirtualizationService {
             audit.log("system", action, "vdb=" + vdb.getName() + " snapshot=" + snapshot.getId());
         } catch (Exception e) {
             if (applying) throw restoreFailure(vdb, e);
+            if (e instanceof VirtualizationFailure failure) throw failure;
             if (e instanceof ApiException api) throw new ApiException(api.getStatus(), safeMessage(api.getMessage()));
             throw safeFailure("VDB restore preflight", e);
         }
@@ -588,6 +612,7 @@ public class VirtualizationService {
             // Recheck current resource ownership at execution, not just at queue submission.
             assertScopeResources(scope);
             try { return work.get(); }
+            catch (VirtualizationFailure exception) { throw exception; }
             catch (RuntimeException exception) {
                 throw ApiException.bad("Virtualization operation failed. Provider details were withheld to protect connection credentials.");
             }
@@ -618,10 +643,11 @@ public class VirtualizationService {
 
     private static Map<String, Object> safeOperationView(Map<String, Object> view) {
         Map<String, Object> safe = new LinkedHashMap<>();
+        String explanation = VirtualizationFailure.publicMessage(view.get("errorCode"), view.get("errorTable"), view.get("errorColumn"));
         view.forEach((key, value) -> {
             if (key.toLowerCase(Locale.ROOT).matches(".*(password|passwd|secret|token|jdbcurl).*")) return;
             safe.put(key, "error".equals(key)
-                    ? "Virtualization operation failed. Sensitive provider details are withheld. Review the authorized operation stages."
+                    ? explanation != null ? explanation : "Virtualization operation failed. Sensitive provider details are withheld. Review the authorized operation stages."
                     : safeOutput(value));
         });
         return safe;
@@ -656,6 +682,7 @@ public class VirtualizationService {
 
     private static <T> T providerCall(String action, Supplier<T> work) {
         try { return work.get(); }
+        catch (PostgresPhysicalSafety.Rejection exception) { throw exception; }
         catch (RuntimeException exception) { throw safeFailure(action, exception); }
     }
 

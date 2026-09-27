@@ -28,14 +28,20 @@ public class ZfsCli {
 
     /** Run a shell command on the engine host; returns trimmed output, throws on failure. */
     public String exec(int timeoutSeconds, String command) {
+        return exec(timeoutSeconds, command, null);
+    }
+
+    /** Secrets are passed on stdin, never as shell arguments or exception context. */
+    public String exec(int timeoutSeconds, String command, String standardInput) {
         // On hosts where the SSH user can't run zfs/docker directly (e.g. a corporate box where root SSH is
         // blocked but passwordless sudo works), run the WHOLE command as root via sudo. base64 avoids any quoting.
-        String effective = cfg.isUseSudo() ? sudoWrap(command) : command;
+        String effective = cfg.isUseSudo()
+                ? (standardInput == null ? sudoWrap(command) : "sudo -n bash -c " + shq(command)) : command;
         List<String> cmd = new ArrayList<>();
         if (remote()) {
             cmd.add("ssh");
             cmd.add("-o"); cmd.add("BatchMode=yes");
-            cmd.add("-o"); cmd.add("StrictHostKeyChecking=accept-new");
+            cmd.add("-o"); cmd.add("StrictHostKeyChecking=yes");
             cmd.add("-p"); cmd.add(String.valueOf(cfg.getSshPort()));
             cmd.add(cfg.getSshUser() + "@" + cfg.getHost());
             cmd.add(effective);
@@ -52,6 +58,9 @@ public class ZfsCli {
             Thread pumpOut = new Thread(() -> { try { p.getInputStream().transferTo(out); } catch (Exception ignored) { } });
             Thread pumpErr = new Thread(() -> { try { p.getErrorStream().transferTo(err); } catch (Exception ignored) { } });
             pumpOut.start(); pumpErr.start();
+            try (var input = p.getOutputStream()) {
+                if (standardInput != null) input.write(standardInput.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
             if (!p.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
                 p.destroyForcibly();
                 throw ApiException.bad("Engine command timed out after " + timeoutSeconds + "s: " + summarize(command));

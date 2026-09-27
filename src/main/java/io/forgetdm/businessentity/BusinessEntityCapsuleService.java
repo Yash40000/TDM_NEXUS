@@ -58,6 +58,12 @@ import java.util.stream.Collectors;
  */
 @Service
 public class BusinessEntityCapsuleService {
+    private org.springframework.context.ApplicationEventPublisher parameterEvents;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setParameterEvents(org.springframework.context.ApplicationEventPublisher events) { parameterEvents=events; }
+    private void parameterChanged(Long instanceId) {
+        if(parameterEvents!=null) parameterEvents.publishEvent(new EntityParameterIndexService.CapsuleChanged(instanceId));
+    }
     private static final int MAX_FRAGMENT_ROWS = 500;
     private static final int MAX_FK_PARENT_KEYS = 1000;
     private static final int MAX_DELETE_KEY_TUPLES = 200;
@@ -118,7 +124,15 @@ public class BusinessEntityCapsuleService {
     public record MaterializeRequest(Map<String, Object> businessKey, Long policyId, String notes,
                                      String syncMode, Integer staleAfterMinutes) {}
     public record AccessGrantRequest(String granteeType, String grantee, String scope, Integer ttlHours, String note) {}
-    public record ProvisionFromCapsuleRequest(Long targetDataSourceId, String targetSchema, Boolean deleteExistingByKey) {}
+    public record ProvisionFromCapsuleRequest(Long targetDataSourceId, String targetSchema, Boolean deleteExistingByKey,Long environmentId) {
+        public ProvisionFromCapsuleRequest(Long targetDataSourceId,String targetSchema,Boolean deleteExistingByKey) {
+            this(targetDataSourceId,targetSchema,deleteExistingByKey,null);
+        }
+    }
+
+    private io.forgetdm.environment.EnvironmentService environments;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setEnvironments(io.forgetdm.environment.EnvironmentService environments) {this.environments=environments;}
     public record CapsuleDetail(BeEntityInstanceEntity instance, List<BeEntityFragmentEntity> fragments,
                                 List<BeEntityVersionEntity> versions, List<BeEntityWatermarkEntity> watermarks,
                                 List<BeEntityAccessGrantEntity> grants, List<BeEntityLineageEventEntity> lineage) {}
@@ -378,6 +392,7 @@ public class BusinessEntityCapsuleService {
 
         audit.log(currentUsername(), "BUSINESS_ENTITY_CAPSULE_MATERIALIZE",
                 "entity=" + entityId + " instance=" + instance.getId() + " version=" + versionNo + " fragments=" + fragmentCount);
+        parameterChanged(instance.getId());
         return buildDetail(instance);
     }
 
@@ -445,6 +460,7 @@ public class BusinessEntityCapsuleService {
         lineage(instanceId, "RESTORED", Map.of("fromVersion", versionNo, "newVersion", newVersionNo));
         audit.log(currentUsername(), "BUSINESS_ENTITY_CAPSULE_RESTORE",
                 "instance=" + instanceId + " from=v" + versionNo + " new=v" + newVersionNo);
+        parameterChanged(instanceId);
         return buildDetail(instance);
     }
 
@@ -460,6 +476,11 @@ public class BusinessEntityCapsuleService {
         DataSourceEntity target = dataSources.get(req.targetDataSourceId());
         String targetSchema = blank(req.targetSchema());
         boolean deleteFirst = req.deleteExistingByKey() == null || req.deleteExistingByKey();
+        if(environments!=null) {
+            environments.guardTargets(req.environmentId(),io.forgetdm.environment.EnvironmentService.Action.LOAD,1,null,
+                    List.of(new io.forgetdm.environment.EnvironmentService.Route("default",target.getId(),targetSchema)));
+            if(req.environmentId()!=null && deleteFirst)environments.authorize(req.environmentId(),io.forgetdm.environment.EnvironmentService.Action.DELETE,1,null);
+        }
 
         List<BeEntityFragmentEntity> current = fragments.findByInstanceIdAndStatusOrderByIdAsc(instanceId, "CURRENT");
         List<Map<String, Object>> results = new ArrayList<>();
@@ -512,6 +533,36 @@ public class BusinessEntityCapsuleService {
         return summary;
     }
 
+    /** Rows of one capsule version (or the current one) for a lifecycle task that writes to a target. */
+    record ProvisionSource(BeEntityInstanceEntity instance, int versionNo, List<BeEntityFragmentEntity> fragments) {}
+
+    /**
+     * Decrypted fragments for clone / reload. Needs PROVISION scope on an ACTIVE capsule, like
+     * {@link #provisionToTarget}. {@code versionNo} null means the current version.
+     */
+    ProvisionSource provisionSource(Long instanceId, Integer versionNo) {
+        BeEntityInstanceEntity instance = get(instanceId);
+        assertAccess(instance, "PROVISION");
+        if (!"ACTIVE".equalsIgnoreCase(instance.getStatus()))
+            throw ApiException.conflict("Capsule is " + instance.getStatus() + "; only ACTIVE capsules can provision.");
+        int version = versionNo == null ? instance.getCurrentVersion() : versionNo;
+        List<BeEntityFragmentEntity> stored = versionNo == null
+                ? fragments.findByInstanceIdAndStatusOrderByIdAsc(instanceId, "CURRENT")
+                : fragments.findByInstanceIdAndVersionNoOrderByIdAsc(instanceId, versionNo);
+        if (stored.isEmpty()) throw ApiException.notFound("Capsule #" + instanceId + " has no fragments for v" + version + ".");
+        return new ProvisionSource(instance, version, stored.stream().map(f -> readCopy(f, instance)).toList());
+    }
+
+    /** READ access to a capsule, for reports derived from it (the ID replacement report of a clone). */
+    void assertReadable(Long instanceId) {
+        assertAccess(get(instanceId), "READ");
+    }
+
+    /** Lineage for lifecycle tasks run against a capsule (clone, reload). */
+    void recordLineage(Long instanceId, String eventType, Map<String, Object> detail) {
+        lineage(instanceId, eventType, detail);
+    }
+
     @Transactional
     public CapsuleDetail retire(Long instanceId) {
         BeEntityInstanceEntity instance = get(instanceId);
@@ -522,6 +573,7 @@ public class BusinessEntityCapsuleService {
         instances.save(instance);
         lineage(instanceId, "RETIRED", Map.of());
         audit.log(currentUsername(), "BUSINESS_ENTITY_CAPSULE_RETIRE", "instance=" + instanceId);
+        parameterChanged(instanceId);
         return buildDetail(instance);
     }
 

@@ -68,6 +68,17 @@ class BusinessEntityReservationServiceTest {
     private BusinessEntityReservationService.ReservationDetail reserve(long entity,int... ids){var keys=new ArrayList<Map<String,Object>>();for(int id:ids)keys.add(Map.of("id",id));return tx.execute(s->service.reserve(entity,request(keys)));}
     private int count(){return jdbc.queryForObject("SELECT COUNT(*) FROM held",Integer.class);}
 
+    @Test void managedReservationUsesTargetRouteAndDoesNotMutateEntityDefinition(){
+        jdbc.update("INSERT INTO data_sources VALUES(11)");root.setSystemName("Core");
+        var env=mock(io.forgetdm.environment.EnvironmentService.class);
+        when(env.authorize(eq(7L),any(),anyLong(),any())).thenReturn(new io.forgetdm.environment.EnvironmentService.Environment(7L,"QA",null,100,7,null,true,1,List.of(),List.of(new io.forgetdm.environment.EnvironmentService.Route("Core",11L,"qa"))));
+        service.setEnvironments(env);
+        var req=new BusinessEntityReservationService.ReservationRequest("Target",null,null,null,null,null,null,1,24,"BLOCK",List.of(Map.of("id",1)),Map.of(),false,null,7L);
+        var result=tx.execute(s->service.reserve(1L,req));
+        assertEquals(7L,result.reservation().getEnvironmentId());assertEquals(11L,result.members().get(0).getDataSourceId());assertEquals("qa",result.members().get(0).getSchemaName());
+        assertEquals(10L,root.getDataSourceId());assertEquals("public",root.getSchemaName());
+    }
+
     @Test void duplicateAndPartialOverlapBlockedButDisjointAllowed(){reserve(1,1,2);assertThrows(ApiException.class,()->reserve(1,2));assertThrows(ApiException.class,()->reserve(1,2,3));reserve(1,3);assertEquals(2,count());}
     @Test void sameOwnerCannotBypassAndReleaseAllowsReuse(){var first=reserve(1,1);assertThrows(ApiException.class,()->reserve(1,1));tx.execute(s->service.release(first.reservation().getId()));reserve(1,1);assertEquals(2,count());}
     @Test void expiredReservationAllowsReuseWithoutWaitingForScheduler(){var first=reserve(1,1).reservation();first.setExpiresAt(Instant.now().minusSeconds(1));repo.save(first);reserve(1,1);assertEquals(2,count());}

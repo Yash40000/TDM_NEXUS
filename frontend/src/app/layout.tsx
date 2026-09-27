@@ -26,8 +26,10 @@ export default function RootLayout({ children }: Readonly<{ children: ReactNode 
   return (
     <html lang="en" {...mantineHtmlProps}>
       <head>
-        <ColorSchemeScript defaultColorScheme="light" />
+        {/* Browser extensions may inject their own <head> scripts before React loads; don't report that as a mismatch. */}
+        <ColorSchemeScript defaultColorScheme="light" suppressHydrationWarning />
         <script
+          suppressHydrationWarning
           dangerouslySetInnerHTML={{
             __html:
               "try{var t=localStorage.getItem('forgetdm.theme');if(['dark','light','midnight','azure','sage','slate','hc','soccer','soccer-pro'].indexOf(t)>-1){document.documentElement.dataset.forgeTheme=t;}}catch(e){}"

@@ -1,0 +1,23 @@
+[
+  {
+    "id": "oracle19-lab",
+    "label": "Isolated Oracle 19c restore lab",
+    "sourceId": 11,
+    "host": "oracle-stage.example.test",
+    "user": "scenara",
+    "port": 22,
+    "identityFile": "C:/scenara-secrets/oracle-worker-key",
+    "knownHostsFile": "C:/scenara-secrets/oracle-worker-known-hosts",
+    "settings": {
+      "dataSourceId": 11,
+      "stagingHost": "oracle-stage.example.test",
+      "stagingDatabaseName": "STAGE1",
+      "stagingRoot": "/scenara/oracle/stage1",
+      "backupDirectory": "/backup/oracle/native",
+      "oracleHome": "/u01/oracle/product/19/dbhome_1",
+      "zfsDataset": "tank/scenara/stage1",
+      "untilScn": null,
+      "wholeDatabaseAcknowledged": false
+    }
+  }
+]

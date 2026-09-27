@@ -3417,11 +3417,46 @@ a {
 .syn-generator-description {
   min-height: 42px;
   line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 .syn-generator-meta {
   color: var(--forge-muted);
   font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+/* Cards never grow past their grid column: long names and value lists wrap inside the card. */
+.syn-generator-card,
+.syn-generator-card > *,
+.syn-generator-example {
+  min-width: 0;
+}
+
+.syn-generator-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.syn-generator-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.syn-generator-category {
+  flex: none;
+  max-width: 48%;
+}
+
+.syn-generator-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: auto;
 }
 
 .syn-generator-example {
@@ -3587,6 +3622,8 @@ a {
 }
 
 .syn-generator-grid.is-browser .syn-generator-card {
+  display: flex;
+  flex-direction: column;
   min-height: 190px;
   padding: 16px;
   cursor: default;
@@ -6360,6 +6397,28 @@ a {
   border-color: rgba(248, 113, 113, 0.54);
 }
 
+.pii-live-skipped {
+  margin-top: 12px;
+  padding: 8px 12px;
+  border: 1px solid rgba(250, 204, 21, 0.45);
+  border-radius: 8px;
+  color: #fde68a;
+  background: rgba(113, 63, 18, 0.32);
+  font-size: 13px;
+}
+
+.pii-live-skipped-list {
+  margin: 6px 0 0;
+  padding-left: 22px;
+  max-height: 180px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.pii-live-skipped-list li span:last-child {
+  opacity: 0.8;
+}
+
 .pii-live-preparing {
   display: grid;
   min-height: 76px;
@@ -7346,6 +7405,16 @@ a {
 .mf-field-map table,
 .mf-generator-map table {
   min-width: 1160px;
+}
+
+.mf-generator-map .mf-generator-cell {
+  min-width: 220px;
+  max-width: 300px;
+}
+
+.mf-generator-map .mf-settings-cell {
+  min-width: 240px;
+  max-width: 360px;
 }
 
 .mf-file-decode-grid {

@@ -135,6 +135,61 @@ public final class GeneratorPacks {
         add(m, "DURATION_ISO", "Date/Time", "ISO-8601 duration sampled in whole seconds.", "minimum seconds (0)", "maximum seconds (86400)", "string", (a,b) -> {
             long lo=whole(a,0,0,1_000_000_000),hi=whole(b,86400,0,1_000_000_000);ordered(lo,hi);return(i,r)->Duration.ofSeconds(lo+r.nextLong(hi-lo+1)).toString();
         });
+        // ---- Person, identity and user ------------------------------------------------------------
+        add(m, "PASSWORD", "Person", "Test password of the given length. STRONG has at least one upper-case letter, lower-case letter, digit and symbol; ALNUM letters and digits; LETTERS letters only; PIN digits only. Seeded test data, not a secret.", "length (12)", "style: STRONG, ALNUM, LETTERS or PIN", "string", "Vq7#mP2x!Lr9", (a,b) -> {
+            int length=(int)whole(a,12,4,128); String style=option(b,"STRONG","STRONG","ALNUM","LETTERS","PIN");
+            return (i,r) -> password(r,length,style);
+        });
+        add(m, "NATIONAL_ID", "Person", "Format-valid national identifier: UK_NINO (never-allocated prefixes excluded, suffix A-D), CA_SIN (Luhn-valid), IN_PAN (individual, 4th letter P), IN_AADHAAR (Verhoeff-valid, starts 2-9). Values may coincide with real identifiers; use only in test environments.", "type: UK_NINO, CA_SIN, IN_PAN or IN_AADHAAR", "format: PLAIN or SPACED", "string", "AB123456C", (a,b) -> {
+            String type=option(a,"UK_NINO","UK_NINO","CA_SIN","IN_PAN","IN_AADHAAR"); boolean spaced=option(b,"PLAIN","PLAIN","SPACED").equals("SPACED");
+            return (i,r) -> nationalId(r,type,spaced);
+        });
+        add(m, "PHONE_BY_COUNTRY", "Person", "Phone number by country. US uses the fictional 555-01xx exchange and UK the Ofcom drama range 07700 900xxx, so neither reaches a real person; IN is a format-valid mobile number (6-9 then 9 digits) that may be in use.", "country: US, UK or IN", "format: NATIONAL, E164 or DIGITS", "string", "+447700900123", (a,b) -> {
+            String country=option(a,"US","US","UK","IN"); String format=option(b,"NATIONAL","NATIONAL","E164","DIGITS");
+            return (i,r) -> phone(r,country,format);
+        });
+        // ---- Location -------------------------------------------------------------------------------
+        add(m, "ADDRESS_LINE2", "Location", "Second address line (Apt, Suite, Unit, Floor) for the given share of rows; empty for the rest.", "share of rows filled % (40)", "", "string", "Apt 4B", (a,b) -> {
+            int share=(int)whole(a,40,0,100);
+            return (i,r) -> r.nextInt(100) >= share ? "" : switch (r.nextInt(4)) {
+                case 0 -> "Apt " + (1 + r.nextInt(40)) + (r.nextBoolean() ? "" : String.valueOf((char)('A' + r.nextInt(6))));
+                case 1 -> "Suite " + (100 + r.nextInt(900));
+                case 2 -> "Unit " + (1 + r.nextInt(99));
+                default -> "Floor " + (1 + r.nextInt(30));
+            };
+        });
+        // ---- Date / time ----------------------------------------------------------------------------
+        add(m, "TIMESTAMP_SEQUENCE", "Date/Time", "Ordered UTC timestamps: row 1 is the start and each next row is one step later (e.g. 15m, 1h, 1d, 1w) - event streams, schedules, audit trails. Restarts every run.", "start ISO instant (2024-01-01T09:00:00Z)", "step: number + s, m, h, d or w (1h)", "string", "2024-01-01T09:00:00Z", (a,b) -> {
+            Instant start=instant(a,"2024-01-01T09:00:00Z"); long step=stepSeconds(b.isBlank()?"1h":b);
+            return (i,r) -> start.plusSeconds(Math.multiplyExact(index(i),step)).toString();
+        });
+        add(m, "BUSINESS_HOURS_TIMESTAMP", "Date/Time", "Local timestamp on a Monday-Friday between 09:00 and 17:00 (whole minutes) in the inclusive date window. Public holidays are not modeled.", "start ISO date (2024-01-01)", "end ISO date (2024-12-31)", "string", "2024-03-05T10:37:00", (a,b) -> {
+            LocalDate start=date(a,"2024-01-01"),end=date(b,"2024-12-31"); long days=ChronoUnit.DAYS.between(start,end); if(days<0||days>36500)throw bad("Date window must be ordered and at most 36500 days");
+            List<LocalDate> weekdays=new ArrayList<>(); for(long d=0;d<=days;d++){var day=start.plusDays(d);if(day.getDayOfWeek().getValue()<6)weekdays.add(day);} if(weekdays.isEmpty())throw bad("Window contains no weekdays");
+            return (i,r) -> weekdays.get(r.nextInt(weekdays.size())).atTime(9,0).plusMinutes(r.nextInt(8*60)).toString() + ":00";
+        });
+        // ---- Finance ------------------------------------------------------------------------------
+        add(m, "CVV", "Finance", "Card security code: 3 digits (Visa, Mastercard, ...) or 4 digits (Amex).", "digits: 3 or 4 (3)", "", "string", "482", (a,b) -> {
+            int digits=(int)whole(a,3,3,4); return (i,r) -> digits(r,digits);
+        });
+        add(m, "IFSC", "Finance", "Indian bank branch code: 4-letter bank code, 0, then a 6-character branch code. Bank codes are public; branches are random.", "bank code, e.g. HDFC (random)", "", "string", "HDFC0001234", (a,b) -> {
+            String bank=a.isBlank()?"":a.trim().toUpperCase(Locale.ROOT); if(!bank.isEmpty()&&!bank.matches("[A-Z]{4}"))throw bad("Bank code must be 4 letters");
+            String[] banks={"HDFC","ICIC","SBIN","UTIB","KKBK","PUNB","BARB","CNRB","IDIB","YESB","INDB","UBIN"};
+            return (i,r) -> (bank.isEmpty()?banks[r.nextInt(banks.length)]:bank) + "0" + digits(r,6);
+        });
+        add(m, "SORT_CODE", "Finance", "UK bank sort code (six digits).", "format: DASHED or DIGITS", "", "string", "20-45-77", (a,b) -> {
+            boolean dashed=option(a,"DASHED","DASHED","DIGITS").equals("DASHED");
+            return (i,r) -> { String d=digits(r,6); return dashed ? d.substring(0,2)+"-"+d.substring(2,4)+"-"+d.substring(4) : d; };
+        });
+        add(m, "EIN", "Finance", "US Employer Identification Number NN-NNNNNNN with an IRS-assigned prefix.", "format: DASHED or DIGITS", "", "string", "27-1234567", (a,b) -> {
+            boolean dashed=option(a,"DASHED","DASHED","DIGITS").equals("DASHED");
+            int[] prefixes={1,2,3,4,5,6,10,11,12,13,14,15,16,20,21,22,23,24,25,26,27,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,50,51,52,53,54,55,56,57,58,59,60,61,62,63,64,65,66,67,68,71,72,73,74,75,76,77,80,81,82,83,84,85,86,87,88,90,91,92,93,94,95,98,99};
+            return (i,r) -> String.format(Locale.ROOT,"%02d",prefixes[r.nextInt(prefixes.length)]) + (dashed?"-":"") + digits(r,7);
+        });
+        // ---- Network ----------------------------------------------------------------------------------
+        add(m, "USER_AGENT", "Network", "Browser user-agent string from a small list of current desktop and mobile browsers.", "", "", "string", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ...", (a,b) -> (i,r) -> USER_AGENTS[r.nextInt(USER_AGENTS.length)]);
+        preset(m,"NAME_TITLE","Person","Mr|Ms|Mrs|Miss|Dr|Mx");
+        preset(m,"CURRENCY_CODE","Finance","USD|EUR|GBP|INR|JPY|AUD|CAD|CHF|SGD|AED");
         // Industry dictionaries are illustrative presets, not standards-compliance or scenario models.
         preset(m,"BANK_ACCOUNT_TYPE","Banking","CHECKING|SAVINGS|CURRENT|FIXED_DEPOSIT|MONEY_MARKET");
         preset(m,"BANK_ACCOUNT_STATUS","Banking","ACTIVE|DORMANT|FROZEN|CLOSED|PENDING");
@@ -190,8 +245,122 @@ public final class GeneratorPacks {
         return Collections.unmodifiableMap(m);
     }
     private static void add(Map<String,Definition> m,String name,String category,String description,String p1,String p2,String type,Compiler compiler) {
+        add(m,name,category,description,p1,p2,type,"",compiler);
+    }
+    private static void add(Map<String,Definition> m,String name,String category,String description,String p1,String p2,String type,String example,Compiler compiler) {
         var types=type.equals("integer")?List.of("integer","number","string"):type.equals("number")?List.of("number","string"):List.of(type);
-        if(m.putIfAbsent(name,new Definition(new Generators.GeneratorSpec(name,category,description,p1,p2,""),types,false,compiler))!=null)throw new IllegalStateException("Duplicate pack entry: "+name);
+        if(m.putIfAbsent(name,new Definition(new Generators.GeneratorSpec(name,category,description,p1,p2,example),types,false,compiler))!=null)throw new IllegalStateException("Duplicate pack entry: "+name);
+    }
+
+    private static final String[] USER_AGENTS = {
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:127.0) Gecko/20100101 Firefox/127.0",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+            "Mozilla/5.0 (Linux; Android 14; SM-S921B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"};
+
+    private static final String UPPER = "ABCDEFGHJKLMNPQRSTUVWXYZ", LOWER = "abcdefghijkmnopqrstuvwxyz", DIGITS = "23456789", SYMBOLS = "!#$%&*+-=?@_";
+
+    static String password(Random r, int length, String style) {
+        String pool = switch (style) { case "PIN" -> "0123456789"; case "LETTERS" -> UPPER + LOWER; case "ALNUM" -> UPPER + LOWER + DIGITS; default -> UPPER + LOWER + DIGITS + SYMBOLS; };
+        char[] out = new char[length];
+        for (int k = 0; k < length; k++) out[k] = pool.charAt(r.nextInt(pool.length()));
+        if (style.equals("STRONG")) {
+            // One of each class at distinct random positions.
+            List<Integer> positions = new ArrayList<>();
+            for (int k = 0; k < length; k++) positions.add(k);
+            Collections.shuffle(positions, r);
+            String[] classes = {UPPER, LOWER, DIGITS, SYMBOLS};
+            for (int c = 0; c < classes.length; c++) out[positions.get(c)] = classes[c].charAt(r.nextInt(classes[c].length()));
+        }
+        return new String(out);
+    }
+
+    static String nationalId(Random r, String type, boolean spaced) {
+        switch (type) {
+            case "CA_SIN" -> {
+                String body = (1 + r.nextInt(7)) + digits(r, 7);
+                String sin = body + luhnDigit(body);
+                return spaced ? sin.substring(0, 3) + " " + sin.substring(3, 6) + " " + sin.substring(6) : sin;
+            }
+            case "IN_PAN" -> {
+                String letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+                StringBuilder pan = new StringBuilder();
+                for (int k = 0; k < 3; k++) pan.append(letters.charAt(r.nextInt(26)));
+                pan.append('P').append(letters.charAt(r.nextInt(26))).append(digits(r, 4)).append(letters.charAt(r.nextInt(26)));
+                return pan.toString();
+            }
+            case "IN_AADHAAR" -> {
+                String body = (2 + r.nextInt(8)) + digits(r, 10);
+                String aadhaar = body + verhoeffDigit(body);
+                return spaced ? aadhaar.substring(0, 4) + " " + aadhaar.substring(4, 8) + " " + aadhaar.substring(8) : aadhaar;
+            }
+            default -> {
+                String first = "ABCEGHJKLMNOPRSTWXYZ", second = "ABCEGHJKLMNPRSTWXYZ";
+                String prefix;
+                do { prefix = "" + first.charAt(r.nextInt(first.length())) + second.charAt(r.nextInt(second.length())); }
+                while (Set.of("BG", "GB", "KN", "NK", "NT", "TN", "ZZ").contains(prefix));
+                String number = digits(r, 6);
+                char suffix = "ABCD".charAt(r.nextInt(4));
+                return spaced ? prefix + " " + number.substring(0, 2) + " " + number.substring(2, 4) + " " + number.substring(4) + " " + suffix
+                        : prefix + number + suffix;
+            }
+        }
+    }
+
+    private static final int[] US_AREA_CODES = {201, 202, 206, 212, 213, 214, 303, 305, 312, 404, 415, 469, 512, 513, 602, 617, 646, 702, 713, 718, 773, 786, 818, 917};
+
+    static String phone(Random r, String country, String format) {
+        switch (country) {
+            case "UK" -> {
+                String local = "7700900" + String.format(Locale.ROOT, "%03d", r.nextInt(1000));
+                return switch (format) { case "E164" -> "+44" + local; case "DIGITS" -> "0" + local; default -> "0" + local.substring(0, 4) + " " + local.substring(4); };
+            }
+            case "IN" -> {
+                String mobile = (6 + r.nextInt(4)) + digits(r, 9);
+                return switch (format) { case "E164" -> "+91" + mobile; case "DIGITS" -> mobile; default -> mobile.substring(0, 5) + " " + mobile.substring(5); };
+            }
+            default -> {
+                int area = US_AREA_CODES[r.nextInt(US_AREA_CODES.length)];
+                String line = "01" + String.format(Locale.ROOT, "%02d", r.nextInt(100));
+                return switch (format) { case "E164" -> "+1" + area + "555" + line; case "DIGITS" -> area + "555" + line; default -> "(" + area + ") 555-" + line; };
+            }
+        }
+    }
+
+    private static char luhnDigit(String body) {
+        int sum = 0;
+        for (int k = 0; k < body.length(); k++) {
+            int d = body.charAt(body.length() - 1 - k) - '0';
+            if (k % 2 == 0) { d *= 2; if (d > 9) d -= 9; }
+            sum += d;
+        }
+        return (char) ('0' + (10 - sum % 10) % 10);
+    }
+
+    private static final int[][] VERHOEFF_D = {{0,1,2,3,4,5,6,7,8,9},{1,2,3,4,0,6,7,8,9,5},{2,3,4,0,1,7,8,9,5,6},{3,4,0,1,2,8,9,5,6,7},{4,0,1,2,3,9,5,6,7,8},{5,9,8,7,6,0,4,3,2,1},{6,5,9,8,7,1,0,4,3,2},{7,6,5,9,8,2,1,0,4,3},{8,7,6,5,9,3,2,1,0,4},{9,8,7,6,5,4,3,2,1,0}};
+    private static final int[][] VERHOEFF_P = {{0,1,2,3,4,5,6,7,8,9},{1,5,7,6,2,8,3,0,9,4},{5,8,0,3,7,9,6,1,4,2},{8,9,1,6,0,4,3,5,2,7},{9,4,5,3,1,2,6,8,7,0},{4,2,8,6,5,7,3,9,0,1},{2,7,9,3,8,0,6,4,1,5},{7,0,4,6,9,1,3,2,5,8}};
+    private static final int[] VERHOEFF_INV = {0,4,3,2,1,5,6,7,8,9};
+
+    static char verhoeffDigit(String body) {
+        int c = 0;
+        for (int k = 0; k < body.length(); k++) c = VERHOEFF_D[c][VERHOEFF_P[(k + 1) % 8][body.charAt(body.length() - 1 - k) - '0']];
+        return (char) ('0' + VERHOEFF_INV[c]);
+    }
+
+    /** "15m", "1h", "30s", "1d", "2w" or a bare number of seconds. */
+    static long stepSeconds(String raw) {
+        String v = raw.trim().toLowerCase(Locale.ROOT).replace(" ", "");
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(-?\\d{1,9})([smhdw]?)").matcher(v);
+        if (!m.matches()) throw bad("Step must be a whole number followed by s, m, h, d or w, e.g. 15m or 1h");
+        long n = Long.parseLong(m.group(1));
+        long unit = switch (m.group(2)) { case "m" -> 60; case "h" -> 3600; case "d" -> 86400; case "w" -> 604800; default -> 1; };
+        long seconds = Math.multiplyExact(n, unit);
+        if (seconds == 0 || Math.abs(seconds) > 3_153_600_000L) throw bad("Step must be non-zero and at most 100 years");
+        return seconds;
     }
     private static void preset(Map<String,Definition> m,String name,String category,String values) {
         var spec=new Generators.GeneratorSpec(name,category+" presets","Vocabulary preset (not a business-rule model). Choices: "+values+". Override to match your application; related fields are not automatically coordinated.","override values separated by |","",values.split("\\|")[0]);

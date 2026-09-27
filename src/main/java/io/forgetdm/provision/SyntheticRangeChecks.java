@@ -91,7 +91,7 @@ final class SyntheticRangeChecks {
                                                : "; overflowing values will be clamped.")));
                     }
                 }
-                case "CREDIT_CARD_VISA", "CREDIT_CARD_MC", "CREDIT_CARD_AMEX", "CREDIT_CARD_DISCOVER",
+                case "CREDIT_CARD", "CREDIT_CARD_VISA", "CREDIT_CARD_MC", "CREDIT_CARD_AMEX", "CREDIT_CARD_DISCOVER",
                         "CREDIT_CARD_JCB", "CREDIT_CARD_DINERS", "CREDIT_CARD_UNIONPAY" -> {
                     int digits = Generators.cardLength(gen);
                     BigDecimal smallestValue = BigDecimal.TEN.pow(digits - 1);

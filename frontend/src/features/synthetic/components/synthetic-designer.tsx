@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import {
   Accordion,
@@ -63,6 +63,7 @@ import type {
 } from '../types';
 import { fetchColumns, fetchForeignKeys, schemaOptions, sourceOptions, tableOptions, useSchemas, useTables } from '../hooks';
 import {
+  breakableName,
   applyProfile,
   collectSyntheticPlan,
   dataSourceCandidates,
@@ -1752,19 +1753,17 @@ function GeneratorBrowseModal({
                   }
                 }}
               >
-                <Group justify="space-between" align="flex-start" wrap="nowrap">
-                  <div>
-                    <Text fw={850}>{item.name}</Text>
-                    {item.description ? (
-                      <Text size="xs" c="dimmed" className="syn-generator-description">
-                        {item.description}
-                      </Text>
-                    ) : null}
-                  </div>
-                  <Badge size="xs" variant="light">
+                <div className="syn-generator-card-head">
+                  <Text fw={850} className="syn-generator-name">{breakableName(item.name).map((part, index) => <Fragment key={index}>{index ? <wbr /> : null}{part}</Fragment>)}</Text>
+                  <Badge size="xs" variant="light" className="syn-generator-category" title={item.category}>
                     {item.category}
                   </Badge>
-                </Group>
+                </div>
+                {item.description ? (
+                  <Text size="xs" c="dimmed" className="syn-generator-description" lineClamp={4} title={item.description}>
+                    {breakableName(item.description).map((part, index) => <Fragment key={index}>{index ? <wbr /> : null}{part}</Fragment>)}
+                  </Text>
+                ) : null}
                 <div className="syn-generator-meta">
                   <span>
                     {item.settings?.length

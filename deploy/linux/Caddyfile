@@ -1,0 +1,18 @@
+# Internal CA works offline. Trust its public root certificate on client machines.
+# Public/enterprise certificates require an administrator-reviewed configuration.
+{$SCENARA_HOST} {
+    tls internal
+    encode gzip
+    handle /api/* {
+        reverse_proxy forgetdm:8088
+    }
+    handle {
+        reverse_proxy frontend:3000
+    }
+    header {
+        Strict-Transport-Security "max-age=31536000"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "same-origin"
+        -Server
+    }
+}

@@ -1,0 +1,19 @@
+node_modules
+.next
+.next-*
+next-*-build
+out
+e2e
+test-results
+playwright-report
+*.log
+# No developer environment or credentials belong in a private build context either.
+.env*
+.git
+*.pem
+*.key
+*.pfx
+*.p12
+coverage
+.turbo
+tsconfig.tsbuildinfo

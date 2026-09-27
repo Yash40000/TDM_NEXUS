@@ -25,7 +25,7 @@ import java.util.function.Function;
  *
  * Functions: upper, lower, title, trim, left(n), right(n), substr(start[,length]) with a 1-based start,
  * pad(width[,char]), padright(width[,char]), replace(find,with), digits, letters, first, last, rest,
- * initial, slug, nospace, mask(keep[,char]), default(text), date(pattern), age.
+ * initial, slug, nospace, mask(keep[,char]), default(text), date(pattern), age, cardbrand, sha256.
  * Arguments are numbers or quoted text ('x' or "x"). Evaluation is pure string work: no I/O, no code.
  */
 public final class FieldTemplate {
@@ -46,7 +46,8 @@ public final class FieldTemplate {
             Map.entry("rest", new int[]{0, 0}), Map.entry("initial", new int[]{0, 0}),
             Map.entry("slug", new int[]{0, 0}), Map.entry("nospace", new int[]{0, 0}),
             Map.entry("mask", new int[]{1, 2}), Map.entry("default", new int[]{1, 1}),
-            Map.entry("date", new int[]{1, 1}), Map.entry("age", new int[]{0, 0}));
+            Map.entry("date", new int[]{1, 1}), Map.entry("age", new int[]{0, 0}),
+            Map.entry("cardbrand", new int[]{0, 0}), Map.entry("sha256", new int[]{0, 0}));
 
     private sealed interface Part permits Text, Field { }
     private record Text(String text) implements Part { }
@@ -271,6 +272,8 @@ public final class FieldTemplate {
             case "mask" -> mask(value, Integer.parseInt(a.get(0)), a.size() > 1 && !a.get(1).isEmpty() ? a.get(1).charAt(0) : '*');
             case "date" -> date(value, a.get(0));
             case "age" -> age(value);
+            case "cardbrand" -> cardBrand(value);
+            case "sha256" -> sha256(value);
             default -> value;
         };
     }
@@ -314,6 +317,31 @@ public final class FieldTemplate {
     private static String date(String value, String pattern) {
         LocalDate d = isoDate(value);
         return d == null ? value : d.format(DateTimeFormatter.ofPattern(pattern, Locale.ROOT));
+    }
+
+    /** Lower-case hex SHA-256 of the UTF-8 text (e.g. a password hash column that matches its password). */
+    static String sha256(String value) {
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256").digest(value.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(digest);
+        } catch (java.security.NoSuchAlgorithmException e) { throw new IllegalStateException(e); }
+    }
+
+    /** Card network from the leading digits of a card number: VISA, MASTERCARD, AMEX, DISCOVER, JCB, DINERS, UNIONPAY or empty. */
+    static String cardBrand(String value) {
+        String d = value.replaceAll("\\D", "");
+        if (d.length() < 2) return "";
+        int two = Integer.parseInt(d.substring(0, 2));
+        int four = d.length() >= 4 ? Integer.parseInt(d.substring(0, 4)) : -1;
+        int three = d.length() >= 3 ? Integer.parseInt(d.substring(0, 3)) : -1;
+        if (d.charAt(0) == '4') return "VISA";
+        if ((two >= 51 && two <= 55) || (four >= 2221 && four <= 2720)) return "MASTERCARD";
+        if (two == 34 || two == 37) return "AMEX";
+        if (four == 6011 || two == 65 || (three >= 644 && three <= 649)) return "DISCOVER";
+        if (two == 35) return "JCB";
+        if (two == 36 || two == 38 || two == 39 || (three >= 300 && three <= 305)) return "DINERS";
+        if (two == 62) return "UNIONPAY";
+        return "";
     }
 
     /** Whole years from an ISO date to today (a date of birth becomes an age). */

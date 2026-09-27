@@ -37,6 +37,7 @@ public class VirtOps {
         final String id, kind, label;
         Long owner;
         volatile String status = "RUNNING", message = "Starting…", error;
+        volatile VirtualizationFailure safeFailure;
         volatile Object result;
         final long startedAt = System.currentTimeMillis();
         volatile long finishedAt;
@@ -77,6 +78,7 @@ public class VirtOps {
                     op.message = "Cancelled";
                 } else {
                     op.status = "FAILED";
+                    if (e instanceof VirtualizationFailure failure) op.safeFailure = failure;
                     op.error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                     op.message = "Failed";
                 }
@@ -169,6 +171,11 @@ public class VirtOps {
         m.put("status", op.status);
         m.put("message", op.message);
         if (op.error != null) m.put("error", op.error);
+        if (op.safeFailure != null) {
+            m.put("errorCode", op.safeFailure.code());
+            m.put("errorTable", op.safeFailure.table());
+            m.put("errorColumn", op.safeFailure.column());
+        }
         if (op.result != null) m.put("result", op.result);
         m.put("startedAt", Instant.ofEpochMilli(op.startedAt).toString());
         if (op.finishedAt > 0) m.put("finishedAt", Instant.ofEpochMilli(op.finishedAt).toString());

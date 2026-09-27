@@ -11,7 +11,14 @@ export type DiscoveryFinding = {
   suggestedParam1?: string | null;
   suggestedParam2?: string | null;
   status: string;
+  /** Never returned by the list APIs; read through the audited reveal endpoint. */
   sampleValue?: string | null;
+  /** True when a redacted sample was stored and can be revealed (needs discovery.manage). */
+  sampleAvailable?: boolean;
+  /** TABLE, VIEW, MATERIALIZED_VIEW or SYNONYM. Only TABLE findings become masking rules. */
+  objectType?: string | null;
+  /** Why the scanner flagged the column. */
+  evidence?: string | null;
   contentFormat?: string | null;
   logicalPaths?: string | null;
   structuredReview?: string | null;
@@ -31,6 +38,13 @@ export type DiscoveryTableProgress = {
   currentColumn?: string | null;
   startedAt?: string | null;
   finishedAt?: string | null;
+  skippedColumns?: number;
+};
+
+export type DiscoverySkippedColumn = {
+  tableName: string;
+  columnName: string;
+  reason?: string | null;
 };
 
 export type DiscoveryJob = {
@@ -53,6 +67,10 @@ export type DiscoveryJob = {
   message?: string | null;
   error?: string | null;
   tables?: DiscoveryTableProgress[];
+  includeViews?: boolean;
+  /** Columns that could not be sampled and were checked by name only. */
+  skippedColumnCount?: number;
+  skippedColumns?: DiscoverySkippedColumn[];
 };
 
 export type DiscoveryColumnReviewRow = {
@@ -67,7 +85,11 @@ export type DiscoveryColumnReviewRow = {
   suggestedParam1?: string | null;
   suggestedParam2?: string | null;
   status?: string | null;
+  /** Not returned by the column review API; read through the audited reveal endpoint. */
   sampleValue?: string | null;
+  sampleAvailable?: boolean;
+  objectType?: string | null;
+  evidence?: string | null;
   contentFormat?: string | null;
   logicalPaths?: string | null;
   structuredReview?: string | null;

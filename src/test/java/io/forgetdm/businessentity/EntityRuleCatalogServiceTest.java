@@ -41,7 +41,7 @@ class EntityRuleCatalogServiceTest {
 
     @Test
     void searchSupportsTokensInDescriptionAndNameAndStableOrdering() {
-        var found = service.catalog(" generate ", "LUHN visa", "VARCHAR2(19)", false);
+        var found = service.catalog(" generate ", "LUHN visa trillion", "VARCHAR2(19)", false);
         assertEquals(1, found.total());
         assertEquals("CREDIT_CARD_VISA", found.items().get(0).name());
         assertEquals("COMPATIBLE", found.items().get(0).compatibility());

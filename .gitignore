@@ -84,3 +84,14 @@ docs/enterprise/qib-*
 
 # Local source archives are not the portable source distribution.
 /_backups/
+
+# Scenara docker install (docker-compose.prod.yml)
+.env
+/backups/
+scenara-root-ca.crt
+
+# Isolated environments/tasks UI verification cache.
+/frontend/.next-task-environment-check/
+
+# Private runtime release output (images and archives must not be committed).
+/dist-linux/

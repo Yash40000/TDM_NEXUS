@@ -37,7 +37,6 @@ import java.util.regex.Pattern;
 @Service
 public class DiscoveryService {
     private static final ConcurrentMap<String, ReentrantLock> SCAN_SCOPE_LOCKS = new ConcurrentHashMap<>();
-    private static final int MAX_SAMPLE_CELL_CHARS = 262_144;
     private static final Set<String> HOMOGENEOUS_LEAF_MASKS = Set.of(
             "PHONE", "EMAIL", "SSN", "CREDIT_CARD", "IBAN", "SWIFT_BIC", "BANK_ACCOUNT",
             "ROUTING", "IP_ADDRESS", "MAC_ADDRESS");
@@ -68,6 +67,8 @@ public class DiscoveryService {
         default void columnScanned(String tableName, String columnName, int scannedColumns, int totalColumns) {}
         default void findingDiscovered(String tableName, String columnName, String piiType) {}
         default void tableCompleted(String tableName, int findingsForTable) {}
+        /** The column could not be sampled; it was classified from its name only. */
+        default void columnSkipped(String tableName, String columnName, String reason) {}
     }
 
     private final ClassificationRepository classifications;
@@ -117,10 +118,24 @@ public class DiscoveryService {
     @Transactional
     public List<ClassificationEntity> scan(Long dataSourceId, String schemaName, Set<String> selectedTypes,
                                            Set<String> selectedTables, ScanProgress progress) {
+        return scan(dataSourceId, schemaName, selectedTypes, selectedTables, ScanOptions.DEFAULT, progress);
+    }
+
+    /**
+     * @param options includeViews also scans views, materialized views and synonyms. Their findings are
+     *                reviewable but never become masking rules: a view is masked through its base tables.
+     */
+    @Transactional
+    public List<ClassificationEntity> scan(Long dataSourceId, String schemaName, Set<String> selectedTypes,
+                                           Set<String> selectedTables, ScanOptions options, ScanProgress progress) {
         DataSourceEntity ds = dataSources.getSourceCapable(dataSourceId);
+        ScanOptions scanOptions = options == null ? ScanOptions.DEFAULT : options;
         List<ClassificationEntity> found = new ArrayList<>();
         ScanProgress scanProgress = progress == null ? new ScanProgress() {} : progress;
         String resolvedSchema = null;
+        int skippedColumns = 0;
+        int propagated = 0;
+        Map<DiscoverySampler.Method, Integer> methods = new EnumMap<>(DiscoverySampler.Method.class);
 
         // Effective patterns = built-in, overlaid with the current user's custom patterns (user > group > global),
         // then narrowed to the user's selected PII types if any were chosen on the Scan Source page.
@@ -139,6 +154,8 @@ public class DiscoveryService {
         }
 
         try (Connection c = connections.openPooled(ds)) {
+            SqlDialect dialect = SqlDialect.of(ds);
+            if (dialect == SqlDialect.GENERIC) dialect = SqlDialect.fromConnection(c);
             String schema = DataSourceService.normalizeSchema(c, schemaName);
             resolvedSchema = schema;
             validateRequestedSchemaVisible(c, schemaName, schema);
@@ -167,28 +184,52 @@ public class DiscoveryService {
                 refreshable.put(colKey(e.getTableName(), e.getColumnName()), e);
             }
 
-            List<String> tables = selectScanTables(scannableTables(c, schema), selectedTableKeys, schema);
+            List<ScanObject> objects = scannableObjects(c, schema, scanOptions.includeViews());
+            Map<String, String> objectTypes = new LinkedHashMap<>();
+            objects.forEach(o -> objectTypes.put(o.name(), o.type()));
+            List<String> tables = selectScanTables(new ArrayList<>(objectTypes.keySet()), selectedTableKeys, schema);
             scanProgress.tablesDiscovered(List.copyOf(tables));
+            Map<String, String> columnTypes = new HashMap<>();
+            Map<String, String> columnSamples = new HashMap<>();
+            int sampleRows = props.getDiscovery().getSampleRows();
             int tableIndex = 0;
             for (String table : tables) {
                 tableIndex++;
+                String objectType = objectTypes.getOrDefault(table, ScanObject.TABLE);
                 scanProgress.tableStarted(table, tableIndex, tables.size());
                 Map<String, String> colTypes = new LinkedHashMap<>();
                 try (ResultSet rs = c.getMetaData().getColumns(null, schema, table, "%")) {
                     while (rs.next()) colTypes.put(rs.getString("COLUMN_NAME"), rs.getString("TYPE_NAME"));
                 }
+                Set<String> keyColumns = primaryKeyColumns(c, schema, table, objectType);
+                Long estimatedRows = DiscoverySampler.estimateRows(c, dialect, schema, table);
                 scanProgress.tableColumns(table, colTypes.size());
                 int scannedColumns = 0;
                 int tableFindings = 0;
                 for (Map.Entry<String, String> col : colTypes.entrySet()) {
                     scannedColumns++;
-                    if (locked.contains(colKey(table, col.getKey()))) {
+                    String key = colKey(table, col.getKey());
+                    columnTypes.put(key, col.getValue());
+                    if (locked.contains(key)) {
                         scanProgress.columnScanned(table, col.getKey(), scannedColumns, colTypes.size());
                         continue;   // analyst already decided this column
                     }
-                    Scored scored = classify(c, schema, table, col.getKey(), col.getValue(), nameHints, valueHints);
+                    DiscoverySampler.Sample sampled;
+                    if ("BINARY".equals(typeCategory(col.getValue()))) {
+                        sampled = DiscoverySampler.Sample.failed("binary column; classified by name only");
+                    } else {
+                        sampled = DiscoverySampler.sample(c, dialect, schema, table, col.getKey(), sampleRows, estimatedRows);
+                    }
+                    methods.merge(sampled.method(), 1, Integer::sum);
+                    if (!sampled.readable()) {
+                        skippedColumns++;
+                        scanProgress.columnSkipped(table, col.getKey(), sampled.error());
+                    }
+                    sampled.values().stream().filter(v -> v != null && !v.isBlank()).findFirst()
+                            .ifPresent(v -> columnSamples.put(key, redactSample(truncate(v))));
+                    Scored scored = classify(col.getKey(), col.getValue(), nameHints, valueHints, sampled.values(),
+                            keyColumns.contains(normalizeName(col.getKey())), selected);
                     if (scored != null) {
-                        String key = colKey(table, col.getKey());
                         // Refresh the existing machine suggestion in place so rescans never collide with uq_class.
                         ClassificationEntity e = refreshable.remove(key);
                         if (e == null) e = new ClassificationEntity();
@@ -198,25 +239,29 @@ public class DiscoveryService {
                         e.setTableName(table);
                         e.setColumnName(col.getKey());
                         e.setDataType(col.getValue());
+                        e.setObjectType(objectType);
                         String priorStatus = e.getStatus();
                         String priorStructuredReview = e.getStructuredReview();
-                        boolean structuredFinding = scored.contentFormat != null && !scored.contentFormat.isBlank();
-                        e.setPiiType(structuredFinding ? "STRUCTURED_DATA" : scored.piiType);
-                        e.setConfidence(Math.round(scored.confidence * 100.0) / 100.0);
+                        boolean structuredFinding = scored.contentFormat() != null && !scored.contentFormat().isBlank();
+                        e.setPiiType(structuredFinding ? "STRUCTURED_DATA" : scored.piiType());
+                        e.setConfidence(Math.round(scored.confidence() * 100.0) / 100.0);
                         // Never assign a masker that is incompatible with the column's data type
                         // (e.g. a name/text function on a BIGINT or a DATE column).
                         String fn = structuredFinding ? "FORMAT_PRESERVE"
-                                : typeSafeFunction(suggested.getOrDefault(scored.piiType, "FORMAT_PRESERVE"), col.getValue());
+                                : typeSafeFunction(suggested.getOrDefault(scored.piiType(), "FORMAT_PRESERVE"), col.getValue());
                         e.setSuggestedFunction(fn);
-                        e.setSuggestedParam1(structuredFinding ? null : defaultParam1(fn, scored.piiType));
-                        e.setSuggestedParam2(structuredFinding ? null : defaultParam2(fn, scored.piiType));
-                        e.setSampleValue(scored.sample);
-                        e.setContentFormat(scored.contentFormat);
-                        e.setLogicalPaths(scored.logicalPaths);
-                        e.setPathReviewRequired(scored.pathReviewRequired);
+                        e.setSuggestedParam1(structuredFinding ? null
+                                : scored.maskPattern() != null && "PARTIAL_MASK".equals(fn) ? scored.maskPattern()
+                                : defaultParam1(fn, scored.piiType()));
+                        e.setSuggestedParam2(structuredFinding ? null : defaultParam2(fn, scored.piiType()));
+                        e.setSampleValue(scored.sample());
+                        e.setContentFormat(scored.contentFormat());
+                        e.setLogicalPaths(scored.logicalPaths());
+                        e.setPathReviewRequired(scored.pathReviewRequired());
+                        e.setEvidence(withSamplingNote(scored.evidence(), sampled, objectType));
                         if (structuredFinding) {
                             List<StructuredReviewCodec.Field> fields = structuredReviewFromEvidence(
-                                    scored.logicalPaths, scored.confidence, scored.sample, priorStatus,
+                                    scored.logicalPaths(), scored.confidence(), scored.sample(), priorStatus,
                                     priorStructuredReview, suggested);
                             e.setStructuredReview(StructuredReviewCodec.encode(fields));
                             e.setStatus(aggregateStructuredStatus(fields));
@@ -233,6 +278,10 @@ public class DiscoveryService {
                 }
                 scanProgress.tableCompleted(table, tableFindings);
             }
+            List<String> baseTables = tables.stream()
+                    .filter(t -> ScanObject.TABLE.equals(objectTypes.get(t))).toList();
+            propagated = propagateAlongForeignKeys(c, dataSourceId, schema, baseTables, found, locked, refreshable,
+                    columnTypes, columnSamples, selected, scanProgress);
             // Suggestions still present were in scope but were not rediscovered. Reviewed and
             // out-of-scope classifications were locked above and are never removed here.
             if (!refreshable.isEmpty()) classifications.deleteAll(refreshable.values());
@@ -246,8 +295,146 @@ public class DiscoveryService {
         catch (Exception e) { throw ApiException.bad("Discovery scan failed: " + e.getMessage()); }
 
         audit.log("system", "DISCOVERY_SCAN", "datasource=" + ds.getName() + " schema=" + schemaName
-                + " piiTypes=" + selected + " tables=" + selectedTableKeys + " findings=" + found.size());
+                + " piiTypes=" + selected + " tables=" + selectedTableKeys + " findings=" + found.size()
+                + " includeViews=" + scanOptions.includeViews() + " inheritedViaFk=" + propagated
+                + " columnsNotSampled=" + skippedColumns + " sampling=" + methods);
         return found;
+    }
+
+    /** Scan switches beyond type and table focus. */
+    public record ScanOptions(boolean includeViews) {
+        public static final ScanOptions DEFAULT = new ScanOptions(false);
+    }
+
+    /** A table-like object discovery can read. type is TABLE, VIEW, MATERIALIZED_VIEW or SYNONYM. */
+    record ScanObject(String name, String type) {
+        static final String TABLE = "TABLE";
+    }
+
+    private static String withSamplingNote(String evidence, DiscoverySampler.Sample sampled, String objectType) {
+        List<String> lines = new ArrayList<>();
+        if (evidence != null) lines.add(evidence);
+        switch (sampled.method()) {
+            case RANDOM -> lines.add("random sample of " + sampled.values().size() + " non-null values");
+            case FIRST_ROWS -> lines.add("first " + sampled.values().size() + " non-null rows (no random sampling available)");
+            case NOT_SAMPLED -> lines.add("values not sampled: " + sampled.error());
+        }
+        if (!ScanObject.TABLE.equals(objectType))
+            lines.add(objectType.toLowerCase(Locale.ROOT).replace('_', ' ') + ": mask the base table; no rule is generated for this object");
+        return joinEvidence(lines);
+    }
+
+    private static Set<String> primaryKeyColumns(Connection c, String schema, String table, String objectType) {
+        Set<String> keys = new HashSet<>();
+        if (!ScanObject.TABLE.equals(objectType)) return keys;
+        try (ResultSet rs = c.getMetaData().getPrimaryKeys(null, schema, table)) {
+            while (rs.next()) keys.add(normalizeName(rs.getString("COLUMN_NAME")));
+        } catch (SQLException ignored) {
+            // Without key metadata, numeric value-only detection simply treats every column as a non-key.
+        }
+        return keys;
+    }
+
+    /**
+     * Key columns carry the same values as the column they reference. When one side of a foreign key
+     * is PII and the other has no classification at all, the other side gets a SUGGESTED finding of the
+     * same type and the same masking rule, so referential integrity survives masking. Up to three hops.
+     * A column a reviewer has already decided (any status) is never touched.
+     */
+    private int propagateAlongForeignKeys(Connection c, Long dataSourceId, String schema, List<String> tables,
+                                          List<ClassificationEntity> found, Set<String> locked,
+                                          Map<String, ClassificationEntity> refreshable,
+                                          Map<String, String> columnTypes, Map<String, String> columnSamples,
+                                          Set<String> selectedTypes, ScanProgress progress) {
+        record Link(String table, String column, String otherTable, String otherColumn, String keyName) {}
+        Set<String> inScope = new HashSet<>();
+        tables.forEach(t -> inScope.add(normalizeName(t)));
+        List<Link> links = new ArrayList<>();
+        for (String table : tables) {
+            try (ResultSet rs = c.getMetaData().getImportedKeys(null, schema, table)) {
+                while (rs.next()) {
+                    String pkTable = rs.getString("PKTABLE_NAME"), pkColumn = rs.getString("PKCOLUMN_NAME");
+                    String fkTable = rs.getString("FKTABLE_NAME"), fkColumn = rs.getString("FKCOLUMN_NAME");
+                    String pkSchema = rs.getString("PKTABLE_SCHEM");
+                    if (pkTable == null || fkTable == null || pkColumn == null || fkColumn == null) continue;
+                    if (pkSchema != null && schema != null && !pkSchema.equalsIgnoreCase(schema)) continue;
+                    if (!inScope.contains(normalizeName(pkTable)) || !inScope.contains(normalizeName(fkTable))) continue;
+                    String name = rs.getString("FK_NAME") == null ? "foreign key" : "foreign key " + rs.getString("FK_NAME");
+                    links.add(new Link(fkTable, fkColumn, pkTable, pkColumn, name));
+                    links.add(new Link(pkTable, pkColumn, fkTable, fkColumn, name));
+                }
+            } catch (SQLException ignored) {
+                // Key metadata is optional for discovery; findings stay as scanned.
+            }
+        }
+        if (links.isEmpty()) return 0;
+        Map<String, ClassificationEntity> classified = new HashMap<>();
+        for (ClassificationEntity e : found) classified.put(colKey(e.getTableName(), e.getColumnName()), e);
+        Deque<ClassificationEntity> frontier = new ArrayDeque<>();
+        for (ClassificationEntity e : found) if (propagates(e)) frontier.add(e);
+        Map<ClassificationEntity, Integer> hops = new IdentityHashMap<>();
+        frontier.forEach(e -> hops.put(e, 0));
+        int created = 0;
+        while (!frontier.isEmpty()) {
+            ClassificationEntity source = frontier.poll();
+            int hop = hops.getOrDefault(source, 0);
+            if (hop >= 3) continue;
+            String sourceKey = colKey(source.getTableName(), source.getColumnName());
+            for (Link link : links) {
+                if (!colKey(link.otherTable(), link.otherColumn()).equals(sourceKey)) continue;
+                String key = colKey(link.table(), link.column());
+                if (locked.contains(key) || classified.containsKey(key)) continue;
+                if (!selectedTypes.isEmpty() && !selectedTypes.contains(normalizeType(source.getPiiType()))) continue;
+                String dataType = columnTypes.get(key);
+                ClassificationEntity e = refreshable.remove(key);
+                if (e == null) e = new ClassificationEntity();
+                e.setOrigin(ClassificationEntity.ORIGIN_SCAN);
+                e.setDataSourceId(dataSourceId);
+                e.setSchemaName(schema);
+                e.setTableName(link.table());
+                e.setColumnName(link.column());
+                e.setDataType(dataType);
+                e.setObjectType(ScanObject.TABLE);
+                e.setPiiType(source.getPiiType());
+                e.setConfidence(Math.round(Math.min(0.85, source.getConfidence() * 0.9) * 100.0) / 100.0);
+                // Same function and parameters as the source, so both sides of the key mask identically.
+                String fn = typeSafeFunction(source.getSuggestedFunction(), dataType);
+                boolean same = fn.equals(source.getSuggestedFunction());
+                e.setSuggestedFunction(fn);
+                e.setSuggestedParam1(same ? source.getSuggestedParam1() : defaultParam1(fn, source.getPiiType()));
+                e.setSuggestedParam2(same ? source.getSuggestedParam2() : defaultParam2(fn, source.getPiiType()));
+                e.setSampleValue(columnSamples.get(key));
+                e.setContentFormat(null);
+                e.setLogicalPaths(null);
+                e.setStructuredReview(null);
+                e.setPathReviewRequired(false);
+                e.setStatus("SUGGESTED");
+                e.setEvidence(joinEvidence(List.of(
+                        "inherited via " + link.keyName() + " from " + source.getTableName() + "." + source.getColumnName()
+                                + " (" + source.getPiiType() + ", " + source.getStatus().toLowerCase(Locale.ROOT) + ")",
+                        same ? "same masking rule as the linked column keeps the key consistent"
+                                : "column type needs " + fn + "; the linked column uses " + source.getSuggestedFunction()
+                                  + ", so the policy generator will skip this key pair until both match")));
+                e.setDiscoveredAt(java.time.Instant.now());
+                ClassificationEntity saved = classifications.save(e);
+                found.add(saved);
+                classified.put(key, saved);
+                hops.put(saved, hop + 1);
+                frontier.add(saved);
+                created++;
+                progress.findingDiscovered(link.table(), link.column(), saved.getPiiType());
+            }
+        }
+        return created;
+    }
+
+    private static boolean propagates(ClassificationEntity e) {
+        return !"REJECTED".equals(e.getStatus())
+                && (e.getContentFormat() == null || e.getContentFormat().isBlank())
+                && !PiiPatterns.FREE_TEXT_PII.equals(e.getPiiType())
+                && !"STRUCTURED_DATA".equals(e.getPiiType())
+                && ScanObject.TABLE.equals(e.getObjectType() == null ? ScanObject.TABLE : e.getObjectType())
+                && e.getSuggestedFunction() != null;
     }
 
     /**
@@ -288,11 +475,17 @@ public class DiscoveryService {
     }
 
     public List<String> validateScanScope(Long dataSourceId, String schemaName, Set<String> selectedTables) {
+        return validateScanScope(dataSourceId, schemaName, selectedTables, false);
+    }
+
+    public List<String> validateScanScope(Long dataSourceId, String schemaName, Set<String> selectedTables,
+                                          boolean includeViews) {
         DataSourceEntity ds = dataSources.getSourceCapable(dataSourceId);
         try (Connection c = connections.openPooled(ds)) {
             String schema = DataSourceService.normalizeSchema(c, schemaName);
             validateRequestedSchemaVisible(c, schemaName, schema);
-            return List.copyOf(selectScanTables(scannableTables(c, schema), normalizeNames(selectedTables), schema));
+            List<String> names = scannableObjects(c, schema, includeViews).stream().map(ScanObject::name).toList();
+            return List.copyOf(selectScanTables(names, normalizeNames(selectedTables), schema));
         } catch (ApiException e) {
             throw e;
         } catch (Exception e) {
@@ -300,15 +493,35 @@ public class DiscoveryService {
         }
     }
 
-    private static List<String> scannableTables(Connection c, String schema) throws SQLException {
-        List<String> tables = new ArrayList<>();
-        try (ResultSet rs = c.getMetaData().getTables(null, schema, "%", new String[]{"TABLE"})) {
+    /**
+     * Base tables always; with includeViews also views, materialized views and synonyms/aliases. Types
+     * are read from TABLE_TYPE rather than passed as a filter because drivers name them differently
+     * (H2 "BASE TABLE", Db2 "MATERIALIZED QUERY TABLE", PostgreSQL "MATERIALIZED VIEW").
+     */
+    static List<ScanObject> scannableObjects(Connection c, String schema, boolean includeViews) throws SQLException {
+        List<ScanObject> objects = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        try (ResultSet rs = c.getMetaData().getTables(null, schema, "%", null)) {
             while (rs.next()) {
                 String table = rs.getString("TABLE_NAME");
-                if (!table.toLowerCase(Locale.ROOT).startsWith("flyway_")) tables.add(table);
+                if (table == null || table.toLowerCase(Locale.ROOT).startsWith("flyway_")) continue;
+                String type = objectType(rs.getString("TABLE_TYPE"));
+                if (type == null || (!ScanObject.TABLE.equals(type) && !includeViews)) continue;
+                if (seen.add(table)) objects.add(new ScanObject(table, type));
             }
         }
-        return tables;
+        return objects;
+    }
+
+    static String objectType(String jdbcTableType) {
+        String t = jdbcTableType == null ? "" : jdbcTableType.trim().toUpperCase(Locale.ROOT);
+        return switch (t) {
+            case "TABLE", "BASE TABLE" -> ScanObject.TABLE;
+            case "VIEW" -> "VIEW";
+            case "MATERIALIZED VIEW", "MATERIALIZED QUERY TABLE" -> "MATERIALIZED_VIEW";
+            case "SYNONYM", "ALIAS" -> "SYNONYM";
+            default -> null;   // system tables, temporary tables, sequences, indexes, foreign tables
+        };
     }
 
     /**
@@ -416,21 +629,26 @@ public class DiscoveryService {
         return rows.stream().filter(e -> !e.isManual()).toList();
     }
 
+    /**
+     * @param evidence     why the column was flagged, for the reviewer (name form, value counts, alternatives)
+     * @param maskPattern  for free-text findings, the regex of the fragments to mask (PARTIAL_MASK param1)
+     */
     record Scored(String piiType, double confidence, String sample, String contentFormat,
-                  String logicalPaths, boolean pathReviewRequired) {
-        private Scored(String piiType, double confidence, String sample) {
-            this(piiType, confidence, sample, null, null, false);
+                  String logicalPaths, boolean pathReviewRequired, String evidence, String maskPattern) {
+        Scored(String piiType, double confidence, String sample, String contentFormat,
+               String logicalPaths, boolean pathReviewRequired) {
+            this(piiType, confidence, sample, contentFormat, logicalPaths, pathReviewRequired, null, null);
         }
     }
 
-    private Scored classify(Connection c, String schema, String table, String column, String typeName,
-                            Map<String, Pattern> nameHints, Map<String, Pattern> valueHints) {
-        List<String> samples = sample(c, schema, table, column, props.getDiscovery().getSampleRows());
+    private Scored classify(String column, String typeName, Map<String, Pattern> nameHints,
+                            Map<String, Pattern> valueHints, List<String> samples, boolean keyColumn,
+                            Set<String> allowedTypes) {
         List<StructuredValueInspector.Inspection> inspections = samples.stream()
                 .map(StructuredValueInspector::inspect).toList();
         boolean structured = inspections.stream()
                 .anyMatch(inspection -> inspection.format() != StructuredValueInspector.Format.SCALAR);
-        if (!structured) return classifyLegacy(c, schema, table, column, typeName, nameHints, valueHints, samples);
+        if (!structured) return score(new ColumnInput(column, typeName, nameHints, valueHints, samples, keyColumn, allowedTypes));
 
         String category = typeCategory(typeName);
         boolean valueSignalAllowed = !"NUMERIC".equals(category)
@@ -438,7 +656,7 @@ public class DiscoveryService {
         String physicalSemanticType = structuredPhysicalType(column);
         if (physicalSemanticType == null) {
             for (Map.Entry<String, Pattern> hint : nameHints.entrySet()) {
-                if (hint.getValue().matcher(column).find()) {
+                if (nameMatches(hint.getValue(), column)) {
                     physicalSemanticType = hint.getKey();
                     break;
                 }
@@ -623,12 +841,6 @@ public class DiscoveryService {
         return out.isEmpty() ? null : out.toString();
     }
 
-    private Scored classifyLegacy(Connection c, String schema, String table, String column, String typeName,
-                                  Map<String, Pattern> nameHints, Map<String, Pattern> valueHints,
-                                  List<String> sample) {
-        return scoreLegacy(column, typeName, nameHints, valueHints, sample);
-    }
-
     /** An uploaded file column (CSV header or Excel sheet column) and its sampled text values. */
     public record FileColumnSample(String column, List<String> samples) {}
 
@@ -652,7 +864,8 @@ public class DiscoveryService {
         List<FileColumnSuggestion> out = new ArrayList<>();
         for (FileColumnSample column : columns) {
             Scored scored = scoreLegacy(column.column(), "VARCHAR", nameHints, valueHints, column.samples());
-            if (scored == null) { out.add(null); continue; }
+            // Files have their own free-text rules (FileColumnDiscoveryService.TEXT_RULES) for prose columns.
+            if (scored == null || PiiPatterns.FREE_TEXT_PII.equals(scored.piiType())) { out.add(null); continue; }
             String fn = typeSafeFunction(suggested.getOrDefault(scored.piiType(), "FORMAT_PRESERVE"), "VARCHAR");
             out.add(new FileColumnSuggestion(scored.piiType(), Math.round(scored.confidence() * 100.0) / 100.0, fn,
                     defaultParam1(fn, scored.piiType()), defaultParam2(fn, scored.piiType()), scored.sample()));
@@ -660,110 +873,269 @@ public class DiscoveryService {
         return out;
     }
 
+    /** What the scorer knows about one scalar column. */
+    record ColumnInput(String column, String typeName, Map<String, Pattern> nameHints, Map<String, Pattern> valueHints,
+                       List<String> sample, boolean keyColumn, Set<String> allowedTypes) {}
+
+    /** Value types strong enough to classify a NUMBER/BIGINT column without a name: check digits + issuer rules. */
+    private static final Set<String> NUMERIC_VALUE_ONLY_TYPES = Set.of("CREDIT_CARD", "AADHAAR", "CA_SIN");
+    /** Minimum share of non-empty sampled values that must agree before values count as evidence. */
+    static final double VALUE_THRESHOLD = 0.6;
+
     /** Name signal plus bounded-sample value signal for a scalar column. */
     static Scored scoreLegacy(String column, String typeName, Map<String, Pattern> nameHints,
                               Map<String, Pattern> valueHints, List<String> sample) {
-        String category = typeCategory(typeName);
-        // 1) name signal
-        String best = null; double nameScore = 0;
-        for (Map.Entry<String, Pattern> e : nameHints.entrySet()) {
-            if (e.getValue().matcher(column).find()) { best = e.getKey(); nameScore = 1.0; break; }
+        return score(new ColumnInput(column, typeName, nameHints, valueHints, sample, false, Set.of()));
+    }
+
+    static Scored score(ColumnInput in) {
+        String column = in.column();
+        String category = typeCategory(in.typeName());
+        boolean numeric = "NUMERIC".equals(category);
+        Set<String> allowed = in.allowedTypes() == null ? Set.of() : in.allowedTypes();
+        java.util.function.Predicate<String> typeAllowed = t -> allowed.isEmpty() || allowed.contains(normalizeType(t));
+        List<String> nameForms = io.forgetdm.core.util.ColumnNameExpander.candidates(column);
+        List<String> evidence = new ArrayList<>();
+
+        // 1) Name signal. Every hint is tried against the original and the expanded name; the longest
+        //    match wins (company_name is COMPANY, not FULL_NAME), the rest are kept as alternatives.
+        record NameHit(String type, int length, String form) {}
+        List<NameHit> nameHits = new ArrayList<>();
+        for (Map.Entry<String, Pattern> e : in.nameHints().entrySet()) {
+            if (!typeAllowed.test(e.getKey())) continue;
+            NameHit best = null;
+            for (String form : nameForms) {
+                java.util.regex.Matcher m = e.getValue().matcher(form);
+                while (m.find()) {
+                    int len = m.group().replace("_", "").length();
+                    if (best == null || len > best.length()) best = new NameHit(e.getKey(), len, form);
+                }
+            }
+            if (best != null) nameHits.add(best);
         }
-        // 2) value signal from a bounded sample.
-        //    Skip value matching for NUMERIC/BOOLEAN columns: numbers rendered as strings match too many
-        //    patterns (a 9-digit BIGINT id is not an SSN). For these, PII must be name-indicated, which also
-        //    prevents suggesting a name/format masker for a key/amount column.
+        nameHits.sort(Comparator.comparingInt(NameHit::length).reversed());   // stable: ties keep hint order
+        List<String> nameTypes = nameHits.stream().map(NameHit::type).toList();
+        if (!nameHits.isEmpty()) {
+            NameHit top = nameHits.get(0);
+            evidence.add(top.form().equals(column)
+                    ? "column name matches " + top.type()
+                    : "column name read as " + top.form() + ", matches " + top.type());
+        }
+
+        // 2) Value signal over non-empty values only. Nulls and blanks say nothing about the type.
+        List<String> values = new ArrayList<>();
+        int empty = 0;
+        for (String v : in.sample()) {
+            if (v == null || v.isBlank()) { empty++; continue; }
+            String t = v.trim();
+            if (numeric) t = t.replaceFirst("\\.0+$", "");
+            values.add(t);
+        }
+        boolean binaryOrBool = "BOOLEAN".equals(category) || "BINARY".equals(category);
+        Map<String, Integer> hits = new LinkedHashMap<>();
+        if (!binaryOrBool && !values.isEmpty()) {
+            for (Map.Entry<String, Pattern> e : in.valueHints().entrySet()) {
+                String type = e.getKey();
+                if (!typeAllowed.test(type)) continue;
+                // Numbers rendered as strings fit too many shapes (a 9-digit id is not an SSN). A numeric
+                // column gets value evidence only for check-digit identifiers, or to confirm its name.
+                if (numeric && !NUMERIC_VALUE_ONLY_TYPES.contains(type) && !nameTypes.contains(type)) continue;
+                if (numeric && in.keyColumn() && !nameTypes.contains(type)) continue;
+                int n = 0;
+                for (String v : values) {
+                    if (valueMatches(type, e.getValue(), v, column, in.nameHints().get(type), numeric)) n++;
+                }
+                if (n > 0) hits.put(type, n);
+            }
+        }
+        int denominator = values.size();
         String bestValueType = null; double valueScore = 0;
-        boolean valueSignalAllowed = !"NUMERIC".equals(category) && !"BOOLEAN".equals(category) && !"BINARY".equals(category);
-        if (valueSignalAllowed && !sample.isEmpty()) {
-            Map<String, Integer> hits = new LinkedHashMap<>();
-            for (String v : sample) {
-                if (v == null || v.isBlank()) continue;
-                for (Map.Entry<String, Pattern> e : valueHints.entrySet()) {
-                    if (valueMatches(e.getKey(), e.getValue(), v.trim(), column, nameHints.get(e.getKey())))
-                        hits.merge(e.getKey(), 1, Integer::sum);
-                }
-            }
-            int n = sample.size();
-            // When the values support the type the column name gives, keep it. Another pattern that also
-            // fits the same values is a coincidence of shape, not evidence against the name.
-            Integer nameTypeHits = best == null ? null : hits.get(best);
-            if (nameTypeHits != null && nameTypeHits / (double) n >= 0.6) {
-                bestValueType = best;
-                valueScore = nameTypeHits / (double) n;
+        String nameConfirmed = null; double confirmedScore = 0;
+        for (String nt : nameTypes) {
+            Integer n = hits.get(nt);
+            if (n != null && n / (double) denominator >= VALUE_THRESHOLD) { nameConfirmed = nt; confirmedScore = n / (double) denominator; break; }
+        }
+        for (Map.Entry<String, Integer> h : hits.entrySet()) {
+            double ratio = h.getValue() / (double) denominator;
+            if (ratio >= VALUE_THRESHOLD && ratio > valueScore) { valueScore = ratio; bestValueType = h.getKey(); }
+        }
+
+        // 3) Combine.
+        String piiType; double conf;
+        if (nameConfirmed != null) {
+            piiType = nameConfirmed; conf = 0.6 + 0.4 * confirmedScore;
+            evidence.add(valuesLine(hits.get(nameConfirmed), denominator, empty, nameConfirmed));
+        } else if (bestValueType != null && !nameTypes.isEmpty()) {
+            // The data contradicts the name: trust the data, at lower confidence.
+            piiType = bestValueType; conf = 0.4 * valueScore + 0.3;
+            evidence.add(valuesLine(hits.get(bestValueType), denominator, empty, bestValueType));
+            evidence.add("values contradict the column name (" + nameTypes.get(0) + ")");
+        } else if (bestValueType != null) {
+            piiType = bestValueType; conf = 0.4 * valueScore + 0.35;
+            evidence.add(valuesLine(hits.get(bestValueType), denominator, empty, bestValueType));
+        } else if (!nameTypes.isEmpty()) {
+            piiType = nameTypes.get(0); conf = 0.6;
+            if (denominator == 0) evidence.add(in.sample().isEmpty() ? "no values sampled" : "all sampled values were empty");
+            // Names have no value regex; recognisable person names still confirm a name-type column.
+            PersonNameSignal names = PERSON_NAME_TYPES.contains(piiType) ? personNameSignal(values, category) : null;
+            if (names != null) { conf = 0.6 + 0.3 * names.ratio(); evidence.add(names.line(empty)); }
+        } else {
+            Scored weak = personNameEvidence(values, category, typeAllowed, empty);
+            if (weak == null) weak = freeTextEvidence(values, category, typeAllowed, empty);
+            if (weak == null) return null;
+            return weak;
+        }
+        LinkedHashSet<String> others = new LinkedHashSet<>(nameTypes);
+        hits.forEach((t, n) -> { if (n / (double) denominator >= VALUE_THRESHOLD) others.add(t); });
+        others.remove(piiType);
+        if (!others.isEmpty()) evidence.add("also matched " + String.join(", ", others));
+        String sampleShown = values.isEmpty() ? null : values.get(0);
+        return new Scored(piiType, Math.min(conf, 0.99), redactSample(truncate(sampleShown)), null, null, false,
+                joinEvidence(evidence), null);
+    }
+
+    private static String valuesLine(Integer hits, int denominator, int empty, String type) {
+        return (hits == null ? 0 : hits) + " of " + denominator + " non-empty sampled values match " + type
+                + (empty > 0 ? " (" + empty + " empty ignored)" : "");
+    }
+
+    static String joinEvidence(List<String> lines) {
+        String joined = String.join("; ", lines);
+        return joined.isEmpty() ? null : joined.length() <= 1_900 ? joined : joined.substring(0, 1_900);
+    }
+
+    private static final Set<String> PERSON_NAME_TYPES = Set.of("FIRST_NAME", "LAST_NAME", "FULL_NAME");
+
+    /** How many sampled values are recognisable person names, and which name type they look like. */
+    record PersonNameSignal(String type, int hits, int total) {
+        double ratio() { return total == 0 ? 0 : hits / (double) total; }
+        String line(int empty) {
+            return hits + " of " + total + " non-empty sampled values are common person names"
+                    + (empty > 0 ? " (" + empty + " empty ignored)" : "");
+        }
+    }
+
+    /**
+     * Person names have no fixed format. Values must all look like names, and at least a third must be
+     * common given names or surnames; codes, cities and product names rarely pass both.
+     */
+    static PersonNameSignal personNameSignal(List<String> values, String category) {
+        if (!"TEXT".equals(category) || values.size() < 3) return null;
+        int shaped = 0, multiWord = 0, given = 0, family = 0, both = 0;
+        for (String v : values) {
+            if (!io.forgetdm.core.util.PersonNames.looksLikeNameShape(v)) continue;
+            shaped++;
+            List<String> words = io.forgetdm.core.util.PersonNames.nameWords(v);
+            if (words.isEmpty()) continue;
+            if (words.size() >= 2) {
+                multiWord++;
+                if (io.forgetdm.core.util.PersonNames.isGiven(words.get(0))
+                        || io.forgetdm.core.util.PersonNames.isFamily(words.get(words.size() - 1))) both++;
             } else {
-                for (Map.Entry<String, Integer> h : hits.entrySet()) {
-                    double ratio = h.getValue() / (double) n;
-                    if (ratio >= 0.6 && ratio > valueScore) { valueScore = ratio; bestValueType = h.getKey(); }
-                }
+                if (io.forgetdm.core.util.PersonNames.isGiven(words.get(0))) given++;
+                if (io.forgetdm.core.util.PersonNames.isFamily(words.get(0))) family++;
             }
         }
-        // 3) combine — value evidence can confirm or override a name hint
-        String piiType; double conf;
-        if (best != null && best.equals(bestValueType)) { piiType = best; conf = 0.6 + 0.4 * valueScore; }
-        else if (best != null && bestValueType == null)  { piiType = best; conf = 0.6; }
-        else if (best == null && bestValueType != null)  { piiType = bestValueType; conf = 0.4 * valueScore + 0.35; }
-        else if (best != null)                           { piiType = bestValueType; conf = 0.4 * valueScore + 0.3; } // disagree: trust data
-        else return null;
-        String sampleShown = sample.stream().filter(Objects::nonNull).findFirst().orElse(null);
-        return new Scored(piiType, Math.min(conf, 0.99), redactSample(truncate(sampleShown)));
+        int n = values.size();
+        if (shaped < n * 0.9) return null;
+        String type; int hits;
+        if (multiWord >= n * 0.6) { type = "FULL_NAME"; hits = both; }
+        else if (given >= family) { type = "FIRST_NAME"; hits = given; }
+        else { type = "LAST_NAME"; hits = family; }
+        return hits < Math.max(2, n / 3.0) ? null : new PersonNameSignal(type, hits, n);
+    }
+
+    /** Value-only person names. Only used when the column name matched nothing, so CITY or PRODUCT keeps its type. */
+    private static Scored personNameEvidence(List<String> values, String category,
+                                             java.util.function.Predicate<String> typeAllowed, int empty) {
+        PersonNameSignal signal = personNameSignal(values, category);
+        if (signal == null || !typeAllowed.test(signal.type())) return null;
+        String evidence = joinEvidence(List.of(signal.line(empty), "no column-name match; confirm before approving"));
+        return new Scored(signal.type(), Math.min(0.65, 0.35 + 0.3 * signal.ratio()), redactSample(truncate(values.get(0))),
+                null, null, false, evidence, null);
+    }
+
+    /** Identifiers embedded in prose (notes, comments). Suggests masking only the fragments. */
+    private static Scored freeTextEvidence(List<String> values, String category,
+                                           java.util.function.Predicate<String> typeAllowed, int empty) {
+        if (!"TEXT".equals(category) || values.isEmpty() || !FreeTextPiiScanner.looksLikeProse(values)) return null;
+        boolean anyAllowed = typeAllowed.test(PiiPatterns.FREE_TEXT_PII);
+        Set<String> detectors = new LinkedHashSet<>();
+        for (FreeTextPiiScanner.Detector d : FreeTextPiiScanner.DETECTORS) {
+            if (anyAllowed || typeAllowed.test(d.type())) detectors.add(d.type());
+        }
+        if (detectors.isEmpty()) return null;
+        FreeTextPiiScanner.Result r = FreeTextPiiScanner.scan(values, detectors);
+        if (!r.found()) return null;
+        double ratio = r.rowsWithAny() / (double) values.size();
+        List<String> parts = new ArrayList<>();
+        r.rowsByType().forEach((t, n) -> parts.add(t + " in " + n + " row" + (n == 1 ? "" : "s")));
+        String evidence = joinEvidence(List.of(
+                "identifiers inside text: " + String.join(", ", parts) + " of " + values.size() + " non-empty sampled values"
+                        + (empty > 0 ? " (" + empty + " empty ignored)" : ""),
+                "found " + String.join(", ", r.rowsByType().keySet())));
+        return new Scored(PiiPatterns.FREE_TEXT_PII, Math.min(0.85, 0.5 + 0.35 * ratio),
+                redactSample(r.fragment()), null, null, false, evidence, r.maskRegex());
     }
 
     /** Strong validators replace permissive regexes for identifiers with real check-digit contracts. */
     static boolean valueMatches(String piiType, Pattern configuredPattern, String value) {
-        return valueMatches(piiType, configuredPattern, value, null, null);
+        return valueMatches(piiType, configuredPattern, value, null, null, false);
     }
 
     static boolean valueMatches(String piiType, Pattern configuredPattern, String value,
                                 String columnName, Pattern configuredNamePattern) {
-        if ("CREDIT_CARD".equals(normalizeType(piiType))) return PiiPatterns.looksLikeCard(value);
-        if ("IBAN".equals(normalizeType(piiType))) return PiiPatterns.looksLikeIban(value);
-        if ("PHONE".equals(normalizeType(piiType))) {
+        return valueMatches(piiType, configuredPattern, value, columnName, configuredNamePattern, false);
+    }
+
+    static boolean valueMatches(String piiType, Pattern configuredPattern, String value,
+                                String columnName, Pattern configuredNamePattern, boolean numericColumn) {
+        String type = normalizeType(piiType);
+        if ("CREDIT_CARD".equals(type))
+            return numericColumn ? PiiPatterns.looksLikeIssuedCard(value) : PiiPatterns.looksLikeCard(value);
+        if ("IBAN".equals(type)) return PiiPatterns.looksLikeIban(value);
+        if ("AADHAAR".equals(type)) return PiiPatterns.looksLikeAadhaar(value);
+        if ("CA_SIN".equals(type)) return PiiPatterns.looksLikeSin(value);
+        if ("PHONE".equals(type)) {
             Pattern namePattern = configuredNamePattern == null ? PiiPatterns.NAME_HINTS.get("PHONE") : configuredNamePattern;
-            boolean phoneNamed = columnName != null && namePattern != null && namePattern.matcher(columnName).find();
-            return PiiPatterns.looksLikePhone(configuredPattern, value, phoneNamed);
+            return PiiPatterns.looksLikePhone(configuredPattern, value, nameMatches(namePattern, columnName));
         }
         // A date-shaped value cannot distinguish a DOB from an effective, expiration, posting, or audit date.
         // Require the effective (built-in or custom) DOB name pattern as semantic evidence.
-        if ("DOB".equals(normalizeType(piiType))) {
+        if ("DOB".equals(type)) {
             Pattern namePattern = configuredNamePattern == null ? PiiPatterns.NAME_HINTS.get("DOB") : configuredNamePattern;
-            if (columnName == null || namePattern == null || !namePattern.matcher(columnName).find()) return false;
+            if (!nameMatches(namePattern, columnName)) return false;
+        }
+        if ("SSN".equals(type)) {
+            // Digits-only shapes must also pass the SSN structure rules. Bare nine digits (or seven to nine
+            // in a numeric column that dropped leading zeros) count only when the column is named as an SSN.
+            Pattern namePattern = configuredNamePattern == null ? PiiPatterns.NAME_HINTS.get("SSN") : configuredNamePattern;
+            boolean named = nameMatches(namePattern, columnName);
+            if (value.matches("[\\d -]+")) {
+                boolean shape = configuredPattern != null && configuredPattern.matcher(value).matches();
+                if (shape) return PiiPatterns.ssnValid(value, false);
+                return named && PiiPatterns.ssnValid(value, numericColumn);
+            }
         }
         return configuredPattern != null && configuredPattern.matcher(value).matches();
     }
 
-    private List<String> sample(Connection c, String schema, String table, String column, int rows) {
-        List<String> out = new ArrayList<>();
-        try (Statement st = c.createStatement()) {
-            st.setMaxRows(rows);
-            try (ResultSet rs = st.executeQuery("SELECT " + quote(column) + " FROM " + q(schema, table))) {
-                while (rs.next()) out.add(readCellBounded(rs));
-            }
-        } catch (Exception ignored) { /* non-text or unreadable columns are simply skipped */ }
-        return out;
+    private static boolean nameMatches(Pattern namePattern, String columnName) {
+        if (columnName == null || namePattern == null) return false;
+        for (String form : io.forgetdm.core.util.ColumnNameExpander.candidates(columnName)) {
+            if (namePattern.matcher(form).find()) return true;
+        }
+        return false;
     }
 
-    private static String readCellBounded(ResultSet rs) throws SQLException {
-        Reader reader = null;
-        try {
-            reader = rs.getCharacterStream(1);
-            if (reader == null) return null;
-            StringBuilder out = new StringBuilder(Math.min(4_096, MAX_SAMPLE_CELL_CHARS));
-            char[] buffer = new char[4_096];
-            int read;
-            while (out.length() < MAX_SAMPLE_CELL_CHARS
-                    && (read = reader.read(buffer, 0,
-                    Math.min(buffer.length, MAX_SAMPLE_CELL_CHARS - out.length()))) >= 0) {
-                out.append(buffer, 0, read);
-            }
-            return out.toString();
-        } catch (java.io.IOException | SQLException streamFailure) {
-            String value = rs.getString(1);
-            return value == null || value.length() <= MAX_SAMPLE_CELL_CHARS
-                    ? value : value.substring(0, MAX_SAMPLE_CELL_CHARS);
-        } finally {
-            if (reader != null) try { reader.close(); } catch (Exception ignored) { }
-        }
+    private DiscoverySampler.Sample sampleColumn(Connection c, SqlDialect dialect, String schema, String table,
+                                                 String column, int rows, Long estimatedRows) {
+        return DiscoverySampler.sample(c, dialect, schema, table, column, rows, estimatedRows);
+    }
+
+    /** Non-null values for display paths (column review, manual marks); unreadable columns give an empty list. */
+    private List<String> sample(Connection c, String schema, String table, String column, int rows) {
+        return sampleColumn(c, SqlDialect.fromConnection(c), schema, table, column, rows, null).values();
     }
 
     @Transactional
@@ -893,10 +1265,18 @@ public class DiscoveryService {
         List<ClassificationEntity> candidates = schema == null
                 ? classifications.findByDataSourceId(dataSourceId)
                 : classifications.findByDataSourceIdAndSchemaName(dataSourceId, schema);
-        List<ClassificationEntity> approved = upgradeStructuredRows(candidates).stream()
+        List<ClassificationEntity> allApproved = upgradeStructuredRows(candidates).stream()
                 .filter(DiscoveryService::isPolicyApproved)
                 .toList();
-        if (approved.isEmpty()) throw ApiException.bad("No APPROVED classifications for data source " + dataSourceId);
+        if (allApproved.isEmpty()) throw ApiException.bad("No APPROVED classifications for data source " + dataSourceId);
+        // Views, materialized views and synonyms are not written by masking jobs; their base tables are.
+        List<ClassificationEntity> approved = allApproved.stream().filter(ClassificationEntity::isBaseTable).toList();
+        if (approved.size() < allApproved.size()) {
+            audit.log("system", "POLICY_VIEW_RULE_SKIPPED", cleanPolicyName + " skipped "
+                    + (allApproved.size() - approved.size()) + " approved finding(s) on views or synonyms");
+        }
+        if (approved.isEmpty()) throw ApiException.bad("The APPROVED classifications for data source " + dataSourceId
+                + " are all on views or synonyms. Approve the matching base-table columns to generate a policy.");
         Set<String> unsafeRiKeys = incompatibleRiMaskKeys(ds, schema, approved);
         Map<String, String> effectiveSuggested = new LinkedHashMap<>(PiiPatterns.SUGGESTED);
         PiiPatternService.Effective custom = customPatterns.resolveEffective();
@@ -1273,8 +1653,8 @@ public class DiscoveryService {
                     row.put("columnName", column);
                     row.put("dataType", rs.getString("TYPE_NAME"));
                     row.put("nullable", rs.getInt("NULLABLE") == DatabaseMetaData.columnNullable);
-                    row.put("sampleValue", redactSample(sample(c, schema, table, column, 1).stream()
-                            .filter(Objects::nonNull).findFirst().orElse(null)));
+                    // Sample values are fetched on request through revealColumnSample, which is audited.
+                    row.put("sampleAvailable", true);
                     row.put("typeCategory", typeCategory(rs.getString("TYPE_NAME")));
                     if (cl == null) {
                         row.put("status", "NOT_PII");
@@ -1291,6 +1671,8 @@ public class DiscoveryService {
                         row.put("logicalPaths", cl.getLogicalPaths());
                         row.put("pathReviewRequired", cl.isPathReviewRequired());
                         row.put("origin", cl.getOrigin());
+                        row.put("objectType", cl.getObjectType());
+                        row.put("evidence", cl.getEvidence());
                     }
                     out.add(row);
                 }
@@ -1299,6 +1681,50 @@ public class DiscoveryService {
             return out;
         } catch (ApiException e) { throw e; }
         catch (Exception e) { throw ApiException.bad("Column review failed: " + e.getMessage()); }
+    }
+
+    /** The stored (already redacted) sample of one finding, and of each structured field. Audited. */
+    public Map<String, Object> revealSample(Long id) {
+        ClassificationEntity e = classifications.findById(id)
+                .orElseThrow(() -> ApiException.notFound("Classification " + id + " not found"));
+        dataSources.get(e.getDataSourceId());
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("id", e.getId());
+        out.put("sampleValue", e.getSampleValue());
+        Map<String, String> fields = new LinkedHashMap<>();
+        for (StructuredReviewCodec.Field f : StructuredReviewCodec.decode(e.getStructuredReview()))
+            if (f.sampleValue() != null) fields.put(f.selector(), f.sampleValue());
+        out.put("fieldSamples", fields);
+        audit.log(currentUser(), "DISCOVERY_SAMPLE_REVEALED", "datasource=" + e.getDataSourceId() + " "
+                + auditSchema(e.getSchemaName()) + "." + e.getTableName() + "." + e.getColumnName());
+        return out;
+    }
+
+    /** One redacted live value of a column for the column review screen. Audited. */
+    public Map<String, Object> revealColumnSample(Long dataSourceId, String schemaName, String table, String column) {
+        DataSourceEntity ds = dataSources.get(dataSourceId);
+        requireText(table, "table");
+        requireText(column, "column");
+        try (Connection c = connections.openPooled(ds)) {
+            String schema = DataSourceService.normalizeSchema(c, schemaName);
+            Map<String, String> meta = findColumn(c, schema, table, column);
+            String value = null;
+            if (!"BINARY".equals(typeCategory(meta.get("type")))) {
+                value = sample(c, schema, table, meta.get("column"), 1).stream()
+                        .filter(Objects::nonNull).findFirst().orElse(null);
+            }
+            audit.log(currentUser(), "DISCOVERY_SAMPLE_REVEALED", "datasource=" + dataSourceId + " "
+                    + auditSchema(schema) + "." + table + "." + meta.get("column") + " (live)");
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("columnName", meta.get("column"));
+            out.put("sampleValue", redactSample(truncate(value)));
+            return out;
+        } catch (ApiException e) { throw e; }
+        catch (Exception e) { throw ApiException.bad("Sample read failed: " + e.getMessage()); }
+    }
+
+    private static String currentUser() {
+        return io.forgetdm.security.AccessContext.current().map(io.forgetdm.security.AccessPrincipal::username).orElse("system");
     }
 
     @Transactional
@@ -1666,7 +2092,13 @@ public class DiscoveryService {
         if ("SWIFT_BIC".equals(fn)) return "PRESERVE_COUNTRY";
         if ("BANK_ACCOUNT".equals(fn)) return "KEEP_LAST4";
         if ("ABA_ROUTING".equals(fn)) return "PRESERVE_FED_DISTRICT";
-        if ("NATIONAL_ID".equals(fn)) return "GENERIC";
+        if ("NATIONAL_ID".equals(fn)) return switch (String.valueOf(pii)) {
+            case "SSN" -> "US";
+            case "UK_NINO" -> "UK";
+            case "CA_SIN" -> "CA";
+            default -> "GENERIC";
+        };
+        if ("PARTIAL_MASK".equals(fn) && PiiPatterns.FREE_TEXT_PII.equals(pii)) return FreeTextPiiScanner.ALL_TYPES_MASK_REGEX;
         if ("DATE_SHIFT".equals(fn) && "CARD_EXPIRY".equals(pii)) return "0:365";
         if ("IP_ADDRESS".equals(fn)) return "SAFE_TEST_RANGE";
         if ("MAC_ADDRESS".equals(fn)) return "LOCAL_ADMIN";
@@ -1697,6 +2129,7 @@ public class DiscoveryService {
         if ("IBAN".equals(fn)) return "PRESERVE_FORMAT";
         if ("NATIONAL_ID".equals(fn)) return "PRESERVE_FORMAT";
         if ("TOKENIZE".equals(fn)) return "24";
+        if ("PARTIAL_MASK".equals(fn) && PiiPatterns.FREE_TEXT_PII.equals(pii)) return "CHARACTER_MAP";
         if ("NUMERIC_NOISE".equals(fn) && "AGE".equals(pii)) return "0:120";
         if ("SECURE_LOOKUP".equals(fn)) return "UPPER";
         return null;

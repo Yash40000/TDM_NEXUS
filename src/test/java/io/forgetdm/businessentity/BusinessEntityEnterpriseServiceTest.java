@@ -469,6 +469,95 @@ class BusinessEntityEnterpriseServiceTest {
     }
 
     @Test
+    void taskInstantiationCompilesFreshPlanAndPreservesLegacyTemplateMapping() throws Exception {
+        var route=new BusinessEntityEnterpriseService.ApplicationTargetRequest(201L,"Core Banking",102L,"uat",301L,"INSERT","NONE",250,true);
+        var template=asUser("maker1",()->service.createExecutionPlan(1L,new BusinessEntityEnterpriseService.ExecutionPlanRequest("Repeat delivery","SUBSET_MASK","PROD","QA","TEMPLATE",null,null,null,List.of(route),100)));
+        Long id=((Number)template.get("id")).longValue();
+        var first=asUser("maker1",()->service.instantiateTaskTemplate(id,null,4,"first"));
+        var second=asUser("maker1",()->service.instantiateTaskTemplate(id,null,2,"second"));
+        assertNotEquals(first.get("id"),second.get("id"));assertEquals("PLAN_ONLY",first.get("mode"));assertEquals("READY_FOR_APPROVAL",first.get("status"));assertNull(first.get("approvedRequestId"));
+        var mapper=new ObjectMapper();var frozen=mapper.readTree(first.get("planJson").toString());assertEquals(4,frozen.path("maxRows").asInt());assertEquals("uat",frozen.path("applicationSlices").get(0).path("targetSchema").asText());
+        var old=(com.fasterxml.jackson.databind.node.ObjectNode)mapper.readTree(template.get("planJson").toString());old.remove("templateRequest");
+        jdbc.update("UPDATE be_entity_execution_plans SET plan_json=? WHERE id=?",old.toString(),id);
+        var legacy=asUser("maker1",()->service.instantiateTaskTemplate(id,null,3,"legacy"));
+        assertEquals(102L,mapper.readTree(legacy.get("planJson").toString()).path("applicationSlices").get(0).path("targetDataSourceId").asLong());
+        old.put("architectureVersionNo",999);jdbc.update("UPDATE be_entity_execution_plans SET plan_json=? WHERE id=?",old.toString(),id);
+        assertThrows(ApiException.class,()->asUser("maker1",()->service.instantiateTaskTemplate(id,null,1,"changed")));
+        verifyNoInteractions(provisioning,synthetic);
+    }
+
+    @Test
+    void omittedDriverLimitSurvivesPlanningAndLaunchWithEnvironmentIntegration() throws Exception {
+        var environment = mock(io.forgetdm.environment.EnvironmentService.class);
+        service.setEnvironments(environment);
+        approveRun();
+        ProvisionJobEntity submitted = new ProvisionJobEntity();
+        ReflectionTestUtils.setField(submitted, "id", 701L);
+        submitted.setStatus("PENDING");
+        submitted.setApprovalStatus("NOT_REQUIRED");
+        when(provisioning.submit(any(ProvisionJobEntity.class))).thenReturn(submitted);
+
+        var plan = service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest("All matching customers", "SUBSET_MASK",
+                        "PROD", "UAT", "APPROVED_RUN_READY", null, null, null, List.of(), null));
+        var frozen = new ObjectMapper().readTree(plan.get("planJson").toString());
+        assertTrue(frozen.has("maxRows"));
+        assertTrue(frozen.get("maxRows").isNull());
+        service.launchExecutionPlan(((Number) plan.get("id")).longValue(),
+                new BusinessEntityEnterpriseService.LaunchRequest(102L, "uat", null, "seed1",
+                        "INSERT", "NONE", null, null, 99L, "SINGLE", null, "status = 'ACTIVE'"));
+        verify(environment, times(2)).guardTargets(isNull(),
+                eq(io.forgetdm.environment.EnvironmentService.Action.LOAD), eq(0L), isNull(), anyList());
+        var job = org.mockito.ArgumentCaptor.forClass(ProvisionJobEntity.class);
+        verify(provisioning).submit(job.capture());
+        var spec = new ObjectMapper().readTree(job.getValue().getSpecJson());
+        assertEquals(0, spec.path("maxDriverRows").asInt(-1));
+        assertTrue(job.getValue().getSpecJson().contains("status = 'ACTIVE'"));
+    }
+
+    @Test
+    void savedTemplateKeepsAnOmittedLimit() throws Exception {
+        var plan = service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest("No cap template", "SUBSET_MASK",
+                        "PROD", "UAT", "TEMPLATE", null, null, null, List.of(), null));
+        assertTrue(new ObjectMapper().readTree(plan.get("planJson").toString()).get("maxRows").isNull());
+    }
+
+    @Test
+    void managedEnvironmentDoesNotAllowAnUnboundedQuotaBypass() {
+        var environment = mock(io.forgetdm.environment.EnvironmentService.class);
+        service.setEnvironments(environment);
+        ApiException error = assertThrows(ApiException.class, () -> service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest("Managed no cap", "SUBSET_MASK",
+                        "PROD", "UAT", "PLAN_ONLY", null, null, null, List.of(), null, null, null, 9L)));
+        assertTrue(error.getMessage().contains("per-task quota"));
+        verifyNoInteractions(environment, provisioning);
+    }
+
+    @Test
+    void zeroAndNegativeLimitsAreNotTreatedAsOmitted() {
+        for (int count : List.of(0, -1)) {
+            assertThrows(ApiException.class, () -> service.createExecutionPlan(1L,
+                    new BusinessEntityEnterpriseService.ExecutionPlanRequest("Invalid cap", "SUBSET_MASK",
+                            "PROD", "UAT", "PLAN_ONLY", null, null, null, List.of(), count)));
+        }
+    }
+
+    @Test
+    void publishedArchitectureNoLimitIsFrozenAgainstLaunchOverrides() {
+        var frozen = Map.<String, Object>of("planJson", "{\"architectureConfigured\":true,\"maxRows\":null}");
+        var request = new BusinessEntityEnterpriseService.LaunchRequest(102L, "uat", null, null,
+                "INSERT", "NONE", 10, null, null, "SINGLE", null, null);
+        ApiException error = assertThrows(ApiException.class,
+                () -> ReflectionTestUtils.invokeMethod(service, "effectiveLaunchRequest", frozen, request));
+        assertTrue(error.getMessage().contains("frozen"));
+        BusinessEntityEnterpriseService.LaunchRequest unchanged = ReflectionTestUtils.invokeMethod(
+                service, "effectiveLaunchRequest", frozen, (Object) null);
+        assertNotNull(unchanged);
+        assertNull(unchanged.maxRows());
+    }
+
+    @Test
     void approvedSubsetPlanSubmitsProvisioningJobAndRecordsRun() {
         approveRun();
         ProvisionJobEntity submitted = new ProvisionJobEntity();
@@ -695,6 +784,50 @@ class BusinessEntityEnterpriseServiceTest {
         assertEquals("APPROVED", jdbc.queryForObject(
                 "SELECT status FROM be_entity_execution_plans WHERE id = ?", String.class, plan.get("id")));
         verifyNoInteractions(synthetic);
+    }
+
+    @Test
+    void copyPreflightNamesRowDerivedGeneratorsInsteadOfWritingNulls() throws Exception {
+        approveRun();
+        entity.setStatus("PUBLISHED");
+        entity.setCurrentVersionNo(9);
+        entity.setPublishedVersionNo(9);
+        entity.setArchitecturePlanMode("MASK");
+        entity.setArchitectureJson("""
+                {
+                  "planMode":"MASK",
+                  "applications":[{"id":"app-core","tables":["customers"]}],
+                  "relationships":[],
+                  "tablePlans":[],
+                  "fieldRules":[
+                    {"sliceId":"app-core","table":"customers","column":"email_address",
+                     "dataType":"VARCHAR(320)","executionAction":"GENERATE","generator":"TEMPLATE",
+                     "generatorParam1":"${first_name | lower}@${domain}"},
+                    {"sliceId":"app-core","table":"customers","column":"card_no",
+                     "dataType":"VARCHAR(19)","executionAction":"GENERATE","generator":"CREDIT_CARD"}
+                  ]
+                }
+                """);
+
+        Map<String, Object> plan = service.createExecutionPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest("Copy with template", "SUBSET_MASK", "PROD", "UAT",
+                        "APPROVED_RUN_READY", null, null, null));
+
+        JsonNode validation = new ObjectMapper().findAndRegisterModules()
+                .readTree(String.valueOf(plan.get("validationJson")));
+        JsonNode modeCheck = null;
+        for (JsonNode check : validation.path("preflightChecks")) {
+            if ("FIELD_ACTION_MODE".equals(check.path("name").asText())) modeCheck = check;
+        }
+        assertNotNull(modeCheck);
+        assertEquals("FAILED", modeCheck.path("status").asText());
+        String message = modeCheck.path("message").asText();
+        assertTrue(message.contains("customers.email_address"), message);
+        assertFalse(message.contains("card_no"), message);
+        assertThrows(ApiException.class, () -> service.launchExecutionPlan(((Number) plan.get("id")).longValue(),
+                new BusinessEntityEnterpriseService.LaunchRequest(102L, "uat", null, "seed1",
+                        "REPLACE", "DELETE", 100, null, 99L, "SINGLE", null, null)));
+        verifyNoInteractions(provisioning);
     }
 
     @Test
@@ -1266,7 +1399,7 @@ class BusinessEntityEnterpriseServiceTest {
 
         Map<String, Object> plan = service.createExecutionPlan(1L,
                 new BusinessEntityEnterpriseService.ExecutionPlanRequest("Linked release",
-                        "SUBSET_MASK", "PROD", "UAT", "APPROVED_RUN_READY", null, null, null));
+                        "SUBSET_MASK", "PROD", "UAT", "APPROVED_RUN_READY", null, null, null, List.of(), 2));
         assertTrue(String.valueOf(plan.get("validationJson")).contains("CROSS_APPLICATION_KEYS"));
         Map<String, Object> launch = service.launchExecutionPlan(((Number) plan.get("id")).longValue(),
                 new BusinessEntityEnterpriseService.LaunchRequest(null, null, null, "seed1",
@@ -1279,6 +1412,7 @@ class BusinessEntityEnterpriseServiceTest {
         String cardsSpec = captor.getAllValues().get(1).getSpecJson();
         assertTrue(coreSpec.contains("\"coordinatedKeyManifest\""));
         assertTrue(coreSpec.contains("\"role\":\"ROOT\""));
+        assertTrue(coreSpec.contains("\"maxDriverRows\":2"));
         assertTrue(cardsSpec.contains("\"role\":\"LINKED\""));
         assertTrue(cardsSpec.contains("\"maxDriverRows\":0"));
         assertTrue(coreSpec.contains("customers.customer_id"));
@@ -1298,7 +1432,7 @@ class BusinessEntityEnterpriseServiceTest {
                 new BusinessEntityEnterpriseService.LaunchRequest(null, null, null, "seed1",
                         "REPLACE", "DELETE", 2, null, 99L, "SINGLE", null, null)));
 
-        assertTrue(refused.getMessage().contains("no enabled relationship"));
+        assertTrue(refused.getMessage().contains("no enabled cross-application relationship"), refused.getMessage());
         verify(provisioning, never()).submit(any());
     }
 

@@ -20,6 +20,9 @@ public final class PiiPatterns {
 
     private PiiPatterns() {}
 
+    /** A text column (notes, comments, descriptions) with identifiers inside the text. */
+    public static final String FREE_TEXT_PII = "FREE_TEXT_PII";
+
     /** piiType -> column-name regex */
     public static final Map<String, Pattern> NAME_HINTS = new LinkedHashMap<>();
     /** piiType -> value regex */
@@ -29,69 +32,75 @@ public final class PiiPatterns {
 
     static {
         name("EMAIL", "(^|_)(e?mail)(_|$)|email_address");
-        name("SSN", "(^|_)(ssn|social_sec|social_security)(_|$)?");
-        name("CREDIT_CARD", "(card_num|card_no|cc_num|ccn|credit_card|pan)(_|$)?");
-        name("FIRST_NAME", "(^|_)(first_?name|fname|given_?name)(_|$)?");
-        name("LAST_NAME", "(^|_)(last_?name|lname|sur_?name|family_?name)(_|$)?");
+        name("SSN", "(^|_)(ssn|social_sec|social_security)(_|$)");
+        name("CREDIT_CARD", "(^|_)(card_?num(ber)?|card_?no|cc_?num(ber)?|ccn|credit_?card(_?(num|number|no))?|pan)(_|$)");
+        name("FIRST_NAME", "(^|_)(first_?name|fname|given_?name)(_|$)");
+        name("LAST_NAME", "(^|_)(last_?name|lname|sur_?name|family_?name)(_|$)");
         name("FULL_NAME", "(^|_)(full_?name|customer_?name|name)($)");
-        name("DOB", "(^|_)(dob|birth_?date|date_of_birth|birthdate)(_|$)?");
-        name("PHONE", "(^|_)(phone|mobile|cell|contact_no|telephone)(_|$)?");
-        name("FULL_ADDRESS", "(^|_)(full_?address|mailing_?address|billing_?address|shipping_?address|address_full)(_|$)?|^(address|addr)$");
+        name("DOB", "(^|_)(dob|birth_?date|date_of_birth|birthdate)(_|$)");
+        name("PHONE", "(^|_)(phone|mobile|cell|contact_no|telephone)(_|$)");
+        name("FULL_ADDRESS", "(^|_)(full_?address|mailing_?address|billing_?address|shipping_?address|address_full)(_|$)|^(address|addr)$");
         // Network and electronic addresses (ip_address, mac_addr, email_address, web_address) are not postal
         // addresses; the look-behind keeps them for IP_ADDRESS, MAC_ADDRESS, EMAIL and URL.
-        name("ADDRESS", "(^|_)(?<!(?:^|_)(?:ip|ipv4|ipv6|mac|email|e_mail|web)_)(address|addr|street)(_|$)?|address_line");
-        name("CITY", "(^|_)city(_|$)?");
-        name("ZIP", "(^|_)(zip|postal|pincode|postcode)(_|$)?");
-        name("STATE", "(^|_)state(_|$)?");
-        name("COMPANY", "(^|_)(company|employer|organization|org_name)(_|$)?");
+        name("ADDRESS", "(^|_)(?<!(?:^|_)(?:ip|ipv4|ipv6|mac|email|e_mail|web)_)(address|addr|street)(_|$)|address_line");
+        name("CITY", "(^|_)city(_|$)");
+        name("ZIP", "(^|_)(zip|postal|pincode|postcode)(_|$)");
+        name("STATE", "(^|_)state(_|$)");
+        name("COMPANY", "(^|_)(company|employer|organization|org_name)(_|$)");
         // Banking / financial & other regulated identifiers
-        name("IBAN", "(^|_)iban(_|$)?");
-        name("SWIFT_BIC", "(^|_)(swift|bic|swift_?code|bic_?code)(_|$)?");
-        name("BANK_ACCOUNT", "(^|_)(account_?no|account_?num|acct_?no|acct_?num|bank_?account|account_?number|iban)(_|$)?");
-        name("ROUTING", "(^|_)(routing|aba|sort_?code|ifsc)(_|$)?");
-        name("TAX_ID", "(^|_)(national_?id|tax_?id|tin|ein|vat|pan_?no|pan_?number)(_|$)?");
-        name("IP_ADDRESS", "(^|_)(ip|ip_?addr|ip_?address|ipv4|ipv6)(_|$)?");
-        name("PASSPORT", "(^|_)(passport|passport_?no|passport_?number)(_|$)?");
-        name("DRIVER_LICENSE", "(^|_)(driver_?license|dl_?no|license_?no|licence_?no)(_|$)?");
-        name("USERNAME", "(^|_)(username|user_?name|login|userid|user_?id)(_|$)?");
-        name("PASSWORD", "(^|_)(password|passwd|pwd|secret|api_?key|token)(_|$)?");
-        name("MAC_ADDRESS", "(^|_)(mac|mac_?addr|mac_?address)(_|$)?");
-        name("GENDER", "(^|_)(gender|sex)(_|$)?");
+        name("IBAN", "(^|_)iban(_|$)");
+        name("SWIFT_BIC", "(^|_)(swift|bic|swift_?code|bic_?code)(_|$)");
+        name("BANK_ACCOUNT", "(^|_)(account_?no|account_?num|acct_?no|acct_?num|bank_?account|account_?number|iban)(_|$)");
+        name("ROUTING", "(^|_)(routing|aba|sort_?code|ifsc)(_|$)");
+        name("TAX_ID", "(^|_)(national_?id|tax_?id|tin|ein|vat_?(id|no|number)|tax_?(no|number))(_|$)");
+        // Country-specific national identifiers. Each has a value validator below, so a column of real
+        // Aadhaar, PAN, NINO or SIN values is found even when its name says nothing.
+        name("AADHAAR", "(^|_)(aadhaar(_?(no|number|id))?|uid_?(no|number)|uidai)(_|$)");
+        name("IN_PAN", "(^|_)(pan_?(no|number|card|id)|permanent_?account_?number|income_?tax_?pan)(_|$)");
+        name("UK_NINO", "(^|_)(nino|ni_?(no|number)|national_?insurance(_?(no|number))?)(_|$)");
+        name("CA_SIN", "(^|_)(sin_?(no|number)|social_?insurance(_?(no|number))?)(_|$)");
+        name("IP_ADDRESS", "(^|_)(ip|ip_?addr|ip_?address|ipv4|ipv6)(_|$)");
+        name("PASSPORT", "(^|_)(passport|passport_?no|passport_?number)(_|$)");
+        name("DRIVER_LICENSE", "(^|_)(driver_?license|dl_?no|license_?no|licence_?no)(_|$)");
+        name("USERNAME", "(^|_)(username|user_?name|login|userid|user_?id)(_|$)");
+        name("PASSWORD", "(^|_)(password|passwd|pwd|secret|api_?key|token)(_|$)");
+        name("MAC_ADDRESS", "(^|_)(mac|mac_?addr|mac_?address)(_|$)");
+        name("GENDER", "(^|_)(gender|sex)(_|$)");
         // Healthcare / payment / privacy-regulation scope identifiers.
-        name("MEDICAL_RECORD_NUMBER", "(^|_)(mrn|medical_?record|patient_?record|health_?record)(_|$)?");
-        name("HEALTH_PLAN_ID", "(^|_)(health_?plan|member_?health_?id|insurance_?member|beneficiary_?id)(_|$)?");
-        name("DIAGNOSIS_CODE", "(^|_)(diagnosis|diagnostic|icd_?10?|icd_?code)(_|$)?");
-        name("PRESCRIPTION_ID", "(^|_)(prescription|rx_?id|rx_?number|medication_?order)(_|$)?");
-        name("BIOMETRIC_ID", "(^|_)(biometric|fingerprint|face_?template|voice_?print|retina)(_|$)?");
-        name("GENETIC_DATA", "(^|_)(genetic|genomic|dna_?profile|gene_?sequence)(_|$)?");
-        name("CVV", "(^|_)(cvv|cvc|card_?security_?code)(_|$)?");
-        name("CARD_EXPIRY", "(^|_)(card_?expiry|card_?expiration|expiry_?date|expiration_?date)(_|$)?");
-        name("DEVICE_ID", "(^|_)(device_?id|advertising_?id|mobile_?device_?id)(_|$)?");
-        name("COOKIE_ID", "(^|_)(cookie_?id|tracking_?id|browser_?id)(_|$)?");
-        name("GEOLOCATION", "(^|_)(geo_?location|latitude|longitude|gps|location_?coordinates)(_|$)?");
-        name("RACE_ETHNICITY", "(^|_)(race|ethnicity|ethnic_?origin)(_|$)?");
-        name("RELIGION", "(^|_)(religion|religious_?belief)(_|$)?");
+        name("MEDICAL_RECORD_NUMBER", "(^|_)(mrn|medical_?record|patient_?record|health_?record)(_|$)");
+        name("HEALTH_PLAN_ID", "(^|_)(health_?plan|member_?health_?id|insurance_?member|beneficiary_?id)(_|$)");
+        name("DIAGNOSIS_CODE", "(^|_)(diagnosis|diagnostic|icd_?10?|icd_?code)(_|$)");
+        name("PRESCRIPTION_ID", "(^|_)(prescription|rx_?id|rx_?number|medication_?order)(_|$)");
+        name("BIOMETRIC_ID", "(^|_)(biometric|fingerprint|face_?template|voice_?print|retina)(_|$)");
+        name("GENETIC_DATA", "(^|_)(genetic|genomic|dna_?profile|gene_?sequence)(_|$)");
+        name("CVV", "(^|_)(cvv|cvc|card_?security_?code)(_|$)");
+        name("CARD_EXPIRY", "(^|_)(card_?expiry|card_?expiration|expiry_?date|expiration_?date)(_|$)");
+        name("DEVICE_ID", "(^|_)(device_?id|advertising_?id|mobile_?device_?id)(_|$)");
+        name("COOKIE_ID", "(^|_)(cookie_?id|tracking_?id|browser_?id)(_|$)");
+        name("GEOLOCATION", "(^|_)(geo_?location|latitude|longitude|gps|location_?coordinates)(_|$)");
+        name("RACE_ETHNICITY", "(^|_)(race|ethnicity|ethnic_?origin)(_|$)");
+        name("RELIGION", "(^|_)(religion|religious_?belief)(_|$)");
         // Additional regulated-data identifiers used by HIPAA, PCI DSS and privacy-law scope profiles.
-        name("FAX", "(^|_)(fax|facsimile|fax_?number)(_|$)?");
-        name("AGE", "(^|_)(age|patient_?age|member_?age|age_?years)(_|$)?");
-        name("HEALTH_DATE", "(^|_)(admission|discharge|service|treatment|procedure|death)_?date(_|$)?");
-        name("HEALTH_DATA", "(^|_)(medical_?condition|health_?condition|clinical_?note|lab_?result|allergy|treatment_?detail)(_|$)?");
-        name("PERSON_ID", "(^|_)(patient|person|consumer|subject|resident)_?(id|identifier|number)(_|$)?");
-        name("CERTIFICATE_LICENSE", "(^|_)(certificate|certification|professional_?license|licence|license)_?(id|no|num|number)?(_|$)?");
-        name("VEHICLE_ID", "(^|_)(vin|vehicle_?(id|number)|license_?plate|licence_?plate|vehicle_?registration)(_|$)?");
-        name("URL", "(^|_)(url|uri|website|web_?address|profile_?url)(_|$)?");
-        name("PHOTO_IMAGE", "(^|_)(photo|photograph|facial_?image|profile_?image|patient_?image)(_|$)?");
-        name("SIGNATURE", "(^|_)(signature|digital_?signature|signature_?image)(_|$)?");
-        name("CARD_SERVICE_CODE", "(^|_)(card_?service_?code|service_?code)(_|$)?");
-        name("FULL_TRACK_DATA", "(^|_)(full_?track|track_?1|track_?2|magnetic_?stripe|chip_?track)(_|$)?");
+        name("FAX", "(^|_)(fax|facsimile|fax_?number)(_|$)");
+        name("AGE", "(^|_)(age|patient_?age|member_?age|age_?years)(_|$)");
+        name("HEALTH_DATE", "(^|_)(admission|discharge|service|treatment|procedure|death)_?date(_|$)");
+        name("HEALTH_DATA", "(^|_)(medical_?condition|health_?condition|clinical_?note|lab_?result|allergy|treatment_?detail)(_|$)");
+        name("PERSON_ID", "(^|_)(patient|person|consumer|subject|resident)_?(id|identifier|number)(_|$)");
+        name("CERTIFICATE_LICENSE", "(^|_)(certificate|certification|professional_?license|licence|license)_?(id|no|num|number)?(_|$)");
+        name("VEHICLE_ID", "(^|_)(vin|vehicle_?(id|number)|license_?plate|licence_?plate|vehicle_?registration)(_|$)");
+        name("URL", "(^|_)(url|uri|website|web_?address|profile_?url)(_|$)");
+        name("PHOTO_IMAGE", "(^|_)(photo|photograph|facial_?image|profile_?image|patient_?image)(_|$)");
+        name("SIGNATURE", "(^|_)(signature|digital_?signature|signature_?image)(_|$)");
+        name("CARD_SERVICE_CODE", "(^|_)(card_?service_?code|service_?code)(_|$)");
+        name("FULL_TRACK_DATA", "(^|_)(full_?track|track_?1|track_?2|magnetic_?stripe|chip_?track)(_|$)");
         name("PIN_BLOCK", "(^|_)(pin|pin_?block|encrypted_?pin|card_?pin)(_|$)");
-        name("ACCOUNT_CREDENTIAL", "(^|_)(account_?login|login_?credential|authentication_?credential|access_?credential)(_|$)?");
-        name("POLITICAL_OPINION", "(^|_)(political_?opinion|political_?affiliation|party_?affiliation)(_|$)?");
-        name("UNION_MEMBERSHIP", "(^|_)(union_?membership|trade_?union|labor_?union)(_|$)?");
-        name("SEXUAL_ORIENTATION", "(^|_)(sexual_?orientation|sex_?life)(_|$)?");
-        name("CRIMINAL_RECORD", "(^|_)(criminal_?record|criminal_?conviction|offense|offence)(_|$)?");
-        name("EDUCATION_RECORD", "(^|_)(education_?record|student_?record|transcript|academic_?record)(_|$)?");
-        name("EMPLOYMENT_DATA", "(^|_)(employment_?history|employee_?record|job_?history|salary|compensation)(_|$)?");
+        name("ACCOUNT_CREDENTIAL", "(^|_)(account_?login|login_?credential|authentication_?credential|access_?credential)(_|$)");
+        name("POLITICAL_OPINION", "(^|_)(political_?opinion|political_?affiliation|party_?affiliation)(_|$)");
+        name("UNION_MEMBERSHIP", "(^|_)(union_?membership|trade_?union|labor_?union)(_|$)");
+        name("SEXUAL_ORIENTATION", "(^|_)(sexual_?orientation|sex_?life)(_|$)");
+        name("CRIMINAL_RECORD", "(^|_)(criminal_?record|criminal_?conviction|offense|offence)(_|$)");
+        name("EDUCATION_RECORD", "(^|_)(education_?record|student_?record|transcript|academic_?record)(_|$)");
+        name("EMPLOYMENT_DATA", "(^|_)(employment_?history|employee_?record|job_?history|salary|compensation)(_|$)");
 
         value("EMAIL", "^[\\w.+-]+@[\\w-]+\\.[\\w.]+$");
         value("SSN", "^\\d{3}-\\d{2}-\\d{4}$");                       // require the dashed shape (bare 9-digit is too id-like)
@@ -105,6 +114,22 @@ public final class PiiPatterns {
         value("PHONE", "^(?:\\+?1[ .-]?)?(?:\\([2-9]\\d{2}\\)|[2-9]\\d{2})[ .-]?[2-9]\\d{2}[ .-]?\\d{4}"
                 + "(?:\\s*(?:x|ext\\.?)\\s*\\d{1,6})?$|^\\+[1-9][\\d ().-]{6,20}\\d$");
         value("ZIP", "^\\d{5}-\\d{4}$");                              // dashed ZIP+4; bare 5/6 digits stay name-driven only
+        // UK and Canadian postcodes have letters in fixed positions, unlike bare 5/6-digit codes.
+        value("POSTCODE", "^(?i:(?:[A-PR-UWYZ][0-9][0-9A-HJKPS-UW]?|[A-PR-UWYZ][A-HK-Y][0-9][0-9ABEHMNPRV-Y]?)\\s?[0-9][ABD-HJLNP-UW-Z]{2}"
+                + "|[ABCEGHJ-NPRSTVXY][0-9][ABCEGHJ-NPRSTV-Z]\\s?[0-9][ABCEGHJ-NPRSTV-Z][0-9])$");
+        // Street lines: a house number, up to five words, then a street-type word. P.O. boxes too.
+        value("ADDRESS", "^(?i:(?:\\d{1,6}[A-Z]?(?:[-/]\\d{1,5})?,?\\s+(?:[\\p{L}0-9.'-]+\\s+){0,5}"
+                + "(?:street|st|avenue|ave|road|rd|boulevard|blvd|lane|ln|drive|dr|court|ct|way|place|pl|terrace|ter"
+                + "|circle|cir|highway|hwy|parkway|pkwy|square|sq|trail|trl|crescent|close|gardens|nagar|marg|colony"
+                + "|layout|chowk|gali)\\b\\.?(?:[\\s,#]+(?:apt|apartment|unit|suite|ste|flat|floor|fl)\\.?\\s*[\\w-]+)?)"
+                + "|p\\.?\\s?o\\.?\\s+box\\s+\\d{1,8})$");
+        // A street line followed by town and a postcode/state, separated by commas.
+        value("FULL_ADDRESS", "^(?i:\\d{1,6}[A-Z]?\\s+[^,]{3,60},\\s*[^,]{2,40}(?:,\\s*[^,]{2,40}){0,2},?\\s*"
+                + "(?:[A-Z]{2}\\s+\\d{5}(?:-\\d{4})?|\\d{6}|[A-Z]{1,2}\\d[A-Z\\d]?\\s?\\d[A-Z]{2}|[A-Z]\\d[A-Z]\\s?\\d[A-Z]\\d))$");
+        value("AADHAAR", "^[2-9]\\d{3}[ -]?\\d{4}[ -]?\\d{4}$");   // plus Verhoeff, see looksLikeAadhaar
+        value("IN_PAN", "^[A-Z]{3}[ABCFGHJLPT][A-Z]\\d{4}[A-Z]$");
+        value("UK_NINO", "^(?!BG|GB|KN|NK|NT|TN|ZZ)[A-CEGHJ-PR-TW-Z][A-CEGHJ-NPR-TW-Z]\\s?\\d{2}\\s?\\d{2}\\s?\\d{2}\\s?[A-D]$");
+        value("CA_SIN", "^[1-79]\\d{2}[ -]?\\d{3}[ -]?\\d{3}$");    // plus Luhn, see looksLikeSin
         value("IBAN", "^[A-Z]{2}\\d{2}[A-Z0-9]{10,30}$");
         value("SWIFT_BIC", "^[A-Z]{6}[A-Z0-9]{2}([A-Z0-9]{3})?$");
         value("IP_ADDRESS", "^(\\d{1,3}\\.){3}\\d{1,3}$|^([0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}$");
@@ -172,6 +197,13 @@ public final class PiiPatterns {
         SUGGESTED.put("CRIMINAL_RECORD", "REDACT");
         SUGGESTED.put("EDUCATION_RECORD", "REDACT");
         SUGGESTED.put("EMPLOYMENT_DATA", "REDACT");
+        SUGGESTED.put("AADHAAR", "NATIONAL_ID");
+        SUGGESTED.put("IN_PAN", "NATIONAL_ID");
+        SUGGESTED.put("UK_NINO", "NATIONAL_ID");
+        SUGGESTED.put("CA_SIN", "NATIONAL_ID");
+        SUGGESTED.put("POSTCODE", "CHARACTER_MAP");
+        // Identifiers found inside free text are masked in place; the rest of the text is kept.
+        SUGGESTED.put(FREE_TEXT_PII, "PARTIAL_MASK");
     }
 
     private static void name(String t, String re) { NAME_HINTS.put(t, Pattern.compile(re, Pattern.CASE_INSENSITIVE)); }
@@ -221,5 +253,86 @@ public final class PiiPatterns {
             }
         }
         return remainder == 1;
+    }
+
+    private static final int[][] VERHOEFF_D = {
+            {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, {1, 2, 3, 4, 0, 6, 7, 8, 9, 5}, {2, 3, 4, 0, 1, 7, 8, 9, 5, 6},
+            {3, 4, 0, 1, 2, 8, 9, 5, 6, 7}, {4, 0, 1, 2, 3, 9, 5, 6, 7, 8}, {5, 9, 8, 7, 6, 0, 4, 3, 2, 1},
+            {6, 5, 9, 8, 7, 1, 0, 4, 3, 2}, {7, 6, 5, 9, 8, 2, 1, 0, 4, 3}, {8, 7, 6, 5, 9, 3, 2, 1, 0, 4},
+            {9, 8, 7, 6, 5, 4, 3, 2, 1, 0}};
+    private static final int[][] VERHOEFF_P = {
+            {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, {1, 5, 7, 6, 2, 8, 3, 0, 9, 4}, {5, 8, 0, 3, 7, 9, 6, 1, 4, 2},
+            {8, 9, 1, 6, 0, 4, 3, 5, 2, 7}, {9, 4, 5, 3, 1, 2, 8, 7, 6, 0}, {4, 2, 8, 6, 5, 7, 3, 9, 0, 1},
+            {2, 7, 9, 3, 8, 0, 6, 4, 1, 5}, {7, 0, 4, 6, 9, 1, 3, 2, 5, 8}};
+
+    /** Verhoeff check digit, used by Aadhaar. */
+    public static boolean verhoeffValid(String digits) {
+        int c = 0;
+        for (int i = 0; i < digits.length(); i++) {
+            int d = digits.charAt(digits.length() - 1 - i) - '0';
+            if (d < 0 || d > 9) return false;
+            c = VERHOEFF_D[c][VERHOEFF_P[i % 8][d]];
+        }
+        return c == 0;
+    }
+
+    /** 12 digits, first digit 2-9, Verhoeff check digit. Optional 4-4-4 grouping. */
+    public static boolean looksLikeAadhaar(String value) {
+        if (value == null) return false;
+        String v = value.trim();
+        if (!v.matches("[2-9]\\d{3}[ -]?\\d{4}[ -]?\\d{4}")) return false;
+        String d = v.replaceAll("[ -]", "");
+        // Repeated or ascending fillers (2222..., 234567890123) are test values, not identities.
+        if (d.chars().distinct().count() < 4) return false;
+        return verhoeffValid(d);
+    }
+
+    /** Canadian SIN: 9 digits, not starting 0 or 8, Luhn. */
+    public static boolean looksLikeSin(String value) {
+        if (value == null) return false;
+        String v = value.trim();
+        if (!v.matches("[1-79]\\d{2}[ -]?\\d{3}[ -]?\\d{3}")) return false;
+        String d = v.replaceAll("[ -]", "");
+        return d.chars().distinct().count() >= 3 && luhn(d);
+    }
+
+    /** Luhn over any length (Luhn.isValid requires card lengths). */
+    static boolean luhn(String digits) {
+        int sum = 0; boolean alt = false;
+        for (int i = digits.length() - 1; i >= 0; i--) {
+            int d = digits.charAt(i) - '0';
+            if (d < 0 || d > 9) return false;
+            if (alt) { d *= 2; if (d > 9) d -= 9; }
+            sum += d; alt = !alt;
+        }
+        return sum % 10 == 0;
+    }
+
+    /**
+     * US SSN/ITIN structure: area not 000 or 666, group 01-99, serial 0001-9999. Accepts the dashed
+     * form, nine bare digits, and (for numeric columns that lost a leading zero) seven or eight digits.
+     */
+    public static boolean ssnValid(String value, boolean allowLostLeadingZeros) {
+        if (value == null) return false;
+        String v = value.trim();
+        String d;
+        if (v.matches("\\d{3}-\\d{2}-\\d{4}") || v.matches("\\d{3} \\d{2} \\d{4}")) d = v.replaceAll("[ -]", "");
+        else if (v.matches("\\d{9}")) d = v;
+        else if (allowLostLeadingZeros && v.matches("\\d{7,8}")) d = "0".repeat(9 - v.length()) + v;
+        else return false;
+        int area = Integer.parseInt(d.substring(0, 3));
+        int group = Integer.parseInt(d.substring(3, 5));
+        int serial = Integer.parseInt(d.substring(5));
+        // 900-999 are ITINs rather than SSNs; they are taxpayer identifiers and just as sensitive.
+        if (area == 0 || area == 666 || group == 0 || serial == 0) return false;
+        return true;
+    }
+
+    /** Credit card with a real issuer prefix (2-6) and Luhn; stricter than looksLikeCard for numeric columns. */
+    public static boolean looksLikeIssuedCard(String value) {
+        if (!looksLikeCard(value)) return false;
+        String d = value.replaceAll("[ -]", "");
+        char first = d.charAt(0);
+        return d.length() >= 13 && first >= '2' && first <= '6' && d.chars().distinct().count() > 1;
     }
 }

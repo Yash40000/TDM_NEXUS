@@ -13,7 +13,8 @@ FROM eclipse-temurin:${JAVA_VERSION}-jre
 WORKDIR /app
 COPY --from=build /app/target/forgetdm-1.0.0.jar app.jar
 RUN apt-get update && apt-get install -y --no-install-recommends wget && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 --home /app forgetdm && chown -R 10001:0 /app
+    && useradd --system --uid 10001 --home /app forgetdm && mkdir -p /data/vault \
+    && chown -R 10001:0 /app /data
 USER 10001
 EXPOSE 8088 8090
 ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError -Djava.security.egd=file:/dev/urandom"

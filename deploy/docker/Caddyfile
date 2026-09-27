@@ -1,0 +1,29 @@
+# Scenara gateway. SCENARA_HOST is one or more names/IPs, comma separated,
+# e.g. "scenara-laptop, 192.168.1.50, localhost".
+#
+# "tls internal" issues certificates from Caddy's own local CA, which works on a LAN without a
+# public domain. Browsers warn until that CA is trusted (docs/DEPLOY_DOCKER.md, "Trust the certificate").
+# With a company certificate instead, replace the tls line with:  tls /certs/scenara.crt /certs/scenara.key
+# and mount the folder holding them at /certs in docker-compose.prod.yml.
+
+{$SCENARA_HOST} {
+	tls internal
+	encode gzip
+
+	# The API. Caddy sends X-Forwarded-Proto: https, so the session cookie is marked Secure.
+	handle /api/* {
+		reverse_proxy forgetdm:8088
+	}
+
+	# Everything else is the console.
+	handle {
+		reverse_proxy frontend:3000
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "same-origin"
+		-Server
+	}
+}

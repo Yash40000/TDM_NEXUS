@@ -113,7 +113,7 @@ class GeneratorParametersTest {
         GeneratorParameters.Field phoneFormat = GeneratorParameters.of("PHONE").get(1);
         assertEquals(List.of("NATIONAL", "E164", "DIGITS", "DASHED"), phoneFormat.options());
         assertEquals(GeneratorParameters.COLUMN, GeneratorParameters.of("COPY").get(0).kind());
-        assertTrue(GeneratorParameters.of("SSN").isEmpty());
+        assertEquals(List.of("Format", "Range"), GeneratorParameters.of("SSN").stream().map(GeneratorParameters.Field::label).toList());
         assertTrue(GeneratorParameters.of("NOT_A_GENERATOR").isEmpty());
     }
 
@@ -136,5 +136,16 @@ class GeneratorParametersTest {
     private static boolean accepts(String name, String p1, String p2) {
         try { Generators.of(name, p1, p2, 7L, "test." + name).apply(1L, new Random(7)); return true; }
         catch (RuntimeException e) { return false; }
+    }
+
+    @Test
+    void sequenceStartAtIsTheFirstNumberStoredAsAnOffset() {
+        GeneratorParameters.Field start = GeneratorParameters.of("SEQUENCE").stream().filter(f -> f.slot() == 2).findFirst().orElseThrow();
+        org.junit.jupiter.api.Assertions.assertEquals("Start at", start.label());
+        org.junit.jupiter.api.Assertions.assertEquals(Integer.valueOf(1), start.shift(), "the form shows stored + 1");
+        var sequence = Generators.of("SEQUENCE", "CUST-", "6", 1L, "t.id");
+        org.junit.jupiter.api.Assertions.assertEquals("CUST-7", sequence.apply(1L, new java.util.Random(1)));
+        org.junit.jupiter.api.Assertions.assertEquals("CUST-8", sequence.apply(2L, new java.util.Random(1)));
+        org.junit.jupiter.api.Assertions.assertEquals("1", Generators.of("SEQUENCE", null, null, 1L, "t.id").apply(1L, new java.util.Random(1)));
     }
 }

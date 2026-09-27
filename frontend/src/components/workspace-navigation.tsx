@@ -4,7 +4,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExtern
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { ActionIcon, Badge, Button, Group, Menu, Modal, NavLink, ScrollArea, Stack, Text, TextInput, Tooltip, UnstyledButton } from '@mantine/core';
-import { IconChevronDown, IconChevronRight, IconClock, IconLayoutSidebarLeftCollapse, IconLayoutSidebarLeftExpand, IconSearch, IconStar, IconStarFilled } from '@tabler/icons-react';
+import { IconChevronDown, IconChevronRight, IconLayoutSidebarLeftCollapse, IconLayoutSidebarLeftExpand, IconSearch, IconStar, IconStarFilled } from '@tabler/icons-react';
 import { canonicalNavigationPath, matchesNavigationPath, type NavigationGroup, type NavigationItem } from './navigation-model';
 import styles from './workspace-navigation.module.css';
 
@@ -68,7 +68,6 @@ export function WorkspaceNavigation({ userKey, pathname, groups, home, collapsed
   const groupKey = groups.map(g => `${g.label}:${g.items.map(i => i.href).join(',')}`).join('|');
   const storageKey = `scenara.navigation.v1.${encodeURIComponent(userKey)}`;
   const snapshot = useSyncExternalStore(subscribePreferences, useCallback(() => readPreferences(storageKey), [storageKey]), () => '{}');
-  const activeItem = items.find(i => matchesNavigationPath(pathname, i.href));
   const activeGroup = groups.find(g => g.items.some(i => matchesNavigationPath(pathname, i.href)))?.label;
 
   const preferences = useMemo<Preferences>(() => {
@@ -96,7 +95,7 @@ export function WorkspaceNavigation({ userKey, pathname, groups, home, collapsed
     const next = { ...preferences, expanded: { ...preferences.expanded } };
     const current = allowedKey.split('|').find(href => matchesNavigationPath(pathname, href));
     if (current) {
-      next.recent = [current, ...next.recent.filter(href => href !== current)].slice(0, 6);
+      next.recent = [];   // Recent pages are no longer kept; clears history saved by earlier versions.
       if (activeGroup && next.lastPath !== current) next.expanded[activeGroup] = true;
       next.lastPath = current;
     }
@@ -119,7 +118,6 @@ export function WorkspaceNavigation({ userKey, pathname, groups, home, collapsed
   const navigate = () => { setOpened(false); onNavigate(); };
   const byPath = (paths: string[]) => paths.flatMap(path => items.find(i => i.href === path) || []);
   const favorites = byPath(preferences.favorites);
-  const recent = byPath(preferences.recent).filter(i => i.href !== activeItem?.href).slice(0, 3);
   const terms = search.toLowerCase().trim().split(/\s+/).filter(Boolean);
   const results = items.filter(i => terms.every(term => `${i.label} ${i.href} ${aliases[i.href] || ''}`.toLowerCase().includes(term)));
   const regularGroups = groups.filter(g => g.label !== 'Administration');
@@ -178,7 +176,6 @@ export function WorkspaceNavigation({ userKey, pathname, groups, home, collapsed
     <div className={`forge-nav-scroll ${collapsed ? styles.rail : ''}`}>
       {home && pageLink(home)}
       {favorites.length > 0 && <section aria-label="Favorites" className={styles.shortcuts}>{!collapsed && <Text size="xs" c="dimmed" fw={700} mb={4}><IconStar size={12}/> Favorites</Text>}{favorites.map(i => pageLink(i, true))}</section>}
-      {!collapsed && recent.length > 0 && <section aria-label="Recent pages" className={styles.shortcuts}><Group justify="space-between"><Text size="xs" c="dimmed" fw={700}><IconClock size={12}/> Recent pages</Text><Button variant="subtle" color="gray" size="compact-xs" aria-label="Clear recent pages" onClick={() => update(p => ({ ...p, recent: [] }))}>Clear</Button></Group>{recent.map(i => pageLink(i))}</section>}
       {regularGroups.map(groupSection)}
       {!collapsed && !favorites.length && <Text size="xs" c="dimmed" className={styles.hint}>Open a group and use ☆ to pin a page.</Text>}
     </div>
@@ -204,7 +201,7 @@ export function WorkspaceNavigation({ userKey, pathname, groups, home, collapsed
           </div>)}
           {!results.length && <Text p="lg" ta="center" c="dimmed">No matching pages. Try a shorter task or page name.</Text>}
         </div></ScrollArea.Autosize>
-        <Text size="xs" c="dimmed">Favorites and recent pages stay in this browser for your account. Search does not search records or credentials.</Text>
+        <Text size="xs" c="dimmed">Favorites stay in this browser for your account. Search does not search records or credentials.</Text>
       </Stack>
     </Modal>
   </>;

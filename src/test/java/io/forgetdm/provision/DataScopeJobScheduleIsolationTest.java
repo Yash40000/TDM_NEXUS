@@ -22,6 +22,32 @@ import static org.mockito.Mockito.*;
 class DataScopeJobScheduleIsolationTest {
 
     @Test
+    void adoptedJobsUseTaskParametersAndCannotEnableASecondScheduler() {
+        JdbcTemplate jdbc=database();
+        jdbc.execute("CREATE TABLE tdm_tasks(id VARCHAR(80),engine VARCHAR(40),reference_id VARCHAR(80))");
+        jdbc.update("INSERT INTO tdm_tasks VALUES('task1','DATASCOPE','adopted')");
+        jdbc.update("INSERT INTO datascope_saved_jobs(id,owner_user_id,owner_username,name,spec_json,schedule_enabled,self_service_enabled,created_at,updated_at) VALUES('adopted',1,'owner','Subset',?,FALSE,FALSE,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)",
+                "{\"jobType\":\"SUBSET_MASK\",\"sourceId\":1,\"targetId\":2,\"specJson\":{\"targetSchema\":\"qa\",\"loadAction\":\"INSERT\"}}");
+        var provision=mock(ProvisioningService.class);
+        when(provision.submit(any())).thenAnswer(invocation->{var job=spy(invocation.<ProvisionJobEntity>getArgument(0));doReturn(77L).when(job).getId();job.setStatus("PENDING");return job;});
+        var environments=mock(io.forgetdm.environment.EnvironmentService.class);
+        when(environments.guardTargets(eq(1L),any(),eq(50L),isNull(),anyList())).thenReturn(
+                new io.forgetdm.environment.EnvironmentService.Environment(1L,"QA",null,100,3,5L,true,4,List.of(),List.of()));
+        var service=new DataScopeJobService(jdbc,provision,mock(AuditService.class),mock(ClusterLeaseService.class),mock(AccessControlService.class));
+        service.setTaskEnvironments(environments);
+        var owner=new AccessPrincipal(1L,"owner","Owner",Set.of(),Set.of("admin.all"));
+        AccessContext.callAs(owner,null,()->{
+            assertThrows(io.forgetdm.common.ApiException.class,()->service.run("adopted"));
+            assertThrows(io.forgetdm.common.ApiException.class,()->service.setSchedule("adopted",new DataScopeJobService.ScheduleRequest("0 0 9 * * *","UTC",true)));
+            var result=service.runTask("adopted",1L,50);assertEquals(77L,result.get("runId"));return null;
+        });
+        var job=org.mockito.ArgumentCaptor.forClass(ProvisionJobEntity.class);verify(provision).submit(job.capture());
+        assertEquals(5L,job.getValue().getPolicyId());
+        assertTrue(job.getValue().getSpecJson().contains("\"environmentRevision\":4"));
+        assertTrue(job.getValue().getSpecJson().contains("\"maxDriverRows\":50"));
+    }
+
+    @Test
     void scheduledRunRehydratesSavedOwnerBeforeSubmittingReferences() {
         JdbcTemplate jdbc = database();
         jdbc.update("INSERT INTO datascope_saved_jobs(" +
@@ -67,7 +93,7 @@ class DataScopeJobScheduleIsolationTest {
 
     private static JdbcTemplate database() {
         DriverManagerDataSource source = new DriverManagerDataSource(
-                "jdbc:h2:mem:datascope_schedule_isolation;MODE=PostgreSQL;DB_CLOSE_DELAY=-1", "sa", "");
+                "jdbc:h2:mem:datascope_schedule_isolation_"+java.util.UUID.randomUUID()+";MODE=PostgreSQL;DB_CLOSE_DELAY=-1", "sa", "");
         JdbcTemplate jdbc = new JdbcTemplate(source);
         jdbc.execute("CREATE TABLE datascope_saved_jobs (" +
                 "id VARCHAR(80) PRIMARY KEY, owner_user_id BIGINT, owner_username VARCHAR(120) NOT NULL," +

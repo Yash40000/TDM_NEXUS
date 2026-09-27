@@ -51,6 +51,7 @@ import {
   ImpactDiagramPanel,
   ImpactMapPanel,
   LiveScanPanel,
+  revealColumnSample,
   PolicyRulesWorkspace,
   ScanHistoryPanel
 } from './components';
@@ -93,6 +94,7 @@ export function PiiDiscoveryPage() {
   const completedJobRef = useRef<string | null>(null);
   const [workspace, setWorkspace] = useState<DiscoveryWorkspace>('findings');
   const [scopeOpen, setScopeOpen] = useState(false);
+  const [includeViews, setIncludeViews] = useState(false);
   const [findingTable, setFindingTable] = useState<string | null>(null);
   const [selection, setSelection] = useState<{ scope: string; ids: number[] }>({ scope: '', ids: [] });
   const [confirmation, setConfirmation] = useState<{ scope: string; ids: number[]; status: 'APPROVED' | 'REJECTED' } | null>(null);
@@ -294,11 +296,12 @@ export function PiiDiscoveryPage() {
   );
 
   const startScanMutation = useMutation({
-    mutationFn: async ({ sourceId, schemaName, piiTypes, tableNames }: { sourceId: number; schemaName: string; piiTypes: string[]; tableNames: string[] }) => {
+    mutationFn: async ({ sourceId, schemaName, piiTypes, tableNames, includeViews }: { sourceId: number; schemaName: string; piiTypes: string[]; tableNames: string[]; includeViews: boolean }) => {
       if (!canManage) throw new Error(DISCOVERY_MANAGE_REQUIRED);
       const job = await apiPost<DiscoveryJob>(`/api/discovery/scan-jobs/${sourceId}?schema=${encodeURIComponent(schemaName)}`, {
         piiTypes,
-        tableNames
+        tableNames,
+        includeViews
       });
       return job;
     },
@@ -435,7 +438,7 @@ export function PiiDiscoveryPage() {
       notifyError('Schema has no tables', new Error(`Schema ${schemaName} contains no scannable tables. Choose another schema or add tables first.`));
       return;
     }
-    startScanMutation.mutate({ sourceId: source.id, schemaName, piiTypes: types, tableNames });
+    startScanMutation.mutate({ sourceId: source.id, schemaName, piiTypes: types, tableNames, includeViews });
   };
 
   const changeScanProfile = (value: string | null) => {
@@ -671,12 +674,20 @@ export function PiiDiscoveryPage() {
                 onBrowse={() => openBrowse('types')}
                 readOnly={!customTypeScope}
               />
+              <Checkbox
+                size="xs"
+                mt="xs"
+                label="Include views and synonyms"
+                description="Findings on views are for review only; masking rules always target base tables."
+                checked={includeViews}
+                onChange={(event) => setIncludeViews(event.currentTarget.checked)}
+              />
             </div>
             <div className={styles.scopeFooter}>
               <div className={styles.scopeSummary}>
                 <Text size="sm" fw={700}>Scan summary</Text>
                 <Text size="sm">{selectedTables.length ? `${selectedTables.length} selected tables: ${selectedTables.join(', ')}` : tablesQuery.isSuccess ? `All ${tableOptions.length} tables in this schema` : 'All tables (catalog not loaded)'}</Text>
-                <Text size="sm" c="dimmed">{selectedScanProfile.label} · {profileTypeScope.length ? `${profileTypeScope.length} PII types` : 'All PII types'}</Text>
+                <Text size="sm" c="dimmed">{selectedScanProfile.label} · {profileTypeScope.length ? `${profileTypeScope.length} PII types` : 'All PII types'}{includeViews ? ' · views included' : ''}</Text>
               </div>
               <Group gap="xs" className={styles.scopeActions}>
                 <Button size="xs" variant="default" disabled={!dataSourceId || !schema} onClick={() => { setScopeOpen(false); setWorkspace('findings'); }}>
@@ -840,6 +851,7 @@ export function PiiDiscoveryPage() {
                 onUpdate={handleFindingUpdate}
                 onManual={handleManualClassification}
                 manualPending={manualMutation.isPending}
+                revealSample={dataSourceId ? (tableName, columnName) => revealColumnSample(dataSourceId, schema, tableName, columnName) : undefined}
                 onReviewStructured={(row) => { setSelectedPolicyId(null); setFindingTable(row.tableName); setSearch(row.columnName); setStatusFilter(null); setTypeFilter(null); setWorkspace('findings'); }}
               />
             ) : null}

@@ -6,6 +6,9 @@ import java.time.Instant;
 @Entity
 @Table(name = "business_entity_reservations")
 public class BusinessEntityReservationEntity {
+    @Column(name = "environment_id") private Long environmentId;
+    public Long getEnvironmentId() { return environmentId; }
+    public void setEnvironmentId(Long id) { environmentId=id; }
     @Id @GeneratedValue(strategy = GenerationType.IDENTITY) private Long id;
     @Column(name = "entity_id", nullable = false) private Long entityId;
     @Column(name = "snapshot_id") private Long snapshotId;

@@ -4,9 +4,10 @@ import { expect, test, type Page } from '@playwright/test';
 async function setup(page: Page, manage = true, failFindings = false) {
   const writes: { path: string; body: Record<string, unknown> }[] = [];
   const requests: string[] = [];
+  const reveals: string[] = [];
   const findings = [
-    { id: 1, dataSourceId: 1, schemaName: 'public', tableName: 'customers', columnName: 'email', dataType: 'VARCHAR(100)', piiType: 'EMAIL', confidence: 0.98, suggestedFunction: 'EMAIL', status: 'SUGGESTED', sampleValue: 'private@example.test' },
-    { id: 2, dataSourceId: 1, schemaName: 'public', tableName: 'accounts', columnName: 'owner_name', dataType: 'VARCHAR(80)', piiType: 'FULL_NAME', confidence: 0.9, suggestedFunction: 'FULL_NAME', status: 'SUGGESTED', sampleValue: 'Fictional Person' },
+    { id: 1, dataSourceId: 1, schemaName: 'public', tableName: 'customers', columnName: 'email', dataType: 'VARCHAR(100)', piiType: 'EMAIL', confidence: 0.98, suggestedFunction: 'EMAIL', status: 'SUGGESTED', sampleAvailable: true },
+    { id: 2, dataSourceId: 1, schemaName: 'public', tableName: 'accounts', columnName: 'owner_name', dataType: 'VARCHAR(80)', piiType: 'FULL_NAME', confidence: 0.9, suggestedFunction: 'FULL_NAME', status: 'SUGGESTED', sampleAvailable: true },
     { id: 3, dataSourceId: 1, schemaName: 'public', tableName: 'customers', columnName: 'payload', dataType: 'XML', piiType: 'EMAIL', confidence: 0.95, status: 'SUGGESTED', contentFormat: 'XML', pathReviewRequired: true, structuredReview: JSON.stringify([{ selector: '/row/c1', piiType: 'EMAIL', status: 'SUGGESTED', suggestedFunction: 'EMAIL' }]) },
   ];
   await page.route('**/api/**', async route => {
@@ -14,6 +15,10 @@ async function setup(page: Page, manage = true, failFindings = false) {
     const path = new URL(request.url()).pathname;
     requests.push(path);
     const reply = (body: unknown) => route.fulfill({ contentType: 'application/json', body: JSON.stringify(body) });
+    if (request.method() === 'POST' && path.endsWith('/sample')) {
+      reveals.push(path);
+      return reply({ sampleValue: path === '/api/discovery/classifications/1/sample' ? 'p***st' : 'F***on' });
+    }
     if (request.method() !== 'GET') {
       const body = request.postDataJSON() as Record<string, unknown>;
       writes.push({ path, body });
@@ -48,7 +53,7 @@ async function setup(page: Page, manage = true, failFindings = false) {
   await page.getByRole('textbox', { name: 'Schema', exact: true }).blur();
   await expect(page.getByText('All 2 tables in this schema')).toBeVisible();
   await page.getByRole('button', { name: 'Review existing findings' }).click();
-  return { writes, requests };
+  return { writes, requests, reveals };
 }
 
 test('table filter, selection, confirmation and CSV share exactly the same scope', async ({ page }, info) => {
@@ -91,12 +96,16 @@ test('changing filters clears active selection and cancelling confirmation write
 });
 
 test('samples start hidden and structured containers cannot be bulk-approved', async ({ page }) => {
-  const { writes } = await setup(page);
-  await expect(page.getByText('private@example.test', { exact: true })).toHaveCount(0);
+  const { writes, reveals } = await setup(page);
+  await expect(page.getByText('p***st', { exact: true })).toHaveCount(0);
+  expect(reveals).toEqual([]);
   await page.getByRole('button', { name: 'Reveal sample for customers.email', exact: true }).click();
-  await expect(page.getByText('private@example.test', { exact: true })).toBeVisible();
+  await expect(page.getByText('p***st', { exact: true })).toBeVisible();
+  expect(reveals).toEqual(['/api/discovery/classifications/1/sample']);
   await page.getByRole('button', { name: 'Hide sample for customers.email', exact: true }).click();
-  await expect(page.getByText('private@example.test', { exact: true })).toHaveCount(0);
+  await expect(page.getByText('p***st', { exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: 'Reveal sample for customers.email', exact: true }).click();
+  expect(reveals).toHaveLength(1);
   await expect(page.getByRole('checkbox', { name: 'Select customers.payload', exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Approve customers.payload as PII', exact: true })).toHaveCount(0);
   await page.getByRole('button', { name: 'Review fields', exact: true }).click();
@@ -107,6 +116,7 @@ test('samples start hidden and structured containers cannot be bulk-approved', a
 test('views stay inline, impact loads on demand, read-only users cannot classify', async ({ page }) => {
   const { writes, requests } = await setup(page, false);
   await expect(page.locator('.pii-review-list-row')).toHaveCount(3);
+  await expect(page.getByRole('button', { name: /Reveal sample/ })).toHaveCount(0);
   await expect(page.getByRole('button', { name: /Approve selected/ })).toHaveCount(0);
   await expect(page.getByRole('checkbox', { name: /Select customers/ })).toHaveCount(0);
   expect(requests).not.toContain('/api/discovery/graph/1');

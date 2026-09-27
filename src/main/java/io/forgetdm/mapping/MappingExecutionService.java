@@ -420,6 +420,7 @@ public class MappingExecutionService {
         private boolean finished;
 
         private DatabaseSink(MappingRunEntity run, JsonNode target) throws Exception {
+            mappings.guardLegacyTarget(target.path("dataSourceId").asLong());
             this.run = run; this.target = target; this.ds = dataSources.get(target.path("dataSourceId").asLong());
             this.connection = connections.openForBulk(ds); connection.setAutoCommit(false);
             String table = qualified(connection, target.path("schema").asText(""), target.path("table").asText(""));

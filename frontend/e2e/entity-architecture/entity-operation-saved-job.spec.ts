@@ -1,6 +1,7 @@
 import { expect, test, type Route } from '@playwright/test';
 
-test('saves and reloads a reusable delivery job before building an executable plan', async ({ page }) => {
+for (const rowLimit of [321, null]) {
+test(`saves and reloads a reusable delivery job with ${rowLimit ?? 'no'} row limit before building an executable plan`, async ({ page }) => {
   test.setTimeout(180_000);
 
   const planRequests: Array<Record<string, unknown>> = [];
@@ -139,7 +140,7 @@ test('saves and reloads a reusable delivery job before building an executable pl
   await page.getByRole('textbox', { name: 'Run name' }).fill('Core Banking reusable job');
   await page.getByRole('button', { name: 'Operation: Subset and mask' }).click();
   await page.getByRole('dialog', { name: 'Choose delivery operation' }).getByRole('option', { name: /Hybrid by field/ }).click();
-  await page.getByRole('textbox', { name: 'Driver rows per application' }).fill('321');
+  await page.getByRole('textbox', { name: 'Driver rows per application' }).fill(rowLimit == null ? '' : String(rowLimit));
 
   const routeCard = page.locator('.entity-route-card').filter({ hasText: 'Core Banking' });
   await routeCard.getByRole('button', { name: 'Choose target database' }).click();
@@ -170,7 +171,7 @@ test('saves and reloads a reusable delivery job before building an executable pl
   expect(planRequests[0]).toMatchObject({
     name: 'Core Banking reusable job',
     operationType: 'HYBRID',
-    maxRows: 321,
+    maxRows: rowLimit,
     targetEnvironment: 'SIT',
     mode: 'TEMPLATE',
     applicationTargets: [{
@@ -209,7 +210,7 @@ test('saves and reloads a reusable delivery job before building an executable pl
   await savedJobDialog.getByRole('option', { name: 'Choose Core Banking reusable job' }).click();
 
   await expect(page.getByRole('button', { name: 'Operation: Hybrid by field' })).toBeVisible();
-  await expect(page.getByRole('textbox', { name: 'Driver rows per application' })).toHaveValue('321');
+  await expect(page.getByRole('textbox', { name: 'Driver rows per application' })).toHaveValue(rowLimit == null ? '' : String(rowLimit));
   await expect(routeCard.getByRole('button', { name: /core-sit.*POSTGRES/ })).toBeVisible();
   await expect(routeCard.getByRole('button', { name: 'core_tgt' })).toBeVisible();
   await expect(routeCard.getByRole('button', { name: 'Load action: Upsert' })).toBeVisible();
@@ -224,7 +225,7 @@ test('saves and reloads a reusable delivery job before building an executable pl
   expect(planRequests[1]).toMatchObject({
     name: 'Core Banking reusable job',
     operationType: 'HYBRID',
-    maxRows: 321,
+    maxRows: rowLimit,
     targetEnvironment: 'SIT',
     mode: 'EXECUTE',
     applicationTargets: [{
@@ -242,7 +243,9 @@ test('saves and reloads a reusable delivery job before building an executable pl
       ]
     }]
   });
+  if (rowLimit == null) await expect(page.getByText(/No driver row limit\. All eligible rows/)).toBeVisible();
 });
+}
 
 function json(route: Route, body: unknown, status = 200) {
   return route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });

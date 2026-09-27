@@ -28,6 +28,12 @@ public class MappingService {
     private final MappingVersionRepository versions;
     private final MappingFileAssetRepository assets;
     private final OwnershipGuard ownership;
+    private io.forgetdm.environment.EnvironmentService taskEnvironments;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setTaskEnvironments(io.forgetdm.environment.EnvironmentService service){taskEnvironments=service;}
+    void guardLegacyTarget(Long id) {
+        if(taskEnvironments!=null)taskEnvironments.guardTargets(null,io.forgetdm.environment.EnvironmentService.Action.LOAD,1,null,List.of(new io.forgetdm.environment.EnvironmentService.Route("mapping",id,null)));
+    }
 
     public MappingService(MappingRepository repo, QueryService query, DataSourceService dataSources,
                           ConnectionFactory connections, AuditService audit, ObjectMapper json,
@@ -222,6 +228,7 @@ public class MappingService {
     /** Execute the generated load SQL (INSERT … SELECT or CREATE TABLE AS …) against a target data source. */
     public Map<String, Object> load(Long dataSourceId, String sql) {
         if (dataSourceId == null) throw ApiException.bad("Target data source is required");
+        guardLegacyTarget(dataSourceId);
         if (sql == null || sql.isBlank()) throw ApiException.bad("No SQL to run");
         String s = sql.trim();
         while (s.endsWith(";")) s = s.substring(0, s.length() - 1).trim();
@@ -252,6 +259,7 @@ public class MappingService {
      */
     public Map<String, Object> loadMulti(Long dataSourceId, List<String> statements) {
         if (dataSourceId == null) throw ApiException.bad("Target data source is required");
+        guardLegacyTarget(dataSourceId);
         if (statements == null || statements.isEmpty()) throw ApiException.bad("No statements to run");
         List<String> cleaned = new java.util.ArrayList<>();
         for (int i = 0; i < statements.size(); i++) {

@@ -1,0 +1,14 @@
+{
+  "sourceDatabaseName": "PROD",
+  "sourceDbid": "REPLACE_WITH_SOURCE_DBID",
+  "sourceResetlogsScn": "REPLACE_WITH_SOURCE_RESETLOGS_SCN",
+  "scope": "WHOLE_CDB_ALL_PDBS",
+  "oracleVersion": "19.24.0.0.0",
+  "minUntilScnExclusive": "REPLACE_WITH_DBA_VERIFIED_LOWER_BOUND",
+  "maxUntilScnExclusive": "REPLACE_WITH_DBA_VERIFIED_UPPER_BOUND",
+  "datafiles": ["1:1", "1:3", "2:5", "3:9"],
+  "pieces": [
+    {"name": "example-control-and-data.bkp", "bytes": 0, "sha256": "REPLACE_WITH_SHA256"},
+    {"name": "example-archived-redo.bkp", "bytes": 0, "sha256": "REPLACE_WITH_SHA256"}
+  ]
+}

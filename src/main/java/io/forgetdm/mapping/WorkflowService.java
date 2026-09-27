@@ -40,6 +40,9 @@ public class WorkflowService {
     private final ObjectMapper json = new ObjectMapper();
     private final ExecutorService runner = Executors.newFixedThreadPool(2);
     private final Map<Long, Boolean> running = new ConcurrentHashMap<>();
+    private io.forgetdm.tasks.TaskAdoptionGuard taskAdoption;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setTaskAdoption(io.forgetdm.tasks.TaskAdoptionGuard guard){taskAdoption=guard;}
 
     public WorkflowService(WorkflowRepository repo, MappingService mappings, DataSourceService dataSources,
                            AuditService audit, OwnershipGuard ownership) {
@@ -112,6 +115,7 @@ public class WorkflowService {
     /** Kick off a run on a background thread; poll GET /{id} for last_run_json progress. */
     public Map<String, Object> run(Long id) {
         WorkflowEntity wf = get(id);
+        if(taskAdoption!=null)taskAdoption.requireUnmanaged("PIPELINE",String.valueOf(id));
         JsonNode steps = parseSteps(wf.getStepsJson());
         for (int i = 0; i < steps.size(); i++) validateStep(steps.get(i), i + 1);
         if (running.putIfAbsent(id, Boolean.TRUE) != null)

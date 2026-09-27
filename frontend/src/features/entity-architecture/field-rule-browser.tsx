@@ -6,7 +6,12 @@ import { IconAlertCircle, IconCheck, IconSearch } from '@tabler/icons-react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 
 import { apiFetch, apiPost } from '@/lib/api';
+import { findSpec, GeneratorParamFields, paramErrors, paramFields, summarizeParams } from '@/features/synthetic/components/generator-params';
+import type { GeneratorSpec } from '@/features/synthetic/types';
 import './field-rule-browser.css';
+
+/** Generators that read other fields of a generated row. Entity Architecture runs stop at preflight for them. */
+export const ROW_DERIVED_GENERATORS = new Set(['TEMPLATE', 'COPY', 'CASE', 'DATE_AFTER', 'LOOKUP', 'API']);
 
 export type FieldRuleCatalogItem = {
   id: string;
@@ -38,10 +43,12 @@ type Props = {
   restrictedTo?: string[];
   contextNote?: string;
   disabled?: boolean;
+  /** Synthetic generator registry with typed settings, so GENERATE uses the same inputs as Synthetic data. */
+  generatorSpecs?: GeneratorSpec[];
   onApply: (selection: { name: string | null; param1: string | null; param2: string | null }) => void;
 };
 
-export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2, fallbackItems, registryPending, registryError, restrictedTo, contextNote, disabled, onApply }: Props) {
+export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2, fallbackItems, registryPending, registryError, restrictedTo, contextNote, disabled, generatorSpecs, onApply }: Props) {
   const label = kind === 'MASK' ? 'Masking function' : 'Generator';
   const title = `Choose ${label.toLowerCase()} for ${column}`;
   const [opened, setOpened] = useState(false);
@@ -88,7 +95,15 @@ export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2
   const selected = items.find((item) => item.name === candidate);
   const stored = items.find((item) => item.name === value);
   const supportedParameters = selected?.parameters.filter((parameter) => parameter.key === 'param1' || parameter.key === 'param2') || [];
-  const missingRequired = selected?.parameters.some((parameter) => parameter.required && !String(parameters[parameter.key as keyof typeof parameters] || '').trim());
+  // GENERATE: the Synthetic registry's typed settings (choices, numbers, dates, weights, Start at ...) when it has them.
+  const typedSpec = kind === 'GENERATE' && selected ? findSpec(generatorSpecs || [], selected.name) : null;
+  const typedFields = typedSpec && Array.isArray(typedSpec.params) ? paramFields(typedSpec) : null;
+  const storedSpec = kind === 'GENERATE' && value ? findSpec(generatorSpecs || [], value) : null;
+  const storedSummary = storedSpec && Array.isArray(storedSpec.params) ? summarizeParams(paramFields(storedSpec), param1, param2).text : null;
+  const rowDerived = kind === 'GENERATE' && Boolean(selected && ROW_DERIVED_GENERATORS.has(selected.name.toUpperCase()));
+  const missingRequired = typedFields
+    ? Object.keys(paramErrors(typedFields, parameters.param1, parameters.param2)).length > 0
+    : selected?.parameters.some((parameter) => parameter.required && !String(parameters[parameter.key as keyof typeof parameters] || '').trim());
   const unsupportedRequired = selected?.parameters.filter((parameter) => parameter.required && parameter.key !== 'param1' && parameter.key !== 'param2') || [];
   const unavailable = Boolean(value && !stored && !catalog.isPending && !registryPending);
   const loading = catalog.isPending && opened;
@@ -125,7 +140,7 @@ export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2
         setOpened(true);
       }}
     ><span>{stored?.label || value || `Browse ${label.toLowerCase()} library`}</span></Button>
-    {value ? <Text size="xs" c="dimmed" className="field-rule-choice-summary">{[param1, param2].filter(Boolean).length ? 'Parameters configured · open to review or change' : 'Open to review compatibility and parameters'}</Text> : null}
+    {value ? <Text size="xs" c="dimmed" className="field-rule-choice-summary">{storedSummary || ([param1, param2].filter(Boolean).length ? 'Parameters configured · open to review or change' : 'Open to review compatibility and parameters')}</Text> : null}
 
     <Modal opened={opened} onClose={() => setOpened(false)} title={title} size="min(1060px, 96vw)" centered closeButtonProps={{ 'aria-label': `Close ${title}` }} classNames={{ body: 'field-rule-browser-body' }}>
       <div className="field-rule-browser">
@@ -151,7 +166,7 @@ export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2
             <Text size="xs" c="dimmed" px="xs" py={6}>{filtered.length} matching {kind === 'MASK' ? 'functions' : 'generators'}</Text>
             {loading ? <div className="field-rule-browser-empty"><Loader size="sm" /><Text size="sm">Loading rule catalogue...</Text></div> : filtered.map((item) => <button type="button" key={item.id} aria-label={`Inspect ${item.label}`} aria-pressed={candidate === item.name} className={`field-rule-browser-result${candidate === item.name ? ' is-selected' : ''}`} onClick={() => inspect(item.name)}>
               <span><b>{item.label}</b><small>{item.description || item.name}</small></span>
-              {value === item.name ? <Badge size="xs" variant="light">Current</Badge> : item.compatibility === 'INCOMPATIBLE' ? <Badge size="xs" color="red">Type mismatch</Badge> : null}
+              {value === item.name ? <Badge size="xs" variant="light">Current</Badge> : item.compatibility === 'INCOMPATIBLE' ? <Badge size="xs" color="red">Type mismatch</Badge> : kind === 'GENERATE' && ROW_DERIVED_GENERATORS.has(item.name.toUpperCase()) ? <Badge size="xs" color="gray" variant="light" style={{ flex: 'none' }}>Synthetic only</Badge> : null}
             </button>)}
             {!loading && !filtered.length ? <div className="field-rule-browser-empty"><IconSearch size={24} /><Text fw={600}>No matching rules</Text><Text size="sm" c="dimmed">Try a different search or category. Existing mappings are unchanged.</Text><Button variant="subtle" size="xs" onClick={() => { setSearch(''); setCategory('All'); }}>Clear search and category</Button></div> : null}
           </section>
@@ -159,19 +174,25 @@ export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2
             {selected && !loading ? <>
               <Group justify="space-between" align="flex-start"><div><Text fw={750} size="lg">{selected.label}</Text><Text size="xs" c="dimmed">{selected.name} · {selected.category || 'Other'}</Text></div><Badge color={selected.compatibility === 'COMPATIBLE' ? 'green' : selected.compatibility === 'INCOMPATIBLE' ? 'red' : 'yellow'}>{selected.compatibility === 'COMPATIBLE' ? 'Type compatible' : selected.compatibility === 'INCOMPATIBLE' ? 'Type mismatch' : 'Review type'}</Badge></Group>
               <Text size="sm">{selected.description || 'No description supplied by the registry.'}</Text>
-              <Alert color={selected.compatibility === 'INCOMPATIBLE' ? 'red' : selected.readiness === 'AVAILABLE' ? 'blue' : 'yellow'} py="xs" title={selected.readiness === 'AVAILABLE' ? 'Available in runtime' : selected.readiness === 'CONTEXT_REQUIRED' ? 'Additional configuration required' : 'Review before execution'}>
+              {rowDerived ? null : <Alert color={selected.compatibility === 'INCOMPATIBLE' ? 'red' : selected.readiness === 'AVAILABLE' ? 'blue' : 'yellow'} py="xs" title={selected.readiness === 'AVAILABLE' ? 'Available in runtime' : selected.readiness === 'CONTEXT_REQUIRED' ? 'Additional configuration required' : 'Review before execution'}>
                 {selected.compatibility === 'INCOMPATIBLE' ? selected.compatibilityReason || `This rule is not compatible with ${dataType}.` : selected.readinessReason || 'Execution-plan validation checks parameters, target constraints and linked-field dependencies.'}
-              </Alert>
+              </Alert>}
+              {rowDerived ? <Alert color="orange" py="xs" title="Not run by Entity Architecture operations yet">
+                {selected.name} builds its value from other fields of a generated row. Entity copies and generation runs stop at preflight when a field uses it, so it cannot be applied here. Use it in a Synthetic data design, or pick a standalone generator.
+              </Alert> : null}
               {selected.dependencies?.length ? <div><Text size="xs" fw={700}>Dependencies</Text>{selected.dependencies.map((dependency) => <Text key={dependency} size="sm">{dependency}</Text>)}</div> : null}
               {selected.example ? <div className="field-rule-browser-example"><Text size="xs" c="dimmed">Illustrative example · not a preview</Text><Text size="sm">{selected.example}</Text></div> : null}
               <div className="field-rule-browser-parameters"><Text fw={700} size="sm">Parameters</Text>
-                {supportedParameters.map((parameter) => <TextInput key={parameter.key} label={parameter.label} required={parameter.required} description={parameter.required ? 'Required' : 'Optional'} placeholder={parameter.placeholder || ''} value={parameters[parameter.key as keyof typeof parameters]} onChange={(event) => { const next = event.currentTarget.value; setParameters((current) => ({ ...current, [parameter.key]: next })); }} />)}
-                {!supportedParameters.length ? <Text size="sm" c="dimmed">No configurable parameters are listed for this rule.</Text> : null}
-                {missingRequired ? <Text size="xs" c="red">Complete the required parameters before applying.</Text> : null}
+                {rowDerived ? <Text size="sm" c="dimmed">Configured in a Synthetic data design, where the other fields of the row exist.</Text> : typedFields ? <GeneratorParamFields fields={typedFields} param1={parameters.param1} param2={parameters.param2}
+                  onChange={(patch) => setParameters((current) => ({ ...current, ...patch }))} /> : <>
+                  {supportedParameters.map((parameter) => <TextInput key={parameter.key} label={parameter.label} required={parameter.required} description={parameter.required ? 'Required' : 'Optional'} placeholder={parameter.placeholder || ''} value={parameters[parameter.key as keyof typeof parameters]} onChange={(event) => { const next = event.currentTarget.value; setParameters((current) => ({ ...current, [parameter.key]: next })); }} />)}
+                  {!supportedParameters.length ? <Text size="sm" c="dimmed">No configurable parameters are listed for this rule.</Text> : null}
+                </>}
+                {missingRequired && !rowDerived ? <Text size="xs" c="red">{typedFields ? 'Fix the settings above before applying.' : 'Complete the required parameters before applying.'}</Text> : null}
                 {unsupportedRequired.length ? <Text size="xs" c="red">This rule requires configuration not supported in this field editor: {unsupportedRequired.map((parameter) => parameter.label).join(', ')}. Configure it through its governed design instead.</Text> : null}
               </div>
               <div ref={samplesRef} className="field-rule-browser-samples">
-                <Group justify="space-between"><Text fw={700} size="sm">Test the rule</Text><Button size="xs" variant="light" disabled={selected.compatibility === 'INCOMPATIBLE' || Boolean(missingRequired)} loading={preview.isPending && previewCurrent} onClick={() => preview.mutate({ kind, name: selected.name, ...parameters, dataType, count: 3 })}>Try with sample data</Button></Group>
+                <Group justify="space-between"><Text fw={700} size="sm">Test the rule</Text><Button size="xs" variant="light" disabled={selected.compatibility === 'INCOMPATIBLE' || rowDerived || Boolean(missingRequired)} loading={preview.isPending && previewCurrent} onClick={() => preview.mutate({ kind, name: selected.name, ...parameters, dataType, count: 3 })}>Try with sample data</Button></Group>
                 <Text size="xs" c="dimmed">Uses fabricated values only. No source database reads, hosted AI, or saved data changes.</Text>
                 {previewCurrent && preview.isError ? <Alert color="yellow" py="xs">Preview is unavailable. Your mapping has not changed. {preview.error instanceof Error ? preview.error.message : 'Try again later.'}</Alert> : null}
                 {previewCurrent && preview.data ? <div aria-live="polite">
@@ -185,7 +206,7 @@ export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2
         </div>
         <footer className="field-rule-browser-footer">
           <Button variant="subtle" color="red" disabled={!value} onClick={() => { onApply({ name: null, param1: null, param2: null }); setOpened(false); }}>Clear selection</Button>
-          <Group gap="xs"><Button variant="default" onClick={() => setOpened(false)}>Cancel</Button><Button leftSection={<IconCheck size={15} />} disabled={!selected || loading || selected.compatibility === 'INCOMPATIBLE' || Boolean(missingRequired)} onClick={() => {
+          <Group gap="xs"><Button variant="default" onClick={() => setOpened(false)}>Cancel</Button><Button leftSection={<IconCheck size={15} />} disabled={!selected || loading || selected.compatibility === 'INCOMPATIBLE' || rowDerived || Boolean(missingRequired)} onClick={() => {
             if (!selected) return;
             onApply({ name: selected.name, param1: parameters.param1 || null, param2: parameters.param2 || null });
             setOpened(false);

@@ -61,8 +61,20 @@ public class FlowConnectionCatalog {
         if (DEMO_ID.equals(id) && demo.enabled()) return demoConnection();
         if (ArchitectureDemoBank.CONNECTION_ID.equals(id) && architectureDemo != null && architectureDemo.enabled()) return architectureDemoConnection();
         Connection connection = id == null ? null : configured.get(id);
-        if (connection == null) throw ApiException.notFound("API flow connection is not available");
+        if (connection == null) throw ApiException.notFound(unavailable(id));
         return connection;
+    }
+
+    /** Says which switch turns the connection on; the id comes from a saved flow, so it is clipped and printable only. */
+    static String unavailable(String id) {
+        if (DEMO_ID.equals(id)) return "API flow connection is not available: the banking demo API is off. "
+                + "Start the backend with FORGETDM_API_FLOW_DEMO_ENABLED=true to use it.";
+        if (ArchitectureDemoBank.CONNECTION_ID.equals(id)) return "API flow connection is not available: the architecture demo API is off. "
+                + "Start the backend with FORGETDM_ARCHITECTURE_API_DEMO_ENABLED=true (or FORGETDM_API_FLOW_DEMO_ENABLED=true) to use it.";
+        if (id == null || id.isBlank()) return "API flow connection is not available: choose a connection in Flow settings.";
+        String shown = id.replaceAll("[^A-Za-z0-9._-]", "?");
+        if (shown.length() > 64) shown = shown.substring(0, 64) + "…";
+        return "API flow connection is not available: '" + shown + "' is not configured in FORGETDM_API_FLOW_CONNECTIONS on this backend.";
     }
 
     /** A public record is never authority to supply a different host or turn on demo privileges. */

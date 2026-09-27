@@ -187,6 +187,32 @@ class VirtualizationSecurityTest {
     }
 
     @Test
+    void typedTimestampFailureSurvivesWorkerAndAuthorizedViewWithoutRevealingValues() {
+        Fixture f = new Fixture();
+        String id = as(ALICE, () -> f.service.submitOperation("PROVISION", "Timestamp fixture", Set.of(1L), Set.of(), Set.of(),
+                () -> { throw VirtualizationFailure.invalidTimestamp("customers", "created_at"); }));
+        assertThrows(VirtualizationFailure.class, () -> f.work.get(id).get());
+        f.views.put(id, Map.of("id", id, "error", "private-raw-value", "errorCode", VirtualizationFailure.INVALID_TIMESTAMP,
+                "errorTable", "customers", "errorColumn", "created_at"));
+        String message = String.valueOf(as(ALICE, () -> f.service.operation(id)).get("error"));
+        assertTrue(message.contains("customers.created_at"));
+        assertFalse(message.contains("private-raw-value"));
+        assertThrows(ApiException.class, () -> as(BOB, () -> f.service.operation(id)));
+    }
+
+    @Test
+    void timestampPreflightStopsProvisionBeforeAnyTargetConnectionOrRegistration() {
+        Fixture f = new Fixture();
+        var manifest = mock(SnapshotManifest.class);
+        when(f.engine.loadManifest("manifest-10")).thenReturn(manifest);
+        doThrow(VirtualizationFailure.invalidTimestamp("customers", "created_at")).when(f.engine).validateRestore(manifest);
+        assertThrows(VirtualizationFailure.class, () -> as(ALICE, () -> f.service.provision(10L, "new-vdb", 11L, null, null)));
+        verifyNoInteractions(f.connections);
+        verify(f.vdbs, never()).save(any());
+        verify(f.ops).stage("Validating snapshot content and timestamps");
+    }
+
+    @Test
     void failedProviderRestoreIsNotLeftAdvertisedActive() {
         Fixture f = new Fixture();
         f.aliceVdb.setProvider("CONTAINER");

@@ -37,10 +37,10 @@ public class EntityRuleCatalogService {
     }
 
     private static final String SCALAR_READY = "Scalar implementation available. Parameters, column constraints and the governed execution plan still require validation.";
-    private static final Set<String> TEXT_GENERATORS = words("FIRST_NAME LAST_NAME FULL_NAME MALE_FIRST_NAME FEMALE_FIRST_NAME FIRST_NAME_BY_LOCALE LAST_NAME_BY_LOCALE FULL_NAME_BY_LOCALE USERNAME EMAIL PHONE PHONE_US SSN GENDER GENDER_WEIGHTED STREET_ADDRESS CITY STATE ZIP GEO_TRIPLET COUNTRY_CODE CITY_BY_COUNTRY STATE_BY_COUNTRY POSTAL_BY_COUNTRY ADDRESS_BY_COUNTRY CREDIT_CARD_VISA CREDIT_CARD_MC CREDIT_CARD_AMEX CREDIT_CARD_DISCOVER CREDIT_CARD_JCB CREDIT_CARD_DINERS CREDIT_CARD_UNIONPAY ACCOUNT_NUMBER ROUTING_NUMBER_US IBAN_LIKE IBAN BIC ALPHA NUMERIC_STRING ALPHANUMERIC STATUS COMPANY PRODUCT_SKU ORDER_STATUS PAYMENT_STATUS LOREM_WORD LOREM_SENTENCE DOMAIN URL IPV4 IPV6 MAC_ADDRESS PATTERN");
+    private static final Set<String> TEXT_GENERATORS = words("FIRST_NAME LAST_NAME FULL_NAME MALE_FIRST_NAME FEMALE_FIRST_NAME FIRST_NAME_BY_LOCALE LAST_NAME_BY_LOCALE FULL_NAME_BY_LOCALE USERNAME EMAIL PHONE PHONE_US SSN GENDER GENDER_WEIGHTED STREET_ADDRESS CITY STATE ZIP GEO_TRIPLET COUNTRY_CODE CITY_BY_COUNTRY STATE_BY_COUNTRY POSTAL_BY_COUNTRY ADDRESS_BY_COUNTRY CREDIT_CARD CARD_EXPIRY CREDIT_CARD_VISA CREDIT_CARD_MC CREDIT_CARD_AMEX CREDIT_CARD_DISCOVER CREDIT_CARD_JCB CREDIT_CARD_DINERS CREDIT_CARD_UNIONPAY ACCOUNT_NUMBER ROUTING_NUMBER_US IBAN_LIKE IBAN BIC ALPHA NUMERIC_STRING ALPHANUMERIC STATUS COMPANY PRODUCT_SKU ORDER_STATUS PAYMENT_STATUS LOREM_WORD LOREM_SENTENCE DOMAIN URL IPV4 IPV6 MAC_ADDRESS PATTERN");
     private static final Set<String> INTEGER_GENERATORS = words("AGE INT_RANGE HTTP_STATUS NORMAL_INT");
     private static final Set<String> DECIMAL_GENERATORS = words("LATITUDE LONGITUDE CURRENCY_USD RISK_SCORE DECIMAL_RANGE PERCENT NORMAL_DECIMAL");
-    private static final Set<String> DATE_GENERATORS = words("DOB_ADULT DATE_RECENT DATE_BETWEEN DATE_FUTURE DATE_AFTER");
+    private static final Set<String> DATE_GENERATORS = words("DOB_ADULT DATE_OF_BIRTH DATE_RECENT DATE_BETWEEN DATE_FUTURE DATE_AFTER");
     private static final Set<String> CONTEXT_GENERATORS = words("API TEMPLATE COPY LOOKUP CASE DATE_AFTER");
     private static final Set<String> REQUIRED_GENERATOR_PARAM1 = words("API TEMPLATE COPY LOOKUP CASE DATE_AFTER PATTERN");
 
@@ -201,8 +201,23 @@ public class EntityRuleCatalogService {
     private static Metadata generatorMetadata(Generators.GeneratorSpec spec) {
         String name = spec.name();
         List<Parameter> parameters = new ArrayList<>();
-        if (spec.param1() != null && !spec.param1().isBlank()) parameters.add(p(1, generatorParameterLabel(name, 1, spec.param1()), REQUIRED_GENERATOR_PARAM1.contains(name), spec.param1()));
-        if (spec.param2() != null && !spec.param2().isBlank()) parameters.add(p(2, generatorParameterLabel(name, 2, spec.param2()), name.equals("CASE"), spec.param2()));
+        List<io.forgetdm.core.synth.GeneratorParameters.Field> typed = io.forgetdm.core.synth.GeneratorParameters.of(name);
+        for (int slot = 1; slot <= 2; slot++) {
+            final int s = slot;
+            String described = slot == 1 ? spec.param1() : spec.param2();
+            var field = typed.stream().filter(f -> f.slot() == s).findFirst().orElse(null);
+            boolean hasText = described != null && !described.isBlank();
+            if (field == null && !hasText) continue;
+            boolean legacyRequired = slot == 1 ? REQUIRED_GENERATOR_PARAM1.contains(name) : name.equals("CASE");
+            // Typed settings give the same labels and placeholders as the Synthetic designer. A shifted
+            // field (SEQUENCE "Start at") is shown differently from what is stored, so the raw slot keeps
+            // the spec's own wording here.
+            boolean useTyped = field != null && (field.shift() == null || field.shift() == 0) && !LEGACY_LABELS.contains(name);
+            String label = useTyped ? field.label() : generatorParameterLabel(name, slot, hasText ? described : field.label());
+            String placeholder = field != null && field.placeholder() != null && !field.placeholder().isBlank() && useTyped
+                    ? field.placeholder() : hasText ? described : field == null || field.defaultValue() == null ? "" : field.defaultValue();
+            parameters.add(p(slot, label, legacyRequired || (field != null && field.required()), placeholder));
+        }
         String types = TEXT_GENERATORS.contains(name) ? "TEXT" : INTEGER_GENERATORS.contains(name) ? "INTEGER,DECIMAL,TEXT"
                 : DECIMAL_GENERATORS.contains(name) ? "DECIMAL,TEXT" : DATE_GENERATORS.contains(name) ? "DATE,TIMESTAMP,TEXT"
                 : switch (name) {
@@ -223,7 +238,7 @@ public class EntityRuleCatalogService {
                 default -> "TEXT";
             }).toList());
             if (Set.of("DATE_SEQUENCE", "BUSINESS_DATE", "MONTH_END", "LEAP_DAY").contains(name)) types = "DATE,TIMESTAMP,TEXT";
-            if (name.equals("UTC_TIMESTAMP")) types = "TIMESTAMP,TEXT";
+            if (Set.of("UTC_TIMESTAMP", "TIMESTAMP_SEQUENCE", "BUSINESS_HOURS_TIMESTAMP").contains(name)) types = "TIMESTAMP,TEXT";
             if (name.equals("UUID_V4")) types = "UUID,TEXT";
         }
         Metadata meta = m(spec.category(), spec.description(), types, spec.example(), parameters.toArray(Parameter[]::new));
@@ -235,6 +250,10 @@ public class EntityRuleCatalogService {
         return meta;
     }
 
+    /** Generators whose Entity Architecture labels predate typed settings and are part of the catalog contract. */
+    private static final Set<String> LEGACY_LABELS = Set.of("NORMAL_INT", "NORMAL_DECIMAL", "PADDED_SEQUENCE",
+            "GENDER_WEIGHTED", "WEIGHTED", "ENUM", "STATUS", "API", "COPY", "LOOKUP", "CASE", "DATE_AFTER", "TEMPLATE", "PATTERN", "IBAN");
+
     private static String generatorParameterLabel(String name, int index, String fallback) {
         return switch (name) {
             case "NORMAL_INT", "NORMAL_DECIMAL" -> index == 1 ? "Mean" : "Standard deviation";
@@ -245,7 +264,7 @@ public class EntityRuleCatalogService {
             case "COPY" -> "Source column";
             case "LOOKUP" -> index == 1 ? "Parent column / modifier" : "Foreign-key column";
             case "CASE" -> index == 1 ? "Condition column" : "Value mapping";
-            case "DATE_AFTER" -> index == 1 ? "Reference date column" : "Maximum days after";
+            case "DATE_AFTER" -> index == 1 ? "Reference date column" : "Up to how much later (days, or e.g. 8h / 90m)";
             case "TEMPLATE" -> "Row-value template";
             case "PATTERN" -> "Character pattern";
             case "IBAN" -> index == 1 ? "Country" : "Output format";

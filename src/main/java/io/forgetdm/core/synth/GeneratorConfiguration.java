@@ -18,6 +18,16 @@ public final class GeneratorConfiguration {
         switch (fn) {
             case "INT_RANGE" -> integerRange(fn, p1, p2, 0, 100);
             case "AGE" -> integerRange(fn, p1, p2, 18, 79);
+            case "DATE_OF_BIRTH" -> {
+                integerRange(fn, p1, p2, 18, 80);
+                if (integer(p1, 18, fn + " minimum") < 0 || integer(p2, 80, fn + " maximum") > 130)
+                    throw bad("DATE_OF_BIRTH ages must be between 0 and 130");
+            }
+            case "CARD_EXPIRY" -> {
+                integerRange(fn, p1, p2, 1, 60);
+                if (integer(p1, 1, fn + " minimum") < -120 || integer(p2, 60, fn + " maximum") > 240)
+                    throw bad("CARD_EXPIRY months must be between -120 and 240");
+            }
             case "DECIMAL_RANGE" -> decimalRange(fn, p1, p2, 0, 1000);
             case "LATITUDE" -> {
                 decimalRange(fn, p1, p2, 24.5, 49.5);
@@ -36,6 +46,20 @@ public final class GeneratorConfiguration {
                     throw bad("NORMAL_INT mean must fit a signed 32-bit integer");
                 if (number(p2, 1, fn + " standard deviation") < 0)
                     throw bad(fn + " standard deviation must be non-negative");
+            }
+            case "SSN" -> {
+                choice(p1, "SSN format", Set.of("DASHED", "DIGITS", "SPACES"));
+                choice(p2, "SSN range", Set.of("VALID", "NEVER_ISSUED"));
+            }
+            case "CREDIT_CARD" -> {
+                String mix = p1 == null ? Generators.CARD_MIX_DEFAULT : p1;
+                validateWeights(mix);
+                for (String part : mix.split("\\|", -1)) {
+                    String brand = part.substring(0, part.indexOf(':')).trim().toUpperCase(Locale.ROOT);
+                    if (!Generators.CARD_BRANDS.containsKey(brand))
+                        throw bad("CREDIT_CARD brand '" + brand + "' is not supported; use " + String.join(", ", new java.util.TreeSet<>(Generators.CARD_BRANDS.keySet())));
+                }
+                if (p2 != null) choice(p2.trim().toUpperCase(Locale.ROOT), "CREDIT_CARD format", Set.of("DIGITS", "SPACES", "DASHES"));
             }
             case "WEIGHTED", "GENDER_WEIGHTED" -> validateWeights(p1 == null
                     ? (fn.equals("WEIGHTED") ? "A:1" : "F:50|M:50|X:0") : p1);
@@ -65,7 +89,8 @@ public final class GeneratorConfiguration {
             case "COPY", "LOOKUP" -> required(p1, fn + " requires a referenced column");
             case "DATE_AFTER" -> {
                 required(p1, "DATE_AFTER requires a referenced date column");
-                boundedInteger(p2, 365, 0, Integer.MAX_VALUE - 1, "DATE_AFTER maximum days");
+                if (p2 != null && !p2.trim().matches("(?i)\\d{1,9}\\s*[mhd]?"))
+                    throw bad("DATE_AFTER amount must be a whole number, optionally followed by m (minutes), h (hours) or d (days), e.g. 30, 8h or 90m");
             }
             case "TEMPLATE" -> {
                 required(p1, "TEMPLATE requires an expression");

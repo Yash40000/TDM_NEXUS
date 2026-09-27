@@ -40,6 +40,9 @@ import java.util.stream.Collectors;
 
 @Service
 public class BusinessEntityEnterpriseService {
+    private io.forgetdm.environment.EnvironmentService environments;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setEnvironments(io.forgetdm.environment.EnvironmentService service) { environments=service; }
     private static final long ARCHITECTURE_SHARED_GENERATION_MAX_LOGICAL_ROWS = 500_000L;
     private static final Set<String> SOURCE_DEPENDENT_SYNTHETIC_GENERATORS = Set.of(
             "API", "TEMPLATE", "COPY", "LOOKUP", "CASE", "DATE_AFTER");
@@ -265,7 +268,11 @@ public class BusinessEntityEnterpriseService {
                                        List<ApplicationTargetRequest> applicationTargets,
                                        Integer maxRows,
                                        String generationDatasetMode,
-                                       Long reuseGenerationPlanId) {
+                                       Long reuseGenerationPlanId, Long environmentId) {
+        public ExecutionPlanRequest(String n,String op,String src,String dst,String mode,Long issue,Long look,Long capsule,
+                                    List<ApplicationTargetRequest> targets,Integer rows,String generation,Long reuse) {
+            this(n,op,src,dst,mode,issue,look,capsule,targets,rows,generation,reuse,null);
+        }
         public ExecutionPlanRequest(String name, String operationType, String sourceEnvironment,
                                     String targetEnvironment, String mode, Long issuePackageId,
                                     Long lookalikeProfileId, Long capsuleInstanceId,
@@ -567,6 +574,20 @@ public class BusinessEntityEnterpriseService {
         String planMode = upperDefault(request == null ? null : request.mode(), "PLAN_ONLY");
         boolean template = "TEMPLATE".equals(planMode);
         Integer maxRows = normalizedMaxRows(request == null ? null : request.maxRows());
+        Long environmentId=request==null?null:request.environmentId();
+        var environment=environments==null?null:environments.guardTargets(environmentId,
+                "SYNTHETIC".equals(operation)?io.forgetdm.environment.EnvironmentService.Action.GENERATE:
+                        "EXTRACT_ONLY".equals(operation)?io.forgetdm.environment.EnvironmentService.Action.EXTRACT:io.forgetdm.environment.EnvironmentService.Action.LOAD,
+                environmentGuardVolume(environmentId, maxRows),null,request==null || request.applicationTargets()==null?List.of():request.applicationTargets().stream()
+                        .filter(a->a.targetDataSourceId()!=null).map(a->new io.forgetdm.environment.EnvironmentService.Route(a.systemName(),a.targetDataSourceId(),a.targetSchema())).toList());
+        if(environment!=null && environment.defaultPolicyId()!=null && request.applicationTargets()!=null) {
+            List<ApplicationTargetRequest> routes=request.applicationTargets().stream().map(a->new ApplicationTargetRequest(
+                    a.datasetId(),a.systemName(),a.targetDataSourceId(),a.targetSchema(),a.policyId()==null?environment.defaultPolicyId():a.policyId(),
+                    a.loadAction(),a.targetPrep(),a.batchSize(),a.required(),a.targetTableMappings(),a.targetColumnMappings(),a.loaderStrategy(),
+                    a.validationRules(),a.targetType(),a.outputConfiguration(),a.confirmInPlaceSubsetDelete())).toList();
+            request=new ExecutionPlanRequest(request.name(),request.operationType(),request.sourceEnvironment(),environment.name(),request.mode(),
+                    request.issuePackageId(),request.lookalikeProfileId(),request.capsuleInstanceId(),routes,request.maxRows(),request.generationDatasetMode(),request.reuseGenerationPlanId(),environmentId);
+        }
         ArchitectureExecutionContext architecture = architectureExecutionContext(detail, operation);
         if (architecture.configured() && !"PUBLISHED".equalsIgnoreCase(architecture.status())) {
             throw ApiException.conflict("Publish the Entity Architecture before creating an execution plan. "
@@ -595,8 +616,13 @@ public class BusinessEntityEnterpriseService {
         plan.put("tablePlans", architecture.tablePlans());
         plan.put("mode", planMode);
         plan.put("template", template);
+        if (template && request != null) plan.put("templateRequest", request);
         plan.put("sourceEnvironment", blank(request == null ? null : request.sourceEnvironment()));
         plan.put("targetEnvironment", blank(request == null ? null : request.targetEnvironment()));
+        if(environment!=null) {
+            plan.put("environmentId",environment.id()); plan.put("environmentRevision",environment.revision());
+            plan.put("targetEnvironment",environment.name()); plan.put("defaultPolicyId",environment.defaultPolicyId());
+        }
         plan.put("issuePackageId", request == null ? null : request.issuePackageId());
         plan.put("lookalikeProfileId", request == null ? null : request.lookalikeProfileId());
         plan.put("maxRows", maxRows);
@@ -658,6 +684,7 @@ public class BusinessEntityEnterpriseService {
                 request == null ? null : request.lookalikeProfileId(), approved, writeJson(plan), writeJson(validation),
                 writeJson(strategies), currentUsername(), ts(Instant.now()));
         audit.log("system", "BUSINESS_ENTITY_EXECUTION_PLAN_CREATE", "entity=" + detail.entity().getName() + " plan=" + id);
+        if(environmentId!=null) jdbc.update("UPDATE be_entity_execution_plans SET environment_id=? WHERE id=?",environmentId,id);
         executionLog(entityId, id, null, null, null, "COORDINATOR", null, null,
                 "PLAN_CREATED", "INFO", createdStatus, "Execution plan created", null,
                 Map.of("operationType", operation, "applicationCount", applicationSlices.size()));
@@ -789,6 +816,19 @@ public class BusinessEntityEnterpriseService {
         BusinessEntityService.BusinessEntityDetail detail = entities.getDetail(entityId);
         assertFrozenArchitectureStillCurrent(plan, detail);
         request = effectiveLaunchRequest(plan, request);
+        if(environments!=null) {
+            var actual=new ArrayList<io.forgetdm.environment.EnvironmentService.Route>();
+            if(request!=null && request.targetDataSourceId()!=null) actual.add(new io.forgetdm.environment.EnvironmentService.Route("default",request.targetDataSourceId(),request.targetSchema()));
+            if(request!=null && request.applicationTargets()!=null) for(var a:request.applicationTargets()) if(a.targetDataSourceId()!=null)
+                actual.add(new io.forgetdm.environment.EnvironmentService.Route(a.systemName(),a.targetDataSourceId(),a.targetSchema()));
+            var checked=environments.guardTargets(num(frozenPlan.get("environmentId")),canonicalOperation(safe((String)plan.get("operationType"))).startsWith("SYNTHETIC")
+                    ?io.forgetdm.environment.EnvironmentService.Action.GENERATE:"EXTRACT_ONLY".equals(canonicalOperation(safe((String)plan.get("operationType"))))
+                    ?io.forgetdm.environment.EnvironmentService.Action.EXTRACT:io.forgetdm.environment.EnvironmentService.Action.LOAD,
+                    environmentGuardVolume(num(frozenPlan.get("environmentId")), request!=null && request.rowCount()!=null
+                            ? request.rowCount() : request==null || request.maxRows()==null ? null : request.maxRows().longValue()),null,actual);
+            if(checked!=null && !Objects.equals(num(frozenPlan.get("environmentRevision")),(long)checked.revision()))
+                throw ApiException.conflict("Environment changed after planning; build a fresh execution plan");
+        }
         if (request != null) {
             references.dataSource(request.targetDataSourceId());
             references.policy(request.policyId());
@@ -987,6 +1027,40 @@ public class BusinessEntityEnterpriseService {
         throw ApiException.conflict(errors.isEmpty()
                 ? "Execution plan preflight failed. Resolve the plan errors and build a new plan before launch."
                 : "Execution plan preflight failed: " + String.join(" ", errors));
+    }
+
+    /** Templates are reusable designs, never reusable approval. Recompile with current guards on each run. */
+    public Map<String, Object> instantiateTaskTemplate(Long templateId, Long environmentId, int count, String taskRunId) {
+        Map<String,Object> stored=executionPlan(templateId);
+        if(!executionPlanIsTemplate(stored)) throw ApiException.bad("Choose a saved entity job template");
+        Map<String,Object> frozen=readJsonObject(stored.get("planJson"));
+        Long entityId=num(stored.get("entityId"));
+        var current=architectureExecutionContext(entities.getDetail(entityId),String.valueOf(stored.get("operationType")));
+        if(!Objects.equals(num(frozen.get("architectureVersionNo")),num(current.versionNo())))
+            throw ApiException.conflict("Architecture changed since this template was saved. Review and save the template again.");
+        ExecutionPlanRequest original;
+        if(frozen.get("templateRequest")!=null) original=json.convertValue(frozen.get("templateRequest"),ExecutionPlanRequest.class);
+        else {
+            // Upgrade legacy template snapshots without losing any application routing/mapping settings.
+            List<ApplicationTargetRequest> targets=new ArrayList<>();
+            for(Object item:(List<?>)frozen.getOrDefault("applicationSlices",List.of())) {
+                JsonNode slice=json.valueToTree(item);
+                if(slice.path("datasetId").isMissingNode() || slice.path("datasetId").isNull())
+                    throw ApiException.bad("This legacy template has a non-database slice. Re-save it to capture its complete task request.");
+                var route=json.createObjectNode();
+                for(String key:List.of("datasetId","targetDataSourceId","targetSchema","policyId","loadAction","targetPrep","batchSize","required","targetTableMappings","targetColumnMappings","validationRules","targetType","outputConfiguration","confirmInPlaceSubsetDelete"))
+                    if(slice.has(key))route.set(key,slice.get(key));
+                route.set("systemName",slice.path("label"));route.set("loaderStrategy",slice.path("requestedLoaderStrategy"));
+                targets.add(json.convertValue(route,ApplicationTargetRequest.class));
+            }
+            if(targets.isEmpty())throw ApiException.bad("Re-save this legacy template so its complete application targets are retained");
+            original=new ExecutionPlanRequest(String.valueOf(stored.get("name")),String.valueOf(stored.get("operationType")),
+                    mapText(frozen,"sourceEnvironment"),mapText(frozen,"targetEnvironment"),"PLAN_ONLY",num(frozen.get("issuePackageId")),
+                    num(frozen.get("lookalikeProfileId")),num(readJsonObject(stored.get("validationJson")).get("capsuleInstanceId")),targets,count,
+                    mapText(frozen,"generationDatasetMode"),num(frozen.get("reuseGenerationPlanId")),environmentId);
+        }
+        return createExecutionPlan(entityId,new ExecutionPlanRequest(original.name()+" / task "+taskRunId,original.operationType(),original.sourceEnvironment(),original.targetEnvironment(),"PLAN_ONLY",
+                original.issuePackageId(),original.lookalikeProfileId(),original.capsuleInstanceId(),original.applicationTargets(),count,original.generationDatasetMode(),original.reuseGenerationPlanId(),environmentId));
     }
 
     public Map<String, Object> executionPlan(Long planId) {
@@ -1733,7 +1807,8 @@ public class BusinessEntityEnterpriseService {
         boolean deleteExistingByKey = !"APPEND".equals(prep) && !"INSERT".equals(prep);
         Map<String, Object> provisioned = capsules.provisionToTarget(capsuleInstanceId,
                 new BusinessEntityCapsuleService.ProvisionFromCapsuleRequest(
-                        request.targetDataSourceId(), blank(request.targetSchema()), deleteExistingByKey));
+                        request.targetDataSourceId(), blank(request.targetSchema()), deleteExistingByKey,
+                        num(readJsonObject(plan.get("planJson")).get("environmentId"))));
         String runId = "microdb-" + capsuleInstanceId + "-v" + provisioned.get("version")
                 + "-" + Instant.now().toEpochMilli();
         Map<String, Object> result = new LinkedHashMap<>(provisioned);
@@ -2177,6 +2252,10 @@ public class BusinessEntityEnterpriseService {
                 : slice.batchSize());
         spec.put("businessEntityId", detail.entity().getId());
         spec.put("executionPlanId", plan.get("id"));
+        if(frozenPlan.get("environmentId")!=null) {
+            spec.put("environmentId",frozenPlan.get("environmentId"));
+            spec.put("environmentRevision",frozenPlan.get("environmentRevision"));
+        }
         spec.put("applicationSlice", slice.sliceKey());
         spec.put("applicationSliceLabel", slice.label());
         spec.put("applicationSliceNo", sliceNo);
@@ -3682,6 +3761,16 @@ public class BusinessEntityEnterpriseService {
         return maxRows;
     }
 
+    private static long environmentGuardVolume(Long environmentId, Number rows) {
+        if (rows == null && environmentId != null) {
+            throw ApiException.bad("This managed environment has a per-task quota. "
+                    + "Enter a driver row limit within that quota before building or launching the plan.");
+        }
+        // Zero is only used for the unmanaged-target check, which does not authorize
+        // an environment or bypass its quota. Never unbox a missing optional limit.
+        return rows == null ? 0L : rows.longValue();
+    }
+
     private static String provisioningMode(String operation) {
         return switch (canonicalOperation(operation)) {
             case "EXTRACT_ONLY" -> "PASSTHROUGH";
@@ -3805,11 +3894,7 @@ public class BusinessEntityEnterpriseService {
             List<Map<String, Object>> resolvedRules = resolveFieldActions(architecture.fieldRules(), operation);
             List<String> missingRelationshipMappings = missingSyntheticRelationshipScalarMappings(
                     architecture.relationships(), resolvedRules);
-            List<String> invalidGenerators = resolvedRules.stream()
-                    .filter(rule -> "GENERATE".equalsIgnoreCase(String.valueOf(rule.get("executionAction"))))
-                    .filter(rule -> !hasCopySafeSyntheticGenerator(rule))
-                    .map(rule -> String.valueOf(rule.get("table")) + "." + String.valueOf(rule.get("column")))
-                    .toList();
+            List<String> invalidGenerators = rowDerivedGeneratorFields(resolvedRules, true);
             boolean mappingReady = architecture.configured() && !resolvedRules.isEmpty()
                     && missingRelationshipMappings.isEmpty() && invalidGenerators.isEmpty();
             String message;
@@ -3821,15 +3906,21 @@ public class BusinessEntityEnterpriseService {
             } else if (resolvedRules.isEmpty()) {
                 message = "Configure explicit generators for the Entity Architecture fields before synthetic generation.";
             } else if (!invalidGenerators.isEmpty()) {
-                message = "Configure copy-safe generators for: " + String.join(", ", invalidGenerators) + ".";
+                message = ROW_DERIVED_MESSAGE + String.join(", ", invalidGenerators) + ".";
             } else {
                 message = resolvedRules.size() + " explicit Entity Architecture field generator(s) are frozen into this plan.";
             }
             checks.add(preflight("ARCHITECTURE_GENERATION_MAPPING", mappingReady ? "PASSED" : "FAILED", message));
         }
         String mode = resolvedProvisioningMode(operation, architecture.planMode());
-        checks.add(preflight("FIELD_ACTION_MODE", "PASSED",
-                "Provisioning will use explicit " + mode + " actions; unconfigured fields resolve to PASSTHROUGH."));
+        // Row-derived generators read other fields of a generated row; an entity copy has no such row, so
+        // they would write NULL. Say so before the run instead of after it.
+        List<String> rowDerived = "SYNTHETIC".equals(canonicalOperation(operation)) ? List.of()
+                : rowDerivedGeneratorFields(resolveFieldActions(architecture.fieldRules(), operation), false);
+        checks.add(rowDerived.isEmpty()
+                ? preflight("FIELD_ACTION_MODE", "PASSED",
+                        "Provisioning will use explicit " + mode + " actions; unconfigured fields resolve to PASSTHROUGH.")
+                : preflight("FIELD_ACTION_MODE", "FAILED", ROW_DERIVED_MESSAGE + String.join(", ", rowDerived) + "."));
         checks.add(preflight("FILTER_VALIDATION", "PASSED",
                 "Saved table WHERE clauses and structured criteria are validated before physical planning."));
         if ("SYNTHETIC".equals(canonicalOperation(operation))) {
@@ -3923,6 +4014,19 @@ public class BusinessEntityEnterpriseService {
         return activeEndpoints.entrySet().stream()
                 .filter(entry -> !scalarMappings.contains(entry.getKey()))
                 .map(Map.Entry::getValue)
+                .toList();
+    }
+
+    static final String ROW_DERIVED_MESSAGE = "Row-derived generators (TEMPLATE, COPY, CASE, DATE_AFTER, LOOKUP, API) "
+            + "are not run by Entity Architecture operations yet; choose a standalone generator for: ";
+
+    /** GENERATE rules whose generator reads other row fields (and, when asked, ones with no generator at all). */
+    private static List<String> rowDerivedGeneratorFields(List<Map<String, Object>> rules, boolean includeMissing) {
+        return rules.stream()
+                .filter(rule -> "GENERATE".equalsIgnoreCase(String.valueOf(rule.get("executionAction"))))
+                .filter(rule -> (includeMissing || blank(mapText(rule, "generator")) != null) && !hasCopySafeSyntheticGenerator(rule))
+                .map(rule -> String.valueOf(rule.get("table")) + "." + String.valueOf(rule.get("column"))
+                        + (blank(mapText(rule, "fieldPath")) == null ? "" : " " + mapText(rule, "fieldPath")))
                 .toList();
     }
 
@@ -4513,6 +4617,8 @@ public class BusinessEntityEnterpriseService {
         JsonNode slices = frozenPlan.path("applicationSlices");
         Integer frozenMaxRows = frozenPlan.path("maxRows").canConvertToInt()
                 ? frozenPlan.path("maxRows").intValue() : null;
+        boolean frozenRowLimit = frozenMaxRows != null || (frozenPlan.has("maxRows")
+                && frozenPlan.path("architectureConfigured").asBoolean(false));
         List<ApplicationTargetRequest> frozenRoutes = new ArrayList<>();
         if (slices.isArray()) {
             for (JsonNode slice : slices) {
@@ -4543,11 +4649,11 @@ public class BusinessEntityEnterpriseService {
                         slice.path("confirmInPlaceSubsetDelete").asBoolean(false)));
             }
         }
-        if (frozenRoutes.isEmpty() && frozenMaxRows == null) return supplied;
+        if (frozenRoutes.isEmpty() && !frozenRowLimit) return supplied;
         if (!frozenRoutes.isEmpty()) {
             assertNoApplicationRouteOverride(supplied.applicationTargets(), frozenRoutes);
         }
-        if (frozenMaxRows != null && supplied.maxRows() != null
+        if (frozenRowLimit && supplied.maxRows() != null
                 && !Objects.equals(frozenMaxRows, supplied.maxRows())) {
             throw ApiException.conflict("The root-record limit is frozen in the approved execution plan. "
                     + "Build and approve a new plan to change it.");
@@ -4559,7 +4665,7 @@ public class BusinessEntityEnterpriseService {
         }
         return new LaunchRequest(
                 supplied.targetDataSourceId(), supplied.targetSchema(), supplied.policyId(), supplied.maskingSeed(),
-                supplied.loadAction(), supplied.targetPrep(), frozenMaxRows == null ? supplied.maxRows() : frozenMaxRows,
+                supplied.loadAction(), supplied.targetPrep(), frozenRowLimit ? frozenMaxRows : supplied.maxRows(),
                 supplied.rowCount(), supplied.seed(), supplied.executionMode(), supplied.lookalikeProfileId(),
                 requirementFulfillment ? frozenFilter : supplied.filter(),
                 frozenRoutes.isEmpty() ? supplied.applicationTargets() : frozenRoutes);

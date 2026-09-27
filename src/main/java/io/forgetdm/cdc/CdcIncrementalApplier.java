@@ -32,6 +32,9 @@ import java.util.TreeMap;
 public class CdcIncrementalApplier {
 
     private final ObjectMapper json;
+    private io.forgetdm.environment.EnvironmentService taskEnvironments;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setTaskEnvironments(io.forgetdm.environment.EnvironmentService service){taskEnvironments=service;}
 
     public CdcIncrementalApplier(ObjectMapper json) { this.json = json; }
 
@@ -54,6 +57,7 @@ public class CdcIncrementalApplier {
     }
 
     public ApplyResult apply(DataSourceEntity target, List<CdcChangeEntity> orderedChanges) {
+        if(taskEnvironments!=null)taskEnvironments.guardTargets(null,io.forgetdm.environment.EnvironmentService.Action.LOAD,Math.max(1,orderedChanges.size()),null,List.of(new io.forgetdm.environment.EnvironmentService.Route("cdc",target.getId(),null)));
         if (!isPostgres(target)) {
             throw ApiException.bad("CDC incremental apply currently supports a PostgreSQL target only. '"
                     + target.getName() + "' is not PostgreSQL.");

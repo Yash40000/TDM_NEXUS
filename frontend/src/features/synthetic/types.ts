@@ -15,6 +15,8 @@ export type GeneratorParamField = {
   max?: number | null;
   placeholder?: string | null;
   help?: string | null;
+  /** Added for display: the form shows stored + shift and stores entered - shift. */
+  shift?: number | null;
 };
 
 export type GeneratorSpec = {

@@ -23,7 +23,8 @@ The functions are:
 - **Case:** `upper`, `lower`, `title`
 - **Cut:** `left(n)`, `right(n)`, `substr(start[,length])` (1-based), `first`, `last`, `rest`, `initial`
 - **Clean:** `trim`, `digits`, `letters`, `nospace`, `slug`, `replace(find,with)`
-- **Format:** `pad(width[,char])`, `padright(width[,char])`, `mask(keep[,char])`, `date(pattern)`, `age`
+- **Format:** `pad(width[,char])`, `padright(width[,char])`, `mask(keep[,char])`, `date(pattern)`, `age`, `cardbrand`,
+  `sha256`
 - **Fallback:** `default(text)`
 
 Arguments are whole numbers or quoted text (`'x'` or `"x"`). A template is at most 2000 characters, and its
@@ -61,6 +62,7 @@ The **template builder** (`frontend/src/components/template-builder.tsx`) offers
 | street column plus other parts | full address → `TEMPLATE ${street}, ${city}, ${state} ${zip}` |
 | date of birth, age | age → `TEMPLATE ${dob | age}` |
 | card number, last four | last four → `TEMPLATE ${card | digits | right(4)}` |
+| card number, card type / brand / network | card type → `TEMPLATE ${card | cardbrand}` |
 
 Names are matched on common forms and business prefixes (`cust_first_name`, `billing_city`, `pin_code`
 and similar). Look-alike names such as `product_name`, `ip_address` and `loan_state` are ignored. Columns
@@ -73,9 +75,10 @@ location, so a row could say "Pune, KA". Runs with the same seed therefore produ
 these columns than before.
 
 The starter design and the name-based suggestions for imported tables now use `ADDRESS_BY_COUNTRY`,
-`CITY/STATE/POSTAL_BY_COUNTRY` and `CREDIT_CARD_VISA`. The earlier `ADDRESS_US`, `CITY_STATE_ZIP` and
-`CREDIT_CARD` are masking functions, not generators, so plans that still use them fail with
-"Unknown generator". Change those columns in saved plans.
+`CITY/STATE/POSTAL_BY_COUNTRY` and `CREDIT_CARD` (mixed brands). `ADDRESS_US` and `CITY_STATE_ZIP` are
+masking functions, not generators, so plans that still use them fail with "Unknown generator". Change
+those columns in saved plans. `CREDIT_CARD` is both a masking function and, since 2026-09-27, a
+generator.
 
 ## Masking
 

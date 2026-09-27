@@ -13,6 +13,7 @@ import { usePermissions } from '@/lib/use-permissions';
 import { useCapsuleDetail } from '../hooks';
 import type { BusinessEntityDetail, CapsuleGrant, CapsuleInstance, CapsuleVersion } from '../types';
 import { formatDate, numberOrNull, parseBusinessKeyInput, statusDot, technicalInputProps } from '../utils';
+import { EntityTaskDialog, EntityTasksPanel, type EntityTask } from './entity-tasks';
 
 /**
  * Micro-DB capsules: one governed, encrypted, versioned store per business key.
@@ -37,7 +38,9 @@ export function MicrodbPanel({
   const keyPlaceholder = `${(detail.entity.businessKeyColumns || 'customer_id').split(',')[0].trim()}=CUST-10025`;
   const [form, setForm] = useState({ key: '', policyId: '', syncMode: 'MANUAL', staleMinutes: '', notes: '' });
   const [selectedId, setSelectedId] = useState<number | null>(null);
+  const [task, setTask] = useState<EntityTask | null>(null);
   const capsuleDetail = useCapsuleDetail(selectedId);
+  const keyColumns = (detail.entity.businessKeyColumns || '').split(',').map((column) => column.trim()).filter(Boolean);
 
   const invalidate = async (instanceId?: number | null) => {
     await queryClient.invalidateQueries({ queryKey: keys.businessEntity.capsules(entityId) });
@@ -242,16 +245,21 @@ export function MicrodbPanel({
         )}
       </div>
 
+      <EntityTasksPanel entityId={entityId} keyColumns={keyColumns.length ? keyColumns : ['customer_id']}
+        dataSources={dataSources} canManage={canManage} />
+
       {selected ? (
         <CapsuleDetailView
           detail={selected}
           dataSources={dataSources}
           canManage={canManage}
+          onTask={setTask}
           onRestore={(version) => void restore(selected.instance, version)}
           onRevoke={(grant) => void revokeGrant(selected.instance, grant)}
           onChanged={() => void invalidate(selected.instance.id)}
         />
       ) : null}
+      <EntityTaskDialog task={task} dataSources={dataSources} entityId={entityId} onClose={() => setTask(null)} />
     </Stack>
   );
 }
@@ -260,6 +268,7 @@ function CapsuleDetailView({
   detail,
   dataSources,
   canManage,
+  onTask,
   onRestore,
   onRevoke,
   onChanged
@@ -267,6 +276,7 @@ function CapsuleDetailView({
   detail: NonNullable<ReturnType<typeof useCapsuleDetail>['data']>;
   dataSources: DataSource[];
   canManage: boolean;
+  onTask: (task: EntityTask) => void;
   onRestore: (version: CapsuleVersion) => void;
   onRevoke: (grant: CapsuleGrant) => void;
   onChanged: () => void;
@@ -345,6 +355,11 @@ function CapsuleDetailView({
           <Button size="xs" variant="light" onClick={() => void provision()}>
             Provision
           </Button>
+          {instance.status === 'ACTIVE' ? (
+            <Button size="xs" onClick={() => onTask({ kind: 'CLONE', instanceId: instance.id, label: instance.canonicalKey })}>
+              Clone…
+            </Button>
+          ) : null}
         </Group> : null}
       </Group>
 
@@ -411,6 +426,12 @@ function CapsuleDetailView({
                   {version.fragmentCount || 0} fragments · {Number(version.totalRows || 0).toLocaleString()} rows · {formatDate(version.createdAt)}
                 </Text>
               </div>
+              {canManage && instance.status === 'ACTIVE' && version.kind !== 'RAW_REF_ONLY' ? (
+                <Button size="compact-xs" variant="subtle"
+                  onClick={() => onTask({ kind: 'RELOAD', instanceId: instance.id, versionNo: version.versionNo, label: instance.canonicalKey })}>
+                  Reload into target…
+                </Button>
+              ) : null}
               {canManage && version.versionNo !== instance.currentVersion && instance.status === 'ACTIVE' ? (
                 <Button size="compact-xs" variant="subtle" onClick={() => onRestore(version)}>
                   Restore

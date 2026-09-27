@@ -89,7 +89,7 @@ public class EntityRulePreviewService {
         List<String> warnings = new ArrayList<>();
         warnings.add(PREVIEW_WARNING);
         if (rule.compatibility().equals("REVIEW")) warnings.add(rule.compatibilityReason());
-        if (rule.kind().equals("GENERATE") && Set.of("DOB_ADULT", "DATE_RECENT", "DATE_FUTURE", "TIMESTAMP_RECENT").contains(rule.name())) {
+        if (rule.kind().equals("GENERATE") && Set.of("DOB_ADULT", "DATE_OF_BIRTH", "CARD_EXPIRY", "DATE_RECENT", "DATE_FUTURE", "TIMESTAMP_RECENT").contains(rule.name())) {
             warnings.add("This generator uses the current clock; a repeated seed alone does not freeze the reference date.");
         }
         return new Response(rule.kind(), rule.name(), "PREVIEWED", "Computed " + examples.size() + " illustrative sample(s).", List.copyOf(examples), List.copyOf(warnings));

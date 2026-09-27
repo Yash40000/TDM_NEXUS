@@ -23,25 +23,27 @@ import static io.forgetdm.virtualization.ZfsCli.shq;
  * ZFS provider — built around the ZFS virtualization engine architecture. A Linux engine host
  * (SSH, like the engine host) owns a real ZFS pool:
  *
- *   dSource sync     PostgreSQL: pg_basebackup + rsync --inplace (changed blocks only).
+ *   dSource sync     PostgreSQL: delegated to the opt-in, verified PostgreSQL 17 adapter.
  *                    SQL Server: BACKUP DATABASE via JDBC, restored into the dSource
  *                    dataset by an ephemeral mssql container; datafiles live on ZFS.
- *   LogSync          continuous WAL sync: a pg_receivewal container streams from a
- *                    replication slot into the dSource dataset.
+ *   LogSync          new PostgreSQL receivers and timestamp PITR are blocked until
+ *                    archive identity, timeline and recovery coverage are qualified.
  *   Snapshot         zfs snapshot — instant, block-level, delta = written@prev.
  *   Provision        zfs clone — instant thin clone at any size. PostgreSQL VDBs can
- *                    recover to ANY point in time between snapshots by replaying the
- *                    shipped WAL (recovery_target_time). SQL Server VDBs attach the
+ *                    recover only verified snapshots/bookmarks, not arbitrary timestamps.
+ *                    SQL Server VDBs attach the
  *                    cloned .mdf/.ldf directly (CREATE DATABASE ... FOR ATTACH).
  *   Environments     NFS export (zfs sharenfs) mounted on a registered SSH target host
  *                    that runs the VDB engine locally — the NFS mount/export model.
  *   Bookmark         zfs snapshot on the clone.
- *   Refresh/Rewind   branch a NEW timeflow (fresh clone); nothing is destroyed.
+ *   Refresh/Rewind   PostgreSQL stages a verified candidate and retains old branches.
  *   Delete           VDB delete destroys all branch clones (refused while other VDBs
  *                    depend on them); snapshot delete = zfs destroy of that snapshot.
  */
 @Service
 public class ZfsVdbProvider {
+    @org.springframework.beans.factory.annotation.Autowired
+    private PostgresZfsService postgresPhysical;
     private static final Pattern MSSQL_URL =
             Pattern.compile("jdbc:sqlserver://([^:;]+)(?::(\\d+))?;.*?[dD]atabase[nN]ame=([^;]+).*");
     private static final String DEFAULT_SA_PASSWORD = "Forgetdm!Str0ng1";
@@ -111,6 +113,10 @@ public class ZfsVdbProvider {
         out.put("available", ok);
         out.put("engineHost", zfs.remote() ? zfs.config().getHost() : "local");
         out.put("pool", zfs.config().getPool());
+        out.put("postgresNativeEnabled", zfs.config().isPostgresNativeEnabled());
+        out.put("postgresNativeVersion", 17);
+        out.put("postgresPitrReady", false);
+        out.put("postgresNativeStatus", "EXPERIMENTAL_REQUIRES_LINUX_ZFS_ACCEPTANCE");
         if (ok) {
             try {
                 String poolRoot = zfs.config().getPool().split("/")[0];
@@ -187,28 +193,7 @@ public class ZfsVdbProvider {
 
     /** Start continuous WAL shipping from a PostgreSQL source into its dSource dataset. */
     public Map<String, Object> enableLogSync(DataSourceEntity ds) {
-        ContainerVdbProvider.PgEndpoint src = ContainerVdbProvider.pgEndpoint(ds);
-        requireEngine();
-        try {
-            String major = sourceMajorVersion(ds);
-            String dataset = dsourceDataset(ds);
-            ensureDataset(dataset);
-            String walDir = mountpoint(dataset) + "/wal";
-            String container = "forgetdm-logsync-ds" + ds.getId();
-            String slot = "forgetdm_ds" + ds.getId();
-            String conn = "-h " + shq(engineVisibleHost(src.host())) + " -p " + src.port()
-                    + " -U " + shq(nullToEmpty(ds.getUsername()));
-            zfs.exec(60, "mkdir -p " + shq(walDir) + " && docker rm -f " + shq(container) + " 2>/dev/null; true");
-            zfs.exec(120, "docker run -d --name " + shq(container)
-                    + " " + dockerNet() + "--restart unless-stopped --add-host=host.docker.internal:host-gateway"
-                    + " -e PGPASSWORD=" + shq(nullToEmpty(ds.getPassword()))
-                    + " -v " + shq(walDir) + ":/wal postgres:" + major
-                    + " bash -c " + shq("pg_receivewal --create-slot --slot=" + slot + " " + conn + " 2>/dev/null;"
-                            + " exec pg_receivewal --slot=" + slot + " " + conn + " -D /wal"));
-            audit.log("system", "VIRT_LOGSYNC_ENABLED", "source=" + ds.getName() + " slot=" + slot);
-            return logSyncStatus(ds);
-        } catch (ApiException e) { throw e; }
-        catch (Exception e) { throw ApiException.bad("Enable LogSync failed: " + e.getMessage()); }
+        throw ApiException.bad("New PostgreSQL LogSync is blocked until WAL archives are bound to cluster identity, timeline and proven recovery coverage. Existing receivers can still be inspected or stopped.");
     }
 
     public Map<String, Object> disableLogSync(DataSourceEntity ds) {
@@ -230,6 +215,8 @@ public class ZfsVdbProvider {
     public Map<String, Object> logSyncStatus(DataSourceEntity ds) {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("dataSourceId", ds.getId());
+        out.put("pitrReady", false);
+        out.put("warning", "WAL receiver activity is not proof of recoverability. New LogSync and timestamp PITR are blocked until archive identity, timeline and coverage are qualified.");
         String container = "forgetdm-logsync-ds" + ds.getId();
         try {
             String running = zfs.exec(20, "docker inspect -f '{{.State.Running}}' " + shq(container) + " 2>/dev/null || echo false");
@@ -248,7 +235,7 @@ public class ZfsVdbProvider {
     public VirtualSnapshotEntity snapshotDataSource(DataSourceEntity ds, String schemaName, String name, String note) {
         SqlDialect dialect = SqlDialect.of(ds);
         switch (dialect) {
-            case POSTGRES: return snapshotPostgres(ds, name, note);
+            case POSTGRES: return postgresPhysical.capture(ds, name, note);
             case SQLSERVER: return snapshotMssql(ds, name, note);
             case DB2: return snapshotJdbcLogical(ds, schemaName, name, note, isDb2Zos(ds) ? "DB2ZOS" : "DB2");
             case ORACLE: return snapshotJdbcLogical(ds, schemaName, name, note, "ORACLE");
@@ -262,42 +249,7 @@ public class ZfsVdbProvider {
         return kind.equals("DB2ZOS") || kind.equals("DB2_ZOS");
     }
 
-    private VirtualSnapshotEntity snapshotPostgres(DataSourceEntity ds, String name, String note) {
-        ContainerVdbProvider.PgEndpoint src = ContainerVdbProvider.pgEndpoint(ds);
-        requireEngine();
-        try {
-            ops.stage("Preparing engine dataset");
-            String major = sourceMajorVersion(ds);
-            TimeFlowEntity flow = zfsTimeflow(ds);
-            String dataset = dsourceDataset(ds);
-            ensureDataset(dataset);
-            ensureDataset(zfs.config().getPool() + "/staging");
-            String dsMp = mountpoint(dataset);
-            String staging = mountpoint(zfs.config().getPool() + "/staging") + "/sync-" + System.currentTimeMillis();
-
-            ops.stage("Running pg_basebackup from source (this can take a while)");
-            // Named + cancel hook so a runaway/slow backup can be stopped from the UI (docker kill on the engine).
-            String bbContainer = "forgetdm-bb-" + safeName(ds.getName()) + "-" + System.currentTimeMillis();
-            ops.onCancel(() -> { try { zfs.exec(30, "docker kill " + shq(bbContainer)); } catch (Exception ignore) { } });
-            zfs.exec(3600 * 6, "docker run --rm --name " + shq(bbContainer) + " " + dockerNet() + "--add-host=host.docker.internal:host-gateway"
-                    + " -e PGPASSWORD=" + shq(nullToEmpty(ds.getPassword()))
-                    + " -v " + shq(staging) + ":/staging"
-                    + " postgres:" + major
-                    + " pg_basebackup -h " + shq(engineVisibleHost(src.host()))
-                    + " -p " + src.port()
-                    + " -U " + shq(nullToEmpty(ds.getUsername()))
-                    + " -D /staging/data -Fp -Xs -c fast");
-
-            ops.stage("Syncing changed blocks into the pool (rsync)");
-            zfs.exec(3600 * 2, "mkdir -p " + shq(dsMp + "/data")
-                    + " && rsync -a --delete --inplace --no-whole-file " + shq(staging + "/data/") + " " + shq(dsMp + "/data/")
-                    + " && rm -rf " + shq(staging));
-
-            ops.stage("Creating ZFS snapshot");
-            return saveDsourceSnapshot(ds, flow, dataset, name, note, pgStats(ds));
-        } catch (ApiException e) { throw e; }
-        catch (Exception e) { throw ApiException.bad("ZFS snapshot failed: " + e.getMessage()); }
-    }
+    // PostgreSQL physical capture is implemented by PostgresZfsService.
 
     /**
      * SQL Server sync: BACKUP DATABASE over JDBC on the source, restore the .bak into
@@ -474,8 +426,10 @@ public class ZfsVdbProvider {
 
     public VirtualDatabaseEntity provision(VirtualSnapshotEntity snapshot, String cleanName,
                                            String pointInTime, Long environmentId) {
-        requireEngine();
         DataSourceEntity origin = dataSources.get(snapshot.getSourceId());
+        if (SqlDialect.of(origin) == SqlDialect.POSTGRES)
+            return postgresPhysical.provision(snapshot, cleanName, pointInTime, environmentId);
+        requireEngine();
         String safe = safeName(cleanName);
         String clone = zfs.config().getPool() + "/vdbs/" + safe;
         String container = "forgetdm-zvdb-" + safe;
@@ -499,8 +453,9 @@ public class ZfsVdbProvider {
                 throw ApiException.bad("Environment-hosted VDBs are supported for PostgreSQL only.");
             }
             if (pointInTime != null && !pointInTime.isBlank()) {
-                writeRecoveryConfig(mp, snapshot, pointInTime);
+                throw ApiException.bad("Unverified timestamp PITR is disabled. Choose a verified PostgreSQL snapshot.");
             }
+            if (isPostgres) throw ApiException.bad("Physical PostgreSQL snapshot metadata does not match its registered source. Recapture it.");
 
             // --- LOGICAL dialect (DB2 LUW / DB2 z/OS / Oracle): materialize from ChunkStore ---
             if (isLogical) {
@@ -527,17 +482,7 @@ public class ZfsVdbProvider {
             int hostPort;
             String jdbcUrl, username, password;
             if (isPostgres) {
-                String major = shell.exec(30, "cat " + shq(dataPath + "/PG_VERSION")).trim();
-                String walMount = pointInTime != null && !pointInTime.isBlank()
-                        ? " -v " + shq(dsourceWalDir(snapshot)) + ":/wal:ro" : "";
-                shell.exec(120, "docker run -d --name " + shq(container)
-                        + " -v " + shq(dataPath) + ":/var/lib/postgresql/data" + walMount
-                        + " -p 0:5432 postgres:" + major);
-                hostPort = publishedPort(shell, container, "5432/tcp");
-                waitReadyPg(shell, container, pointInTime != null ? 600 : 90);
-                ContainerVdbProvider.PgEndpoint src = ContainerVdbProvider.pgEndpoint(origin);
-                jdbcUrl = "jdbc:postgresql://" + serveHost + ":" + hostPort + "/" + src.database();
-                username = origin.getUsername(); password = origin.getPassword();
+                throw ApiException.bad("Use the verified PostgreSQL physical adapter.");
             } else {
                 MssqlEndpoint src = mssqlEndpoint(origin);
                 String sa = saPassword(origin);
@@ -731,23 +676,10 @@ public class ZfsVdbProvider {
     }
 
     /** PITR: recover the clone forward through shipped WAL to the requested time, then promote. */
-    private void writeRecoveryConfig(String mp, VirtualSnapshotEntity snapshot, String pointInTime) {
-        String target = pointInTime.trim().replace('T', ' ');
-        String conf = mp + "/data/postgresql.auto.conf";
-        zfs.exec(60, "printf '%s\\n' "
-                + shq("restore_command = 'cp /wal/%f \"%p\"'") + " "
-                + shq("recovery_target_time = '" + target + "'") + " "
-                + shq("recovery_target_action = 'promote'")
-                + " >> " + shq(conf)
-                + " && touch " + shq(mp + "/data/recovery.signal"));
-    }
-
-    private String dsourceWalDir(VirtualSnapshotEntity snapshot) {
-        String dataset = snapshot.getImageRef().substring(0, snapshot.getImageRef().indexOf('@'));
-        return mountpoint(dataset) + "/wal";
-    }
+    // Timestamp PITR remains blocked until archive coverage can be proven.
 
     public VirtualSnapshotEntity snapshotVdb(VirtualDatabaseEntity vdb, String label, boolean bookmark) {
+        if (isPostgresVdb(vdb)) return postgresPhysical.bookmark(vdb, label, bookmark);
         requireEngine();
         String clone = cloneOf(vdb);
         Shell shell = shellFor(vdb);
@@ -788,6 +720,7 @@ public class ZfsVdbProvider {
 
     /** Refresh/rewind: branch a NEW timeflow from the chosen snapshot. Nothing destroyed. */
     public void restore(VirtualDatabaseEntity vdb, VirtualSnapshotEntity snapshot, String action) {
+        if (isPostgresVdb(vdb)) { postgresPhysical.restore(vdb, snapshot, action); return; }
         requireEngine();
         if (!"ZFS".equals(snapshot.getProvider()) || snapshot.getImageRef() == null) {
             throw ApiException.bad("Snapshot " + snapshot.getId() + " is not a ZFS-provider snapshot.");
@@ -879,6 +812,7 @@ public class ZfsVdbProvider {
 
     /** Destroy all of a VDB's branch clones, newest first. Refused if other VDBs depend on them. */
     public void deleteVdb(VirtualDatabaseEntity vdb) {
+        if (isPostgresVdb(vdb)) throw ApiException.bad("Physical PostgreSQL retains recovery branches and snapshot holds. Operator-reviewed retirement is required; automatic destructive cleanup is disabled.");
         requireEngine();
         Shell shell = shellFor(vdb);
         try { shell.exec(120, "docker rm -f " + shq(vdb.getContainerId()) + " 2>/dev/null; true"); } catch (Exception ignored) { }
@@ -1121,6 +1055,13 @@ public class ZfsVdbProvider {
                     + "). Check SSH access and that the pool dataset exists.");
         }
     }
+
+    private boolean isPostgresVdb(VirtualDatabaseEntity vdb) {
+        return "ZFS_PG".equals(vdb.getTargetKind()) || "ZFS_NFS".equals(vdb.getTargetKind())
+                || (vdb.getDataSourceId() != null && SqlDialect.of(dataSources.get(vdb.getDataSourceId())) == SqlDialect.POSTGRES);
+    }
+
+
 
     private TimeFlowEntity zfsTimeflow(DataSourceEntity ds) {
         return timeflows.findFirstBySourceIdAndContainerTypeAndSchemaName(ds.getId(), "DSOURCE", "__zfs__")

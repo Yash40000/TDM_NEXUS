@@ -2,6 +2,7 @@
 
 import { Fragment, useMemo, useState, type ReactNode } from 'react';
 import { catalogCycleLabel, coverageColumns, coverageCounts, coverageLabel } from './coverage';
+import { apiPost } from '@/lib/api';
 import {
   ActionIcon,
   Badge,
@@ -276,6 +277,7 @@ export function LiveScanPanel({ job, actions }: { job: DiscoveryJob | null; acti
           <LiveStat label="Current column" value={job.currentColumn || 'None'} mono />
         </Group>
         {job.error ? <div className="pii-live-error">{job.error}</div> : null}
+        <SkippedColumnsNote job={job} />
         <div className="pii-table-progress-grid">
           {tables.length ? (
             tables.map((table) => (
@@ -308,6 +310,27 @@ export function LiveScanPanel({ job, actions }: { job: DiscoveryJob | null; acti
         </div>
     </Paper>
   );
+}
+
+/** Columns the scan could not read. They were checked by name only, so no finding there is not proof of no PII. */
+function SkippedColumnsNote({ job }: { job: DiscoveryJob }) {
+  const [open, setOpen] = useState(false);
+  const count = job.skippedColumnCount || 0;
+  if (!count) return null;
+  const listed = job.skippedColumns || [];
+  return <div className="pii-live-skipped" role="status">
+    <Group justify="space-between" gap="xs" wrap="nowrap">
+      <Group gap={6} wrap="nowrap">
+        <IconAlertTriangle size={16} />
+        <Text size="sm" c="inherit">{count} column{count === 1 ? '' : 's'} could not be sampled and {count === 1 ? 'was' : 'were'} checked by name only. Review {count === 1 ? 'it' : 'them'} by hand.</Text>
+      </Group>
+      {listed.length ? <Button size="compact-xs" variant="subtle" color="yellow" onClick={() => setOpen((v) => !v)}>{open ? 'Hide' : 'Show'} columns</Button> : null}
+    </Group>
+    {open ? <ul className="pii-live-skipped-list">
+      {listed.map((c) => <li key={`${c.tableName}.${c.columnName}`}><span className="pii-mono-line">{c.tableName}.{c.columnName}</span> <span>{c.reason || 'not readable'}</span></li>)}
+      {count > listed.length ? <li>and {count - listed.length} more</li> : null}
+    </ul> : null}
+  </div>;
 }
 
 export function ScanHistoryPanel({ history }: { history: DiscoveryJob[] }) {
@@ -449,7 +472,7 @@ export function FindingsTable({
                   />
                 ) : <Text size="xs" c="dimmed">{[row.suggestedParam1, row.suggestedParam2].filter(Boolean).join(' / ') || 'No parameters'}</Text>}
               </Table.Td>
-              <Table.Td className="pii-mono-muted">{row.sampleValue || ''}</Table.Td>
+              <Table.Td className="pii-mono-muted"><SamplePreview available={row.sampleAvailable} label={`${row.tableName}.${row.columnName}`} load={canManage ? () => revealFindingSample(row.id) : undefined} /></Table.Td>
               <Table.Td>
                 <StatusBadge status={row.status} />
               </Table.Td>
@@ -486,7 +509,8 @@ export function ColumnReviewPanel({
   onUpdate,
   onManual,
   manualPending,
-  canManage
+  canManage,
+  revealSample
 }: {
   selectedTable: string | null;
   tableOptions: Array<{ value: string; label: string }>;
@@ -501,6 +525,8 @@ export function ColumnReviewPanel({
   onManual: (row: DiscoveryColumnReviewRow, draft: ManualDraft) => void;
   manualPending: boolean;
   canManage: boolean;
+  /** Audited read of one redacted value for a column. */
+  revealSample?: (tableName: string, columnName: string) => Promise<string | null>;
 }) {
   const piiOptions = piiTypes.map((type) => ({ value: type, label: type }));
   return (
@@ -660,7 +686,7 @@ export function ColumnReviewPanel({
                         )
                       ) : <Text size="xs" c="dimmed">{[row.suggestedParam1, row.suggestedParam2].filter(Boolean).join(' / ') || 'No parameters'}</Text>}
                     </Table.Td>
-                    <Table.Td className="pii-mono-muted">{row.sampleValue || ''}</Table.Td>
+                    <Table.Td className="pii-mono-muted"><SamplePreview available={row.sampleAvailable} label={`${row.tableName}.${row.columnName}`} load={canManage && revealSample ? () => revealSample(row.tableName, row.columnName) : undefined} /></Table.Td>
                     <Table.Td>
                       <StatusBadge status={row.status || (hasFinding ? 'SUGGESTED' : 'NOT_PII')} />
                     </Table.Td>
@@ -698,13 +724,49 @@ export function ColumnReviewPanel({
 
 // Presentation privacy only: the existing discovery.read API still supplies samples.
 // Never persist reveal state, and reset it when the sample or scope changes.
-function SamplePreview({ value, label }: { value?: string | null; label: string }) {
-  const [revealed, setRevealed] = useState(false);
-  if (!value) return null;
+/** Reads the stored redacted sample of a finding. Every call is audited server-side. */
+export function revealFindingSample(id: number) {
+  return apiPost<{ sampleValue?: string | null }>(`/api/discovery/classifications/${id}/sample`, {}).then((r) => r.sampleValue ?? null);
+}
+
+/** Reads one live redacted value of a column. Every call is audited server-side. */
+export function revealColumnSample(dataSourceId: number, schema: string | null | undefined, tableName: string, columnName: string) {
+  const query = schema ? `?schema=${encodeURIComponent(schema)}` : '';
+  return apiPost<{ sampleValue?: string | null }>(`/api/discovery/column-sample/${dataSourceId}${query}`, { tableName, columnName })
+    .then((r) => r.sampleValue ?? null);
+}
+
+function SamplePreview({ available, label, load }: { available?: boolean | null; label: string; load?: () => Promise<string | null> }) {
+  const [state, setState] = useState<{ open: boolean; loading: boolean; loaded: boolean; value: string | null; error: string | null }>(
+    { open: false, loading: false, loaded: false, value: null, error: null });
+  if (!available || !load) return null;
+  const toggle = async () => {
+    if (state.open) { setState((current) => ({ ...current, open: false })); return; }
+    if (state.loaded) { setState((current) => ({ ...current, open: true })); return; }
+    setState({ open: true, loading: true, loaded: false, value: null, error: null });
+    try {
+      const value = await load();
+      setState({ open: true, loading: false, loaded: true, value, error: null });
+    } catch (error) {
+      setState({ open: true, loading: false, loaded: false, value: null, error: error instanceof Error ? error.message : 'Sample could not be read' });
+    }
+  };
   return <div>
-    <Button size="compact-xs" variant="subtle" color="gray" aria-label={`${revealed ? 'Hide' : 'Reveal'} sample for ${label}`} onClick={() => setRevealed(current => !current)}>{revealed ? 'Hide sample' : 'Reveal sample'}</Button>
-    {revealed ? <Text size="xs" c="dimmed" style={{ overflowWrap: 'anywhere', maxHeight: 100, overflow: 'auto' }}>{value}</Text> : null}
+    <Tooltip label="Samples are redacted, and each reveal is recorded in the audit log">
+      <Button size="compact-xs" variant="subtle" color="gray" aria-label={`${state.open ? 'Hide' : 'Reveal'} sample for ${label}`} onClick={toggle}>{state.open ? 'Hide sample' : 'Reveal sample'}</Button>
+    </Tooltip>
+    {state.open ? <Text size="xs" c={state.error ? 'red' : 'dimmed'} style={{ overflowWrap: 'anywhere', maxHeight: 100, overflow: 'auto' }}>{state.loading ? 'Reading sample...' : state.error || state.value || 'No value'}</Text> : null}
   </div>;
+}
+
+/** Scanner evidence and object kind under a finding's type. */
+function FindingEvidence({ evidence, objectType }: { evidence?: string | null; objectType?: string | null }) {
+  const nonTable = objectType && objectType !== 'TABLE';
+  if (!evidence && !nonTable) return null;
+  return <Group gap={4} mt={2} wrap="wrap">
+    {nonTable ? <Tooltip multiline w={260} label="Views and synonyms are reviewed but never get masking rules; mask the base table columns."><Badge size="xs" variant="outline" color="gray">{objectType?.toLowerCase().replace('_', ' ')}</Badge></Tooltip> : null}
+    {evidence ? <Tooltip multiline w={320} label={evidence}><Text size="xs" c="dimmed" lineClamp={1} style={{ maxWidth: 260, cursor: 'help' }}>{evidence.split('; ')[0]}</Text></Tooltip> : null}
+  </Group>;
 }
 
 export function FindingsWorkspaceTable({
@@ -791,7 +853,7 @@ export function FindingsWorkspaceTable({
           <div className="pii-review-primary">
             <Text size="sm" fw={760} className="pii-review-column" title={row.columnName}>{row.columnName}</Text>
             <Text size="xs" c="dimmed">{row.dataType || 'type unknown'}</Text>
-            <SamplePreview key={`${row.id}:${row.sampleValue}`} value={row.sampleValue} label={`${row.tableName}.${row.columnName}`} />
+            <SamplePreview key={`${row.id}:${row.discoveredAt || ''}`} available={row.sampleAvailable} label={`${row.tableName}.${row.columnName}`} load={canManage ? () => revealFindingSample(row.id) : undefined} />
             {row.contentFormat ? <Group gap={5} wrap="wrap" className="pii-structured-evidence">
               <Badge size="xs" variant="light" color={row.pathReviewRequired ? 'yellow' : 'teal'}>{row.contentFormat}</Badge>
               {structuredFields.length ? <Button
@@ -804,7 +866,7 @@ export function FindingsWorkspaceTable({
               </Button> : <Text size="xs" c="dimmed">Structured leaves inspected</Text>}
             </Group> : null}
           </div>
-          <div><Group gap={6} wrap="nowrap"><Badge color={rowStatus === 'REJECTED' && !isStructured ? 'gray' : isStructured ? 'teal' : 'blue'} variant="light" td={rowStatus === 'REJECTED' && !isStructured ? 'line-through' : undefined}>{isStructured ? 'STRUCTURED DATA' : row.piiType}</Badge>{manual ? <Tooltip label="Marked by a reviewer, not found by the scanner"><Badge size="xs" color="gray" variant="outline">manual</Badge></Tooltip> : null}</Group><Confidence value={row.confidence} /></div>
+          <div><Group gap={6} wrap="nowrap"><Badge color={rowStatus === 'REJECTED' && !isStructured ? 'gray' : isStructured ? 'teal' : 'blue'} variant="light" td={rowStatus === 'REJECTED' && !isStructured ? 'line-through' : undefined}>{isStructured ? 'STRUCTURED DATA' : row.piiType}</Badge>{manual ? <Tooltip label="Marked by a reviewer, not found by the scanner"><Badge size="xs" color="gray" variant="outline">manual</Badge></Tooltip> : null}</Group><Confidence value={row.confidence} /><FindingEvidence evidence={row.evidence} objectType={row.objectType} /></div>
           <div className="pii-review-mask">{isStructured ? <><Text size="sm" fw={700}>Configured by logical field</Text><Text size="xs" c="dimmed">Expand to review {structuredFields.length} independent rules</Text></> : rowStatus === 'REJECTED' ? <><Text size="sm" fw={700} c="dimmed">Not masked</Text><Text size="xs" c="dimmed">Approve to mask{row.suggestedFunction ? ` with ${row.suggestedFunction}` : ''}</Text></> : <><Text size="sm" fw={700}>{row.suggestedFunction || 'Not configured'}</Text><Text size="xs" c="dimmed" truncate="end">{[row.suggestedParam1, row.suggestedParam2].filter(Boolean).join(' / ') || 'No parameters'}</Text>{canManage ? <Button size="compact-xs" variant="subtle" onClick={() => openEditor(row)}>Configure</Button> : null}</>}</div>
           <div><StatusIcon status={row.status} />{row.pathReviewRequired ? <Tooltip label="Review the detected leaf paths. Approval compiles them into one path-aware masking rule."><Badge mt={4} size="xs" color="yellow" variant="light">Path review</Badge></Tooltip> : null}</div>
           {canManage && !row.contentFormat && !row.pathReviewRequired ? (
@@ -1001,7 +1063,8 @@ export function ColumnReviewWorkspace({
   onManual,
   manualPending,
   onReviewStructured,
-  canManage
+  canManage,
+  revealSample
 }: {
   selectedTable: string | null;
   tableOptions: Array<{ value: string; label: string }>;
@@ -1017,6 +1080,8 @@ export function ColumnReviewWorkspace({
   manualPending: boolean;
   onReviewStructured: (row: DiscoveryColumnReviewRow) => void;
   canManage: boolean;
+  /** Audited read of one redacted value for a column. */
+  revealSample?: (tableName: string, columnName: string) => Promise<string | null>;
 }) {
   const [editing, setEditing] = useState<{ key: string; row: DiscoveryColumnReviewRow; draft: ManualDraft; hasFinding: boolean } | null>(null);
   const piiOptions = piiTypes.map((type) => ({ value: type, label: type }));
@@ -1057,7 +1122,7 @@ export function ColumnReviewWorkspace({
             const approved = hasFinding && String(row.status || '').toUpperCase() === 'APPROVED';
             const manual = String(row.origin || '').toUpperCase() === 'MANUAL';
             return <div className="pii-review-list-row" key={reviewKey(row, index)}>
-              <div className="pii-review-primary"><Text size="sm" fw={760}>{row.columnName}</Text><Text size="xs" c="dimmed" className="pii-review-sample">{row.dataType || 'type unknown'}{row.nullable ? ' - nullable' : ''}</Text><SamplePreview key={`${row.tableName}:${row.columnName}:${row.sampleValue}`} value={row.sampleValue} label={`${row.tableName}.${row.columnName}`} /></div>
+              <div className="pii-review-primary"><Text size="sm" fw={760}>{row.columnName}</Text><Text size="xs" c="dimmed" className="pii-review-sample">{row.dataType || 'type unknown'}{row.nullable ? ' - nullable' : ''}</Text><SamplePreview key={`${row.tableName}:${row.columnName}`} available={row.sampleAvailable} label={`${row.tableName}.${row.columnName}`} load={canManage && revealSample ? () => revealSample(row.tableName, row.columnName) : undefined} /><FindingEvidence evidence={row.evidence} objectType={row.objectType} /></div>
               <div>{!hasFinding ? <Text size="sm" c="dimmed">Not classified</Text>
                 : rejected ? <Group gap={6} wrap="nowrap"><Badge color="gray" variant="light" td="line-through">{structured ? 'STRUCTURED DATA' : row.piiType}</Badge><Text size="xs" c="dimmed">Reviewed: not PII</Text></Group>
                   : <Group gap={6} wrap="nowrap"><Badge color="blue" variant="light">{structured ? 'STRUCTURED DATA' : row.piiType}</Badge>{manual ? <Tooltip label="Marked by a reviewer, not found by the scanner"><Badge size="xs" color="gray" variant="outline">manual</Badge></Tooltip> : null}</Group>}</div>

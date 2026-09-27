@@ -117,6 +117,9 @@ public class ForgeProps {
         // Oracle — VDB container (logical snapshot → real Oracle Free engine)
         private String oracleImage = "gvenzl/oracle-free:23-slim";
         private String oracleSysPassword = "Forgetdm1Oracle";
+        // Physical PostgreSQL needs a separately qualified Linux/ZFS/Docker lab.
+        private boolean postgresNativeEnabled = false;
+        private String postgresBindAddress = "127.0.0.1";
 
         public String getHost() { return host; }
         public void setHost(String v) { host = v; }
@@ -146,6 +149,10 @@ public class ForgeProps {
         public void setOracleImage(String v) { oracleImage = v; }
         public String getOracleSysPassword() { return oracleSysPassword; }
         public void setOracleSysPassword(String v) { oracleSysPassword = v; }
+        public boolean isPostgresNativeEnabled() { return postgresNativeEnabled; }
+        public void setPostgresNativeEnabled(boolean v) { postgresNativeEnabled = v; }
+        public String getPostgresBindAddress() { return postgresBindAddress; }
+        public void setPostgresBindAddress(String v) { postgresBindAddress = v; }
     }
 
     public static class Provisioning {

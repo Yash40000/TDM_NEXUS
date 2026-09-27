@@ -17,21 +17,25 @@ import {
 } from '@mantine/core';
 import { notifications } from '@mantine/notifications';
 import { IconDownload, IconRefresh, IconRocket, IconSend, IconTableOptions } from '@tabler/icons-react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 
-import { apiFetch, apiPost } from '@/lib/api';
+import { apiPost } from '@/lib/api';
 import { QueryErrorBanner } from '@/components/query-error-banner';
 import { NameInput } from '@/components/name-input';
 import { keys } from '@/lib/keys';
 import { usePermissions } from '@/lib/use-permissions';
+import { findSpec, GeneratorSettingsButton, paramErrors, paramFields, type ParamContext } from '@/features/synthetic/components/generator-params';
+import { useSyntheticGenerators } from '@/features/synthetic/hooks';
+import type { GeneratorSpec } from '@/features/synthetic/types';
 import {
   EmptyState,
   MainframeHeader,
   MainframeMetric
 } from './components';
 import { useCopybookFields, useMainframeConnections, useMainframeCopybooks } from './hooks';
-import type { CopybookDef, CopybookField, GeneratorDraft, GeneratorSpec, MfGeneratedFile } from './types';
+import type { CopybookDef, CopybookField, GeneratorDraft, MfGeneratedFile } from './types';
 import {
+  defaultGeneratorParams,
   FALLBACK_GENERATORS,
   MF_GENERATOR_COPYBOOK_SAMPLE,
   downloadBase64,
@@ -61,21 +65,20 @@ export function MfFileGeneratorPage() {
   const canManage = can('mainframe.manage');
   const copybooksQuery = useMainframeCopybooks();
   const connectionsQuery = useMainframeConnections();
-  const generatorsQuery = useQuery({
-    queryKey: keys.synthetic.generators,
-    queryFn: () => apiFetch<GeneratorSpec[]>('/api/synthetic/generators')
-  });
+  // The same registry (typed settings included) as Synthetic data, so settings dialogs match.
+  const generatorsQuery = useSyntheticGenerators();
+  const generatorSpecs = useMemo(() => generatorsQuery.data || [], [generatorsQuery.data]);
 
   const copybooks = useMemo(() => copybooksQuery.data || [], [copybooksQuery.data]);
   const connections = useMemo(() => connectionsQuery.data || [], [connectionsQuery.data]);
   const generatorNames = useMemo(() => {
     const names = new Set(FALLBACK_GENERATORS);
-    for (const spec of generatorsQuery.data || []) {
-      const name = String(spec.name || spec.generator || '').trim().toUpperCase();
+    for (const spec of generatorSpecs) {
+      const name = String(spec.name || spec.id || '').trim().toUpperCase();
       if (name) names.add(name);
     }
     return [...names].sort();
-  }, [generatorsQuery.data]);
+  }, [generatorSpecs]);
 
   const [copybookDraft, setCopybookDraft] = useState<CopybookDraft>(emptyCopybookDraft);
   const [copybookId, setCopybookId] = useState<number | null>(null);
@@ -123,6 +126,13 @@ export function MfFileGeneratorPage() {
       }
       if (output === 'TARGET' && !numberOrNull(targetConnectionId)) {
         throw new Error('Select a target LPAR before delivery.');
+      }
+      const unsettled = Object.values(effectiveGeneratorDrafts).filter((draft) => {
+        const spec = findSpec(generatorSpecs, draft.generator);
+        return Object.keys(paramErrors(paramFields(spec), draft.param1, draft.param2)).length > 0;
+      }).map((draft) => draft.field);
+      if (unsettled.length) {
+        throw new Error(`Fix the generator settings for ${unsettled.slice(0, 5).join(', ')}${unsettled.length > 5 ? ` and ${unsettled.length - 5} more` : ''}.`);
       }
       return apiPost<MfGeneratedFile>('/api/mainframe/generate-file', {
         copybookId: effectiveCopybookId,
@@ -291,12 +301,12 @@ export function MfFileGeneratorPage() {
           <div>
             <Text fw={820}>Field generators</Text>
             <Text size="sm" c="dimmed">
-              Each elementary copybook field maps to one synthetic generator. Change params where field-specific business shape matters.
+              Each elementary copybook field maps to one synthetic generator. Open Settings to change its format, ranges or template; values are fitted to the field width.
             </Text>
           </div>
           <Badge variant="light">{Object.keys(effectiveGeneratorDrafts).length} mapped</Badge>
         </Group>
-        <GeneratorMapTable fields={fields} drafts={effectiveGeneratorDrafts} generatorNames={generatorNames} update={updateGenerator} />
+        <GeneratorMapTable fields={fields} drafts={effectiveGeneratorDrafts} generatorNames={generatorNames} specs={generatorSpecs} update={updateGenerator} />
       </Paper>
 
       <Paper className="forge-card mf-panel" p="md">
@@ -321,15 +331,25 @@ function GeneratorMapTable({
   fields,
   drafts,
   generatorNames,
+  specs,
   update
 }: {
   fields: CopybookField[];
   drafts: Record<string, GeneratorDraft>;
   generatorNames: string[];
+  specs: GeneratorSpec[];
   update: (field: string, patch: Partial<GeneratorDraft>) => void;
 }) {
+  const options = useMemo(() => {
+    const groups = new Map<string, Array<{ value: string; label: string }>>();
+    for (const name of generatorNames) {
+      const group = findSpec(specs, name)?.category || 'Other';
+      groups.set(group, [...(groups.get(group) || []), { value: name, label: name }]);
+    }
+    return [...groups.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([group, items]) => ({ group, items }));
+  }, [generatorNames, specs]);
+  const context: ParamContext = useMemo(() => ({ columns: fields.map((field) => ({ name: field.path })) }), [fields]);
   if (!fields.length) return <EmptyState title="No fields loaded" detail="Select or save a copybook to map generators." />;
-  const options = generatorNames.map((name) => ({ value: name, label: name }));
   return (
     <div className="mf-table-wrap mf-generator-map">
       <Table highlightOnHover>
@@ -340,13 +360,13 @@ function GeneratorMapTable({
             <Table.Th>Off</Table.Th>
             <Table.Th>Len</Table.Th>
             <Table.Th>Generator</Table.Th>
-            <Table.Th>Param 1</Table.Th>
-            <Table.Th>Param 2</Table.Th>
+            <Table.Th>Settings</Table.Th>
           </Table.Tr>
         </Table.Thead>
         <Table.Tbody>
           {fields.map((field) => {
             const draft = drafts[field.path] || suggestGenerator(field);
+            const spec = findSpec(specs, draft.generator);
             return (
               <Table.Tr key={field.path}>
                 <Table.Td>
@@ -364,14 +384,32 @@ function GeneratorMapTable({
                 </Table.Td>
                 <Table.Td>{field.offset}</Table.Td>
                 <Table.Td>{field.length}</Table.Td>
-                <Table.Td>
-                  <Select size="xs" data={options} value={draft.generator} searchable onChange={(value) => update(field.path, { generator: value || 'ALPHANUMERIC' })} />
+                <Table.Td className="mf-generator-cell">
+                  <Select
+                    size="xs"
+                    data={options}
+                    value={draft.generator}
+                    searchable
+                    nothingFoundMessage="No generator matches"
+                    aria-label={`Generator for ${field.path}`}
+                    onChange={(value) => {
+                      const generator = value || 'ALPHANUMERIC';
+                      if (generator === draft.generator) return;
+                      update(field.path, { generator, ...defaultGeneratorParams(field, generator) });
+                    }}
+                  />
+                  {spec?.description ? <Text size="xs" c="dimmed" lineClamp={1} title={spec.description}>{spec.description}</Text> : null}
                 </Table.Td>
-                <Table.Td>
-                  <TextInput {...technicalInputProps} size="xs" value={draft.param1} onChange={(event) => update(field.path, { param1: safeInputValue(event) })} />
-                </Table.Td>
-                <Table.Td>
-                  <TextInput {...technicalInputProps} size="xs" value={draft.param2} onChange={(event) => update(field.path, { param2: safeInputValue(event) })} />
+                <Table.Td className="mf-settings-cell">
+                  <GeneratorSettingsButton
+                    generator={draft.generator}
+                    spec={spec}
+                    title={field.path}
+                    param1={draft.param1}
+                    param2={draft.param2}
+                    context={{ ...context, currentColumn: field.path }}
+                    onChange={(patch) => update(field.path, patch)}
+                  />
                 </Table.Td>
               </Table.Tr>
             );

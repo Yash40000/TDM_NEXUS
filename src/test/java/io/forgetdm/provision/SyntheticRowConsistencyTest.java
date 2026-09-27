@@ -166,4 +166,13 @@ class SyntheticRowConsistencyTest {
         assertEquals(List.of("LOCATION", "CITY_BY_COUNTRY", "US", ""), fixes.get("city"));
         assertEquals(List.of("LOCATION", "STATE_BY_COUNTRY", "US", ""), fixes.get("state"));
     }
+
+    @Test
+    void aCardTypeColumnFollowsTheCardNumber() {
+        SyntheticGenService.GenTable t = new SyntheticGenService.GenTable("cards", 10L, List.of(
+                col("card_number", "CREDIT_CARD"), col("card_type", "ENUM", "VISA|MASTERCARD", null), col("product_type", "ENUM")));
+        Map<String, List<String>> fixes = fixes(SyntheticConsistencyChecks.check(List.of(t)));
+        assertEquals(List.of("CARD_BRAND", "TEMPLATE", "${card_number | cardbrand}", ""), fixes.get("card_type"));
+        assertEquals(1, fixes.size(), fixes.toString());
+    }
 }

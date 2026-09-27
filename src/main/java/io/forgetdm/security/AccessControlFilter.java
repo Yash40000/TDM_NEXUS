@@ -149,6 +149,10 @@ public class AccessControlFilter extends OncePerRequestFilter {
     String requiredPermission(String method, String path) {
         String m = method.toUpperCase(Locale.ROOT);
         boolean read = "GET".equals(m);
+        if (path.equals("/api/environments") || path.startsWith("/api/environments/")) return read ? "datascope.read" : "datascope.manage";
+        if (path.equals("/api/tasks") || path.startsWith("/api/tasks/"))
+            return read ? "datascope.read" : path.contains("/runs") ? "provision.run" : "datascope.manage";
+        if (path.startsWith("/api/business-entities/") && path.endsWith("/parameter-index/count")) return "datascope.read";
         if (path.equals("/api/api-flows") || path.startsWith("/api/api-flows/")) {
             // A run input upload is not a definition edit; the controller also requires flow-read access.
             if ("POST".equals(m) && path.equals("/api/api-flows/documents/text")) return "provision.run";

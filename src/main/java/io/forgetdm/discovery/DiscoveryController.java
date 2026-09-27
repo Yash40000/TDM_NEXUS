@@ -21,7 +21,7 @@ public class DiscoveryController {
         Set<String> types = stringSet(body, "piiTypes");
         Set<String> tables = stringSet(body, "tableNames");
         return svc.scan(dataSourceId, schema, types.isEmpty() ? null : types,
-                tables.isEmpty() ? null : tables, null);
+                tables.isEmpty() ? null : tables, new DiscoveryService.ScanOptions(flag(body, "includeViews")), null);
     }
 
     @PostMapping("/scan-jobs/{dataSourceId}")
@@ -30,7 +30,7 @@ public class DiscoveryController {
                                                         @RequestBody(required = false) Map<String, Object> body) {
         Set<String> types = stringSet(body, "piiTypes");
         Set<String> tables = stringSet(body, "tableNames");
-        return jobs.start(dataSourceId, schema, types, tables);
+        return jobs.start(dataSourceId, schema, types, tables, flag(body, "includeViews"));
     }
 
     @GetMapping("/scan-jobs")
@@ -117,6 +117,20 @@ public class DiscoveryController {
                 body.get("suggestedParam2"));
     }
 
+    /** Stored redacted sample of one finding. POST so it needs discovery.manage; every call is audited. */
+    @PostMapping("/classifications/{id}/sample")
+    public Map<String, Object> revealSample(@PathVariable Long id) {
+        return svc.revealSample(id);
+    }
+
+    /** One live redacted value for the column review screen. Same permission and audit as above. */
+    @PostMapping("/column-sample/{dataSourceId}")
+    public Map<String, Object> revealColumnSample(@PathVariable Long dataSourceId,
+                                                  @RequestParam(required = false) String schema,
+                                                  @RequestBody Map<String, String> body) {
+        return svc.revealColumnSample(dataSourceId, schema, body.get("tableName"), body.get("columnName"));
+    }
+
     public record BulkClassificationRequest(List<Long> ids, String status) {}
 
     @PostMapping("/classifications/bulk")
@@ -139,6 +153,11 @@ public class DiscoveryController {
             for (String part : item.split(",")) if (!part.isBlank()) out.add(part.trim());
         }
         return out;
+    }
+
+    private static boolean flag(Map<String, Object> body, String key) {
+        Object value = body == null ? null : body.get(key);
+        return Boolean.TRUE.equals(value) || "true".equalsIgnoreCase(String.valueOf(value));
     }
 
     private static Set<String> stringSet(Map<String, Object> body, String key) {

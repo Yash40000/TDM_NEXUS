@@ -7,7 +7,9 @@ import org.springframework.stereotype.Component;
 
 import java.math.BigDecimal;
 import java.sql.*;
+import java.time.*;
 import java.util.*;
+import java.util.regex.Pattern;
 
 /**
  * Ingest and materialize logic for the TimeFlow engine.
@@ -29,6 +31,13 @@ public class TimeFlowEngine {
 
     private final ChunkStore pool;
     private final ObjectMapper json = new ObjectMapper();
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private VirtOps operations;
+    private static final Pattern TIMESTAMP_OFFSET = Pattern.compile("([+-])(\\d{2})(?::?(\\d{2}))?(?::?(\\d{2}))?$");
+
+    private void stage(String name) {
+        if (operations != null) operations.stage(name);
+    }
 
     public TimeFlowEngine(ChunkStore pool) {
         this.pool = pool;
@@ -168,6 +177,7 @@ public class TimeFlowEngine {
     public long materialize(Connection target, SqlDialect dialect, SnapshotManifest manifest, SnapshotManifest previousManifest) {
         long rows = 0;
         try {
+            stage("Validating snapshot content and timestamps");
             validateRestoreManifest(manifest);
             if (!target.getAutoCommit()) throw ApiException.bad("Snapshot restore requires a dedicated connection without an active transaction");
             if (previousManifest != null) validateDropManifest(previousManifest);
@@ -175,6 +185,7 @@ public class TimeFlowEngine {
             boolean resetAllowed = true;
             try (Statement st = target.createStatement()) {
                 String schema = normalizedTargetSchema(target, manifest.schemaName());
+                stage("Preparing target schema");
 
                 // Preserve the captured application schema. Previously all logical
                 // VDB tables were unqualified, which put DB2 OMD1 snapshots in H2 PUBLIC.
@@ -187,21 +198,26 @@ public class TimeFlowEngine {
                 dropTablesIfExist(st, dialect, manifest, schema);
 
                 // 2) Create tables (PKs inline, FKs deferred)
+                stage("Creating target tables");
                 for (SnapshotManifest.TableManifest t : manifest.tables()) {
                     st.execute(createTableDdl(t, dialect, schema));
                 }
 
                 // 3) Load data
                 for (SnapshotManifest.TableManifest t : manifest.tables()) {
-                    rows += loadTable(target, schema, t);
+                    stage("Loading table " + t.name());
+                    rows += loadTable(target, dialect, schema, t);
                 }
 
                 // 4) Add FK constraints after data is fully loaded (avoids ordering issues)
+                stage("Restoring relationships");
                 for (String fk : foreignKeyDdl(manifest, dialect, schema)) {
                     // external references are excluded by foreignKeyDdl; every included FK is required.
                     st.execute(fk);
                 }
+                stage("Verifying restored tables and row counts");
                 verifyMaterialization(target, dialect, manifest, schema);
+                stage("Committing restored data");
                 target.commit();
             } catch (Exception failure) {
                 try { target.rollback(); } catch (SQLException rollbackFailure) {
@@ -265,6 +281,11 @@ public class TimeFlowEngine {
                 if (batch == null) throw ApiException.bad("Snapshot chunk has no row array: " + table.name());
                 for (List<String> row : batch) {
                     if (row == null || row.size() != table.columns().size()) throw ApiException.bad("Snapshot row width does not match columns: " + table.name());
+                    // Reject unparseable timestamps before any DROP/CREATE on the target.
+                    for (int i = 0; i < table.columns().size(); i++) {
+                        var column = table.columns().get(i);
+                        if (row.get(i) != null && isTimestamp(column)) timestampValue(table.name(), column, row.get(i));
+                    }
                 }
                 actual = Math.addExact(actual, batch.size());
             }
@@ -366,7 +387,7 @@ public class TimeFlowEngine {
         return d;
     }
 
-    private long loadTable(Connection target, String schema, SnapshotManifest.TableManifest t) throws Exception {
+    private long loadTable(Connection target, SqlDialect dialect, String schema, SnapshotManifest.TableManifest t) throws Exception {
         if (t.chunks().isEmpty()) return 0;
         String sql = "INSERT INTO " + q(schema, t.name()) + " ("
                 + String.join(", ", t.columns().stream().map(c -> q(c.name())).toList())
@@ -379,7 +400,7 @@ public class TimeFlowEngine {
                         json.getTypeFactory().constructCollectionType(List.class,
                                 json.getTypeFactory().constructCollectionType(List.class, String.class)));
                 for (List<String> row : batch) {
-                    bindRow(ps, t.columns(), row);
+                    bindRow(ps, dialect, t.name(), t.columns(), row);
                     ps.addBatch();
                     rows++;
                     if (++pending >= INSERT_BATCH) { ps.executeBatch(); pending = 0; }
@@ -390,11 +411,27 @@ public class TimeFlowEngine {
         return rows;
     }
 
-    private void bindRow(PreparedStatement ps, List<SnapshotManifest.ColumnInfo> columns, List<String> row) throws SQLException {
+    private void bindRow(PreparedStatement ps, SqlDialect dialect, String table, List<SnapshotManifest.ColumnInfo> columns, List<String> row) throws SQLException {
         for (int i = 0; i < columns.size(); i++) {
             SnapshotManifest.ColumnInfo col = columns.get(i);
             String v = i < row.size() ? row.get(i) : null;
             int idx = i + 1;
+            if (isTimestamp(col)) {
+                boolean offset = hasTimestampZone(col);
+                boolean nativeOffset = offset && supportsTimestampZone(dialect);
+                if (v == null) ps.setNull(idx, nativeOffset ? Types.TIMESTAMP_WITH_TIMEZONE : Types.TIMESTAMP);
+                else {
+                    Object timestamp = timestampValue(table, col, v);
+                    if (nativeOffset) ps.setObject(idx, timestamp, Types.TIMESTAMP_WITH_TIMEZONE);
+                    else {
+                        // Targets without an offset type receive UTC wall time, never JVM-local time.
+                        LocalDateTime local = timestamp instanceof OffsetDateTime zoned
+                                ? LocalDateTime.ofInstant(zoned.toInstant(), ZoneOffset.UTC) : (LocalDateTime) timestamp;
+                        ps.setObject(idx, local, Types.TIMESTAMP);
+                    }
+                }
+                continue;
+            }
             if (v == null) { ps.setNull(idx, portableSqlType(col.jdbcType())); continue; }
             switch (col.jdbcType()) {
                 case Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT,
@@ -405,7 +442,6 @@ public class TimeFlowEngine {
                                 || v.equalsIgnoreCase("t") || v.equalsIgnoreCase("y"));
                 case Types.DATE -> ps.setDate(idx, java.sql.Date.valueOf(v.substring(0, Math.min(10, v.length()))));
                 case Types.TIME, Types.TIME_WITH_TIMEZONE -> ps.setTime(idx, Time.valueOf(v.substring(0, Math.min(8, v.length()))));
-                case Types.TIMESTAMP, Types.TIMESTAMP_WITH_TIMEZONE -> ps.setTimestamp(idx, parseTimestamp(v));
                 case Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY, Types.BLOB ->
                         ps.setBytes(idx, Base64.getDecoder().decode(v));
                 default -> ps.setString(idx, v);
@@ -413,12 +449,44 @@ public class TimeFlowEngine {
         }
     }
 
-    private static Timestamp parseTimestamp(String v) {
-        String s = v.trim().replace('T', ' ');
-        int plus = s.indexOf('+');                       // strip offsets like +02:00
-        if (plus > 10) s = s.substring(0, plus);
-        if (s.length() == 10) s += " 00:00:00";
-        return Timestamp.valueOf(s);
+    private static boolean isTimestamp(SnapshotManifest.ColumnInfo column) {
+        return column.jdbcType() == Types.TIMESTAMP || hasTimestampZone(column);
+    }
+
+    private static boolean hasTimestampZone(SnapshotManifest.ColumnInfo column) {
+        // pgJDBC reports timestamptz as JDBC TIMESTAMP (93), not TIMESTAMP_WITH_TIMEZONE.
+        String type = column.typeName() == null ? "" : column.typeName().toUpperCase(Locale.ROOT)
+                .replaceAll("\\(\\d+\\)", "").replaceAll("\\s+", " ").trim();
+        return column.jdbcType() == Types.TIMESTAMP_WITH_TIMEZONE || type.equals("TIMESTAMPTZ")
+                || type.equals("DATETIMEOFFSET") || type.equals("TIMESTAMP WITH TIME ZONE")
+                || type.equals("TIMESTAMP WITH LOCAL TIME ZONE");
+    }
+
+    private static boolean supportsTimestampZone(SqlDialect dialect) {
+        return Set.of(SqlDialect.POSTGRES, SqlDialect.H2, SqlDialect.ORACLE, SqlDialect.SQLSERVER).contains(dialect);
+    }
+
+    private static Object timestampValue(String table, SnapshotManifest.ColumnInfo column, String value) {
+        try {
+            String text = value.trim();
+            if (text.length() == 10) text += "T00:00:00";
+            if (text.length() > 10 && text.charAt(10) == ' ') text = text.substring(0, 10) + "T" + text.substring(11).stripLeading();
+            text = text.replaceAll("\\s+(?=[+-]\\d{2}|Z$)", "");
+            var offset = TIMESTAMP_OFFSET.matcher(text);
+            if (offset.find() && offset.start() > 10) {
+                text = text.substring(0, offset.start()) + offset.group(1) + offset.group(2) + ":"
+                        + (offset.group(3) == null ? "00" : offset.group(3))
+                        + (offset.group(4) == null ? "" : ":" + offset.group(4));
+            }
+            if (hasTimestampZone(column)) return OffsetDateTime.parse(text);
+            // Legacy manifests may label an offset-bearing value as a plain TIMESTAMP.
+            if (text.endsWith("Z") || TIMESTAMP_OFFSET.matcher(text).find()) {
+                return LocalDateTime.ofInstant(OffsetDateTime.parse(text).toInstant(), ZoneOffset.UTC);
+            }
+            return LocalDateTime.parse(text);
+        } catch (DateTimeException | IllegalArgumentException invalid) {
+            throw VirtualizationFailure.invalidTimestamp(table, column.name());
+        }
     }
 
     private static boolean isBinary(int jdbcType) {
@@ -555,6 +623,19 @@ public class TimeFlowEngine {
         int size = Math.max(1, Math.min(c.size(), 32_000));
         int precision = Math.max(1, Math.min(c.size(), 38));
         int scale = Math.max(0, Math.min(c.scale(), precision));
+        if (isTimestamp(c)) {
+            if (hasTimestampZone(c) && supportsTimestampZone(d)) return switch (d) {
+                case SQLSERVER -> "DATETIMEOFFSET(7)";
+                case POSTGRES -> "TIMESTAMP(6) WITH TIME ZONE";
+                default -> "TIMESTAMP(9) WITH TIME ZONE";
+            };
+            return switch (d) {
+                case SQLSERVER -> "DATETIME2(7)";
+                case H2, ORACLE -> "TIMESTAMP(9)";
+                case MYSQL -> "DATETIME(6)";
+                default -> "TIMESTAMP";
+            };
+        }
         return switch (c.jdbcType()) {
             case Types.CHAR, Types.NCHAR -> charType(d, size);
             case Types.VARCHAR, Types.NVARCHAR -> c.size() <= 0 || c.size() > 32_000 ? textType(d) : varcharType(d, size);
@@ -576,8 +657,6 @@ public class TimeFlowEngine {
             };
             case Types.DATE -> "DATE";
             case Types.TIME, Types.TIME_WITH_TIMEZONE -> d == SqlDialect.ORACLE ? "VARCHAR2(18)" : "TIME";
-            case Types.TIMESTAMP, Types.TIMESTAMP_WITH_TIMEZONE ->
-                    d == SqlDialect.SQLSERVER ? "DATETIME2" : "TIMESTAMP";
             case Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY, Types.BLOB -> switch (d) {
                 case POSTGRES -> "BYTEA";
                 case SQLSERVER -> "VARBINARY(MAX)";

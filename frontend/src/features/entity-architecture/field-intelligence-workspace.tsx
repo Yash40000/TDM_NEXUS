@@ -40,6 +40,7 @@ import {
 } from '@/features/pii-discovery/utils';
 import { fetchColumns, useSyntheticGenerators } from '@/features/synthetic/hooks';
 import type { GeneratorSpec, ProfileResponse } from '@/features/synthetic/types';
+import { paramFields } from '@/features/synthetic/components/generator-params';
 import { apiPatch, apiPost } from '@/lib/api';
 import { keys } from '@/lib/keys';
 import type { DataColumn, MaskPreview } from '@/lib/types';
@@ -818,6 +819,7 @@ export function FieldIntelligenceWorkspace({
                             column={field.column}
                             dataType={field.dataType}
                             fallbackItems={generatorCatalog}
+                            generatorSpecs={generatorsQuery.data}
                             registryPending={generatorsQuery.isPending}
                             registryError={generatorsQuery.isError}
                             contextNote={field.rule.dependencyGroup ? `This is a linked key. Applying a generator propagates a governed mapping across ${linkedEndpoints} connected fields.` : undefined}
@@ -853,7 +855,7 @@ export function FieldIntelligenceWorkspace({
                           }} />
                           <ArchitectureSearchChoice label="PII type" options={piiTypeOptions} value={rule.piiType || null} disabled={readOnly} clearable modalTitle={`Choose PII type for ${field.column} ${rule.fieldPath || 'subfield'}`} searchPlaceholder="Search PII types" emptyMessage="No PII types match your search." onChange={(value) => updateSubfieldRule(rule.id, { piiType: value, piiStatus: value ? 'APPROVED' : null })} />
                           {['MASK', 'LOOKUP'].includes(rule.executionAction || '') ? <FieldRuleBrowser kind="MASK" column={`${field.column} ${rule.fieldPath || 'subfield'}`} dataType="" contextNote="This rule applies only to the selected JSON/XML path. Verify the subfield value type; the parent column type is not its scalar type." fallbackItems={maskingCatalogItems(maskFunctionsQuery.data || [], '')} registryPending={maskFunctionsQuery.isPending} registryError={maskFunctionsQuery.isError} restrictedTo={rule.executionAction === 'LOOKUP' ? [...LOOKUP_MASK_FUNCTIONS] : undefined} value={rule.maskFunction || null} param1={rule.maskParam1} param2={rule.maskParam2} disabled={readOnly} onApply={(selection) => updateSubfieldRule(rule.id, { maskFunction: selection.name, maskParam1: selection.param1, maskParam2: selection.param2, executionAction: selection.name ? (rule.executionAction === 'LOOKUP' ? 'LOOKUP' : 'MASK') : rule.executionAction })} /> : null}
-                          {rule.executionAction === 'GENERATE' ? <FieldRuleBrowser kind="GENERATE" column={`${field.column} ${rule.fieldPath || 'subfield'}`} dataType="" contextNote="This rule applies only to the selected JSON/XML path. Verify the subfield value type; the parent column type is not its scalar type." fallbackItems={generatorCatalog} registryPending={generatorsQuery.isPending} registryError={generatorsQuery.isError} value={rule.generator || null} param1={rule.generatorParam1} param2={rule.generatorParam2} disabled={readOnly} onApply={(selection) => updateSubfieldRule(rule.id, { generator: selection.name, generatorParam1: selection.param1, generatorParam2: selection.param2, executionAction: selection.name ? 'GENERATE' : rule.executionAction })} /> : null}
+                          {rule.executionAction === 'GENERATE' ? <FieldRuleBrowser kind="GENERATE" column={`${field.column} ${rule.fieldPath || 'subfield'}`} dataType="" contextNote="This rule applies only to the selected JSON/XML path. Verify the subfield value type; the parent column type is not its scalar type." fallbackItems={generatorCatalog} generatorSpecs={generatorsQuery.data} registryPending={generatorsQuery.isPending} registryError={generatorsQuery.isError} value={rule.generator || null} param1={rule.generatorParam1} param2={rule.generatorParam2} disabled={readOnly} onApply={(selection) => updateSubfieldRule(rule.id, { generator: selection.name, generatorParam1: selection.param1, generatorParam2: selection.param2, executionAction: selection.name ? 'GENERATE' : rule.executionAction })} /> : null}
                           {!readOnly ? <ActionIcon color="red" variant="subtle" aria-label={`Remove subfield ${rule.fieldPath || ''}`} onClick={() => setDraftRules((current) => current.filter((candidate) => candidate.id !== rule.id))}><IconX size={15} /></ActionIcon> : null}
                         </div>)}
                         {!subfieldRules.length ? <Text size="xs" c="dimmed">No subfield-specific rules. The column-level action applies to the complete value.</Text> : null}
@@ -1576,7 +1578,9 @@ function generatorCatalogItems(generators: GeneratorSpec[]): FieldRuleCatalogIte
       category: generator.category,
       description: generator.description,
       example: generator.example,
-      parameters: [generator.param1, generator.param2].flatMap((label, index) => label ? [{ key: `param${index + 1}`, label }] : []),
+      parameters: Array.isArray(generator.params)
+        ? paramFields(generator).map((field) => ({ key: `param${field.slot}`, label: field.label, required: Boolean(field.required), placeholder: field.placeholder || field.defaultValue || undefined }))
+        : [generator.param1, generator.param2].flatMap((label, index) => label ? [{ key: `param${index + 1}`, label }] : []),
       compatibility: 'REVIEW' as const,
       readiness: 'REVIEW' as const,
       readinessReason: 'The registry lists this generator. Detailed type compatibility and dependencies require catalogue or execution-plan validation.'

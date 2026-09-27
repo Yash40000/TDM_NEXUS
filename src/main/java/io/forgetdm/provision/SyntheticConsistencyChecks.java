@@ -60,6 +60,7 @@ final class SyntheticConsistencyChecks {
     private static final Pattern DOB = Pattern.compile("(?i)^(?:[a-z0-9]+_)?(?:dob|date_?of_?birth|birth_?date|birth_?dt)$");
     private static final Pattern AGE = Pattern.compile("(?i)^(?:customer_|person_|member_|patient_)?(?:age|age_?years|current_?age)$");
     private static final Pattern CARD = Pattern.compile("(?i)^(?:[a-z0-9]+_)?(?:card_?(?:number|no|num)|credit_?card(?:_?number)?|cc_?(?:number|no|num)|debit_?card_?(?:number|no|num))$");
+    private static final Pattern BRAND = Pattern.compile("(?i)^(?:[a-z0-9]+_)?(?:card_?(?:type|brand|network|scheme)|payment_?network)$");
     private static final Pattern LAST4 = Pattern.compile("(?i)^(?:[a-z0-9]+_)?(?:last_?4|last_?four|card_?last_?4|card_?last_?four|pan_?last_?4)$");
 
     static List<Finding> check(List<SyntheticGenService.GenTable> tables) {
@@ -138,6 +139,10 @@ final class SyntheticConsistencyChecks {
         if (card != null && independent(last4)) out.add(new Finding(table, last4.name(), "CARD_LAST4",
                 last4.name() + " is generated on its own (" + generator(last4) + "), so it will not match " + card.name() + ".",
                 "TEMPLATE", "${" + card.name() + " | digits | right(4)}"));
+        SyntheticGenService.GenColumn brand = find(cols, BRAND, c -> c != card);
+        if (card != null && independent(brand)) out.add(new Finding(table, brand.name(), "CARD_BRAND",
+                brand.name() + " is generated on its own (" + generator(brand) + "), so it will not match the brand of " + card.name() + ".",
+                "TEMPLATE", "${" + card.name() + " | cardbrand}"));
     }
 
     /** CITY/STATE/ZIP share one row tuple; *_BY_COUNTRY fields share one when country and states match. */

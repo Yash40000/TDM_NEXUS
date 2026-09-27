@@ -29,14 +29,21 @@ public final class GeneratorParameters {
     /**
      * One parameter. {@code optionsBy} + {@code dependsOn} give choices that depend on the other
      * parameter (for example states by country). {@code defaultValue} is what the generator uses when
-     * the parameter is left empty.
+     * the parameter is left empty. {@code shift} is added for display: the form shows stored + shift
+     * and stores entered - shift (SEQUENCE keeps an offset but asks for the first number).
      */
     public record Field(int slot, String label, String kind, boolean required, String defaultValue,
                         List<String> options, Map<String, List<String>> optionsBy, Integer dependsOn,
-                        Double min, Double max, String placeholder, String help) {
+                        Double min, Double max, String placeholder, String help, Integer shift) {
         public Field {
             options = options == null ? List.of() : List.copyOf(options);
             optionsBy = optionsBy == null ? Map.of() : Map.copyOf(optionsBy);
+        }
+
+        public Field(int slot, String label, String kind, boolean required, String defaultValue,
+                     List<String> options, Map<String, List<String>> optionsBy, Integer dependsOn,
+                     Double min, Double max, String placeholder, String help) {
+            this(slot, label, kind, required, defaultValue, options, optionsBy, dependsOn, min, max, placeholder, help, null);
         }
     }
 
@@ -96,7 +103,10 @@ public final class GeneratorParameters {
         m.put("DATE_BETWEEN", List.of(date(1, "Start date", "", "Default: 30 days ago"), date(2, "End date", "", "Default: 30 days from today")));
         m.put("TIMESTAMP_RECENT", List.of(integer(1, "Minutes back", "1440", 1d, null)));
 
-        m.put("SEQUENCE", List.of(text(1, "Prefix", "", "e.g. CUST-", "Text before the running number, e.g. CUST- gives CUST-1, CUST-2 ...")));
+        m.put("SEQUENCE", List.of(text(1, "Prefix", "", "e.g. CUST-", "Text before the running number, e.g. CUST- gives CUST-1, CUST-2 ... Leave empty for plain numbers."),
+                new Field(2, "Start at", INTEGER, false, "1", List.of(), Map.of(), null, 1d, 1e15, "1",
+                        "First number, e.g. 7 gives 7, 8, 9 ... When rows are inserted into a table that already has "
+                                + "rows, numbering continues after its highest existing value if that is higher.", 1)));
         m.put("PADDED_SEQUENCE", List.of(integer(1, "Digits", "8", 1d, 4096d),
                 text(2, "Prefix", "", "e.g. AC", "Text before the zero-padded number, e.g. AC + 10 digits gives AC0000000001.")));
         m.put("LITERAL", List.of(text(1, "Value", "", "Fixed value for every row", null)));
@@ -117,6 +127,11 @@ public final class GeneratorParameters {
         m.put("URL", List.of(text(1, "Path", "app", "app", "Path after the domain.")));
         m.put("NORMAL_INT", List.of(decimal(1, "Mean", "0", null, null), decimal(2, "Standard deviation", "1", 0d, null)));
         m.put("NORMAL_DECIMAL", List.of(decimal(1, "Mean", "0", null, null), decimal(2, "Standard deviation", "1", 0d, null)));
+        m.put("CREDIT_CARD", List.of(weights(1, "Brand mix", Generators.CARD_MIX_DEFAULT,
+                        List.of("VISA", "MASTERCARD", "AMEX", "DISCOVER", "JCB", "DINERS", "UNIONPAY"),
+                        "Relative share per brand. Leave empty for the default mix; keep one brand for a single-brand column."),
+                choice(2, "Format", List.of("DIGITS", "SPACES", "DASHES"), "DIGITS",
+                        "DIGITS 4111111111111111 · SPACES 4111 1111 1111 1111 (Amex 4-6-5) · DASHES 4111-1111-1111-1111.")));
         m.put("WEIGHTED", List.of(new Field(1, "Weights", WEIGHTS, true, "", List.of(), Map.of(), null, 0d, null,
                 "ACTIVE:80|DORMANT:15|CLOSED:5", "Relative weight per value, e.g. ACTIVE 80 · DORMANT 15 · CLOSED 5.")));
 
@@ -133,8 +148,14 @@ public final class GeneratorParameters {
         m.put("CASE", List.of(column(1, "Based on field", "Field of this row whose value is mapped."),
                 new Field(2, "Mapping", MAPPING, true, "", List.of(), Map.of(), 1, null, null, "CANCELLED=Y|*=N",
                         "When the field equals a value, write its replacement. * is the default for anything else; without it the value is copied.")));
-        m.put("DATE_AFTER", List.of(column(1, "After date field", "A date field of this row (yyyy-MM-dd)."),
-                integer(2, "Up to days later", "365", 0d, null)));
+        m.put("DATE_AFTER", List.of(column(1, "After date or timestamp field", "A date (yyyy-MM-dd) or timestamp (yyyy-MM-ddTHH:mm:ss) field of this row. The result has the same shape."),
+                text(2, "Up to how much later", "365", "365 (days), 8h, 90m",
+                        "A number of days, or add h for hours or m for minutes, e.g. 30, 8h, 90m. Each row gets a random amount from 0 up to this.")));
+        m.put("SSN", List.of(choice(1, "Format", List.of("DASHED", "DIGITS", "SPACES"), "DASHED", "DASHED 123-45-6789 · DIGITS 123456789 · SPACES 123 45 6789."),
+                choice(2, "Range", List.of("VALID", "NEVER_ISSUED"), "VALID",
+                        "VALID looks like an issued number. NEVER_ISSUED uses areas 900-999, which the SSA never assigns to a person.")));
+        m.put("DATE_OF_BIRTH", List.of(integer(1, "Minimum age", "18", 0d, 130d), integer(2, "Maximum age", "80", 0d, 130d)));
+        m.put("CARD_EXPIRY", List.of(integer(1, "Months from now, at least", "1", -120d, 240d), integer(2, "Months from now, at most", "60", -120d, 240d)));
 
         addPacks(m);
         return Map.copyOf(m);
@@ -178,6 +199,24 @@ public final class GeneratorParameters {
         m.put("MONTH_END", List.of(integer(1, "First year", "2020", 1d, 9999d), integer(2, "Last year", "2030", 1d, 9999d)));
         m.put("LEAP_DAY", List.of(integer(1, "First year", "2000", 1d, 9999d), integer(2, "Last year", "2040", 1d, 9999d)));
         m.put("UTC_TIMESTAMP", List.of(instant(1, "Start", "2020-01-01T00:00:00Z"), instant(2, "End", "2030-01-01T00:00:00Z")));
+        m.put("PASSWORD", List.of(integer(1, "Length", "12", 4d, 128d),
+                choice(2, "Style", List.of("STRONG", "ALNUM", "LETTERS", "PIN"), "STRONG",
+                        "STRONG has upper- and lower-case letters, a digit and a symbol · ALNUM letters and digits · LETTERS only · PIN digits only. For a hash column use TEMPLATE ${password | sha256}.")));
+        m.put("NATIONAL_ID", List.of(choice(1, "Type", List.of("UK_NINO", "CA_SIN", "IN_PAN", "IN_AADHAAR"), "UK_NINO",
+                        "UK National Insurance number · Canadian SIN (Luhn) · Indian PAN · Indian Aadhaar (Verhoeff). US SSN has its own generator."),
+                choice(2, "Format", List.of("PLAIN", "SPACED"), "PLAIN", "SPACED groups the digits, e.g. AB 12 34 56 C or 1234 5678 9012.")));
+        m.put("PHONE_BY_COUNTRY", List.of(choice(1, "Country", List.of("US", "UK", "IN"), "US",
+                        "US and UK numbers come from ranges reserved for fiction, so they never reach a real person."),
+                choice(2, "Format", List.of("NATIONAL", "E164", "DIGITS"), "NATIONAL", "NATIONAL (202) 555-0142 · E164 +12025550142 · DIGITS 2025550142.")));
+        m.put("ADDRESS_LINE2", List.of(integer(1, "Share of rows filled (%)", "40", 0d, 100d)));
+        m.put("TIMESTAMP_SEQUENCE", List.of(instant(1, "Start", "2024-01-01T09:00:00Z"),
+                new Field(2, "Step", TEXT, false, "1h", List.of(), Map.of(), null, null, null, "15m, 1h, 1d, 1w",
+                        "Time between rows: a number with s, m, h, d or w. 15m gives 09:00, 09:15, 09:30 ...", null)));
+        m.put("BUSINESS_HOURS_TIMESTAMP", List.of(date(1, "Start date", "2024-01-01", null), date(2, "End date", "2024-12-31", null)));
+        m.put("CVV", List.of(choice(1, "Digits", List.of("3", "4"), "3", "3 for Visa, Mastercard and most cards; 4 for Amex.")));
+        m.put("IFSC", List.of(text(1, "Bank code", "", "Random, or e.g. HDFC", "Four letters of the bank; leave empty for a random bank.")));
+        m.put("SORT_CODE", List.of(choice(1, "Format", List.of("DASHED", "DIGITS"), "DASHED", "DASHED 20-45-77 · DIGITS 204577.")));
+        m.put("EIN", List.of(choice(1, "Format", List.of("DASHED", "DIGITS"), "DASHED", "DASHED 27-1234567 · DIGITS 271234567.")));
         m.put("DURATION_ISO", List.of(integer(1, "Minimum seconds", "0", 0d, 1_000_000_000d), integer(2, "Maximum seconds", "86400", 0d, 1_000_000_000d)));
 
         // Vocabulary presets: the preset list is the default; users may pick a subset or add their own.

@@ -337,9 +337,13 @@ public class FlowStudioService {
         audit.log(p.username(),"API_FLOW_RUN_REVIEWED","Reviewed run " + id + " at " + request.interruptId() + ": " + request.decision()); return getRun(id);
     }
     public List<Map<String,Object>> runs(String flowId) {
+        return taskHistory(flowId).stream().limit(100).toList();
+    }
+    /** Full authorized metadata history for task adoption; no decrypted output rows. */
+    public List<Map<String,Object>> taskHistory(String flowId) {
         AccessPrincipal p=require("datascope.read"); visibleFlow(flowId,p);
         return jdbc.query("SELECT * FROM api_flow_run WHERE flow_id=? ORDER BY created_at DESC",this::run,flowId)
-                .stream().filter(r -> visible(p,r.owner,r.group)).limit(100).map(r -> runView(r,false)).toList();
+                .stream().filter(r -> visible(p,r.owner,r.group)).map(r -> runView(r,false)).toList();
     }
     public Map<String,Object> getRun(String id) { return runView(visibleRun(id,require("datascope.read")),true); }
     public JsonNode output(String id) {

@@ -39,6 +39,12 @@ test('builds a synthetic CSV receiver and exposes its authenticated artifact dow
   await routeCard.getByRole('button', { name: 'Compression: Automatic' }).click();
   await page.getByRole('dialog', { name: 'Choose artifact compression for Core Banking' }).getByRole('option', { name: /ZIP archive/ }).click();
   await expect(page.getByRole('button', { name: 'Build execution plan' })).toBeEnabled();
+  const generationCount = page.getByRole('textbox', { name: 'Exact rows per generated table' });
+  await generationCount.fill('');
+  await expect(page.getByRole('button', { name: 'Build execution plan' })).toBeDisabled();
+  await expect(page.getByText('Enter a positive whole-number exact row count per generated table.').first()).toBeVisible();
+  await generationCount.fill('1000');
+  await expect(page.getByRole('button', { name: 'Build execution plan' })).toBeEnabled();
   await page.getByRole('button', { name: 'Build execution plan' }).click();
 
   await expect.poll(() => planRequest).not.toBeNull();

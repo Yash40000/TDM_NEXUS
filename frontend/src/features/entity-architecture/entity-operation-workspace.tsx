@@ -54,6 +54,7 @@ import { keys } from '@/lib/keys';
 import type { DataColumn, DataSource, DataSourceSchema, DriftReport } from '@/lib/types';
 import { usePermissions } from '@/lib/use-permissions';
 import { ArchitectureSearchChoice, type ArchitectureSearchChoiceOption } from './architecture-search-choice';
+import type { ManagedEnvironment } from '@/features/environments/environment-page';
 import {
   EntityExecutionRunLogs,
   type ExecutionRunLogApplication,
@@ -467,6 +468,8 @@ export function EntityOperationWorkspace({ opened, entity, applications, relatio
   const [activeStep, setActiveStep] = useState<StepKey>('TARGETS');
   const [planName, setPlanName] = useState('');
   const [targetEnvironment, setTargetEnvironment] = useState('SIT');
+  const [environmentId, setEnvironmentId] = useState<number | null>(null);
+  const environmentsQuery = useQuery({ queryKey: ['managed-environments'], queryFn: () => apiFetch<ManagedEnvironment[]>('/api/environments'), enabled: opened });
   const [operationMode, setOperationMode] = useState<OperationMode>('SUBSET_MASK');
   const [generationDatasetMode, setGenerationDatasetMode] = useState<GenerationDatasetMode>('FRESH');
   const [reuseGenerationPlanId, setReuseGenerationPlanId] = useState<number | null>(null);
@@ -607,6 +610,14 @@ export function EntityOperationWorkspace({ opened, entity, applications, relatio
     && blockingDrift.length === 0
     && baselineStates.every((state) => state.report?.baselineRequired === false));
   const maxRowsValue = positiveInteger(maxRows);
+  const rowLimitRequired = operationMode === 'SYNTHETIC' || environmentId != null;
+  const rowLimitEmpty = String(maxRows).trim() === '';
+  const rowLimitValid = maxRowsValue != null || (!rowLimitRequired && rowLimitEmpty);
+  const rowLimitError = rowLimitValid ? undefined : operationMode === 'SYNTHETIC'
+    ? 'Enter a positive whole-number exact row count per generated table.'
+    : environmentId != null && rowLimitEmpty
+      ? 'This managed environment has a per-task quota. Enter a driver row limit within that quota.'
+      : 'Enter a positive whole-number driver row limit, or leave it blank for no limit.';
 
   useEffect(() => {
     if (!opened) return;
@@ -841,15 +852,13 @@ export function EntityOperationWorkspace({ opened, entity, applications, relatio
   );
   const buildPlanReady = routeReady
     && baselinesReady
-    && maxRowsValue != null
+    && rowLimitValid
     && generationSelectionReady
     && generationMappingIssues.length === 0;
   const buildReadinessIssues = [
     ...readinessIssues,
     ...generationMappingIssues,
-    ...(maxRowsValue == null ? [operationMode === 'SYNTHETIC'
-      ? 'Enter a positive whole-number exact row count per generated table.'
-      : 'Enter a positive whole-number driver row limit.'] : []),
+    ...(rowLimitError ? [rowLimitError] : []),
     ...(!generationSelectionReady ? ['Choose the completed synthetic release whose generated dataset should be reused.'] : []),
     ...(sourceBaselineRequired && baselineLoading ? ['Checking application schema baselines...'] : []),
     ...(sourceBaselineRequired && !baselineLoading ? baselineErrors : []),
@@ -911,6 +920,7 @@ export function EntityOperationWorkspace({ opened, entity, applications, relatio
       maxRows: maxRowsValue,
       sourceEnvironment: 'PRODUCTION',
       targetEnvironment,
+      environmentId,
       mode,
       ...(operationMode === 'SYNTHETIC' ? {
         generationDatasetMode,
@@ -1106,6 +1116,7 @@ export function EntityOperationWorkspace({ opened, entity, applications, relatio
       snapshotId: snapshot?.id,
       purpose: `Testing from execution plan ${plan?.id}`,
       environment: targetEnvironment,
+      environmentId,
       count: 1,
       ttlHours: 24,
       conflictPolicy: 'BLOCK',
@@ -1350,8 +1361,10 @@ export function EntityOperationWorkspace({ opened, entity, applications, relatio
     setSelectedSavedJobId(candidate.id);
     setPlanName(candidate.name);
     setTargetEnvironment(savedEnvironment);
+    setEnvironmentId(positiveInteger(frozen.environmentId));
     setOperationMode(savedOperation);
-    setMaxRows(savedRows || 1000);
+    // A saved null means no requested cap, not the new-form default of 1,000.
+    setMaxRows(savedRows ?? '');
     setGenerationDatasetMode(savedGenerationMode);
     setReuseGenerationPlanId(savedGenerationMode === 'REUSE_SAME' ? savedReusePlanId : null);
     setRoutes(restoredRoutes);
@@ -1370,6 +1383,7 @@ export function EntityOperationWorkspace({ opened, entity, applications, relatio
   }
 
   function openPriorRun(candidate: EnterpriseExecutionPlan) {
+    setEnvironmentId(positiveInteger(parseJson(candidate.planJson).environmentId));
     setPlanName(candidate.name);
     setTargetEnvironment(String(candidate.targetEnvironment || targetEnvironment).trim() || targetEnvironment);
     setOperationMode(savedOperationMode(candidate.operationType || parseJson(candidate.planJson).operationType));
@@ -1434,12 +1448,20 @@ export function EntityOperationWorkspace({ opened, entity, applications, relatio
             <ArchitectureSearchChoice
               className="entity-operation-context-environment"
               label="Target environment"
-              value={targetEnvironment}
-              options={ENVIRONMENT_OPTIONS}
+              value={environmentId ? `managed:${environmentId}` : targetEnvironment}
+              options={[...(environmentsQuery.data || []).filter(e => e.active).map(e => ({ value: `managed:${e.id}`, label: e.name, description: `${e.connections.length} applications · up to ${e.maxEntitiesPerTask.toLocaleString()} entities` })), ...ENVIRONMENT_OPTIONS.map(e => ({ ...e, description: 'Legacy label — no managed environment selected' }))]}
               modalTitle="Choose target environment"
               searchPlaceholder="Search environments"
               disabled={activeStep !== 'TARGETS'}
-              onChange={(value) => { setTargetEnvironment(value || 'SIT'); setPlan(null); setLaunched(false); }}
+              onChange={(value) => {
+                const selected = environmentsQuery.data?.find(e => `managed:${e.id}` === value);
+                setEnvironmentId(selected?.id || null); setTargetEnvironment(selected?.name || value || 'SIT');
+                if (selected) setRoutes(current => current.map(route => {
+                  const target = selected.connections.find(c => c.applicationKey === route.systemName);
+                  return target ? { ...route, targetDataSourceId: target.dataSourceId, targetSchema: target.schemaName, policyId: route.policyId || selected.defaultPolicyId } : route;
+                }));
+                setPlan(null); setLaunched(false);
+              }}
             />
             <ArchitectureSearchChoice
               className="entity-operation-context-operation"
@@ -1535,17 +1557,20 @@ export function EntityOperationWorkspace({ opened, entity, applications, relatio
               </div>
               <div className="entity-operation-volume">
                   <NumberInput
-                    label={rowLimitLabel(operationMode)}
-                    description={rowLimitExplanation(operationMode)}
+                    label={`${rowLimitLabel(operationMode)}${rowLimitRequired ? '' : ' (optional)'}`}
+                    description={environmentId != null && operationMode !== 'SYNTHETIC'
+                      ? 'This managed environment requires a bounded driver count to enforce its per-task quota. Saved criteria and table limits still apply.'
+                      : rowLimitExplanation(operationMode)}
                     aria-label={rowLimitLabel(operationMode)}
                     value={maxRows}
+                    placeholder={rowLimitRequired ? 'Enter row count' : 'No row limit'}
                     min={1}
                     step={100}
                     allowDecimal={false}
                     allowNegative={false}
                     thousandSeparator=","
                     disabled={operationMode === 'SYNTHETIC' && generationDatasetMode === 'REUSE_SAME'}
-                    error={maxRowsValue == null ? 'Enter a positive whole number' : undefined}
+                    error={rowLimitError}
                     onChange={(value) => { setMaxRows(value); setPlan(null); setLaunched(false); }}
                   />
               {operationMode === 'SYNTHETIC' ? (
@@ -1879,7 +1904,7 @@ export function EntityOperationWorkspace({ opened, entity, applications, relatio
                   </article>
                 ))}
               </div>
-              <div className="entity-plan-guardrails"><IconDatabase size={20} /><Text size="sm"><b>{rowLimitLabel(operationMode)}:</b> {frozenMaxRows ? (operationMode === 'SYNTHETIC' ? `${frozenMaxRows.toLocaleString()} per generated table.` : `${frozenMaxRows.toLocaleString()} per application. Related-table counts follow saved criteria and Q1/Q2 traversal and may differ.`) : 'Not configured in this frozen plan. Return to Targets and rebuild the plan to set a limit.'}</Text></div>
+              <div className="entity-plan-guardrails"><IconDatabase size={20} /><Text size="sm"><b>{rowLimitLabel(operationMode)}:</b> {frozenMaxRows ? (operationMode === 'SYNTHETIC' ? `${frozenMaxRows.toLocaleString()} per generated table.` : `${frozenMaxRows.toLocaleString()} per application. Related-table counts follow saved criteria and Q1/Q2 traversal and may differ.`) : operationMode === 'SYNTHETIC' ? 'Not configured in this frozen plan. Return to Targets and rebuild the plan with an exact generation count.' : 'No driver row limit. All eligible rows matching the saved criteria may be selected; saved table limits, traversal rules and safety limits still apply.'}</Text></div>
               {operationMode === 'SYNTHETIC' ? (
                 <div className="entity-plan-guardrails">
                   <IconRefresh size={20} />
@@ -3531,7 +3556,7 @@ function rowLimitExplanation(mode: OperationMode) {
   if (mode === 'SYNTHETIC') {
     return 'Generates exactly this many rows for every included architecture table. Source row counts are not used; governed links keep generated keys consistent across applications.';
   }
-  return 'Limits driver/root rows selected independently for each application DataScope. Related-table counts follow criteria and Q1/Q2 traversal and may differ.';
+  return 'Optional: clear this field for no driver row limit. Saved criteria, table limits and Q1/Q2 traversal still apply. Linked applications follow the root selection; otherwise each application selects its own driver rows.';
 }
 
 function positiveInteger(value: unknown) {

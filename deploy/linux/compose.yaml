@@ -1,0 +1,111 @@
+# Runtime-only distribution. Image references are supplied by the private release builder.
+# Use scenara.sh; never run a second copy with another project name against these volumes.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+x-runtime: &runtime
+  restart: unless-stopped
+  logging: *logging
+  labels:
+    com.scenara.state-directory: ${SCENARA_STATE_DIR:?Use scenara.sh}
+
+services:
+  forgetdm-db:
+    <<: *runtime
+    image: ${SCENARA_DB_IMAGE:?Missing release.env}
+    environment:
+      POSTGRES_DB: forgetdm
+      POSTGRES_USER: forgetdm
+      POSTGRES_PASSWORD: ${FORGETDM_DB_PASS:?Run init first}
+    volumes:
+      - metadata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U forgetdm -d forgetdm"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    stop_grace_period: 90s
+    mem_limit: 2g
+
+  forgetdm:
+    <<: *runtime
+    image: ${SCENARA_API_IMAGE:?Missing release.env}
+    depends_on:
+      forgetdm-db:
+        condition: service_healthy
+    environment:
+      FORGETDM_DB_URL: jdbc:postgresql://forgetdm-db:5432/forgetdm
+      FORGETDM_DB_USER: forgetdm
+      FORGETDM_DB_PASS: ${FORGETDM_DB_PASS:?Run init first}
+      FORGETDM_MASKING_SECRET: ${FORGETDM_MASKING_SECRET:?Run init first}
+      FORGETDM_CAPSULE_SECRET: ${FORGETDM_CAPSULE_SECRET:?Run init first}
+      FORGETDM_SECURITY_BOOTSTRAP_PASSWORD: ${FORGETDM_ADMIN_PASSWORD:?Run init first}
+      FORGETDM_FILE_VAULT_ROOT: /data/vault
+      FORGETDM_COORDINATED_MANIFEST_DIR: /data/key-manifests
+      FORGETDM_JDBC_DRIVER_DIR: /data/jdbc-drivers
+      FORGETDM_STAGING_ENCRYPT: "true"
+      FORGETDM_OPENAPI_UI_ENABLED: "false"
+      FORGETDM_FLOW_AGENT_ADMIN_APPROVAL_REQUIRED: "true"
+      FORGETDM_GOVERNANCE_REQUIRE_APPROVAL: "always"
+      FORGETDM_REQUIREMENTS_HOSTED_AI_ENABLED: "false"
+      # Native physical execution needs separately qualified Linux/ZFS infrastructure.
+      FORGETDM_VIRTUALIZATION_ZFS_POSTGRES_NATIVE_ENABLED: "false"
+      SCENARA_ORACLE_NATIVE_ENABLED: "false"
+      SCENARA_ORACLE_NATIVE_LIFECYCLE_ENABLED: "false"
+      JAVA_TOOL_OPTIONS: "-Xms256m -Xmx1536m -XX:+ExitOnOutOfMemoryError -Djava.io.tmpdir=/data/tmp -Duser.home=/data/home"
+    volumes:
+      - files:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/actuator/health/readiness"]
+      start_period: 120s
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    stop_grace_period: 90s
+    mem_limit: 3g
+
+  frontend:
+    <<: *runtime
+    image: ${SCENARA_CONSOLE_IMAGE:?Missing release.env}
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    mem_limit: 1g
+
+  gateway:
+    <<: *runtime
+    image: ${SCENARA_GATEWAY_IMAGE:?Missing release.env}
+    depends_on:
+      forgetdm:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+    environment:
+      SCENARA_HOST: ${SCENARA_HOST:?Run init first}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+      - gateway_config:/config
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:2019/config/"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    mem_limit: 256m
+
+# Project-qualified names remain stable when the release directory changes.
+volumes:
+  metadata:
+  files:
+  certificates:
+  gateway_config:

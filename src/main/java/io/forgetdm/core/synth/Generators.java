@@ -13,6 +13,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Locale;
 import java.util.Random;
 import java.util.UUID;
@@ -42,9 +43,10 @@ public final class Generators {
             spec("EMAIL", "Person", "Safe synthetic email using expanded name parts and reserved/test seed domains.", "locale", "gender", "maya.patel42@example.test"),
             spec("PHONE", "Person", "Deterministic, privacy-safe US phone in the reserved fictional range.", "area code or RANDOM", "NATIONAL|E164|DIGITS|DASHED", "(415) 555-0184"),
             spec("PHONE_US", "Person", "Alias of PHONE for existing designs.", "area code or RANDOM", "NATIONAL|E164|DIGITS|DASHED", "(415) 555-0184"),
-            spec("SSN", "Person", "Valid-looking SSN shape with invalid ranges avoided.", "", "", "318-42-0911"),
+            spec("SSN", "Person", "US Social Security number. VALID uses issued-looking areas (never 000, 666 or 900-999); NEVER_ISSUED uses areas 900-999, which cannot belong to a person.", "format: DASHED, DIGITS or SPACES", "range: VALID or NEVER_ISSUED", "318-42-0911"),
             spec("DOB_ADULT", "Person", "Adult date of birth from 18 to 79 years old.", "", "", "1984-02-19"),
             spec("AGE", "Person", "Integer age range.", "min age", "max age", "37"),
+            spec("DATE_OF_BIRTH", "Person", "Date of birth (yyyy-MM-dd) for someone aged between the two ages today.", "minimum age (18)", "maximum age (80)", "1987-06-14"),
             spec("GENDER", "Person", "Simple gender code from M/F/X.", "", "", "F"),
             spec("GENDER_WEIGHTED", "Person", "Weighted gender pick, e.g. F 40, M 60, X 0.", "F:40|M:60|X:0", "", "M"),
 
@@ -61,6 +63,8 @@ public final class Generators {
             spec("POSTAL_BY_COUNTRY", "Location", "ZIP/PIN by country and optional state list.", "US or IN", "TX|OH or MH|KA", "43004"),
             spec("ADDRESS_BY_COUNTRY", "Location", "Street, city, state, postal by country and optional state list.", "US or IN", "TX|OH or MH|KA", "42 Cedar Ave, Columbus, OH 43004"),
 
+            spec("CREDIT_CARD", "Finance", "Collision-free, Luhn-valid test card numbers mixed across brands (Visa, Mastercard, Amex, Discover, JCB, Diners, UnionPay) by weight.", "brand weights", "format: DIGITS, SPACES or DASHES", "4539148803436467"),
+            spec("CARD_EXPIRY", "Finance", "Card expiry date MM/YY, between the given number of months from now.", "months ahead, minimum (1)", "months ahead, maximum (60)", "08/29"),
             spec("CREDIT_CARD_VISA", "Finance", "Collision-free, Luhn-valid Visa test number (100 trillion per column).", "", "", "4..."),
             spec("CREDIT_CARD_MC", "Finance", "Collision-free, Luhn-valid Mastercard test number (50 trillion per column).", "", "", "5..."),
             spec("CREDIT_CARD_AMEX", "Finance", "Collision-free, Luhn-valid American Express style test number (2 trillion per column).", "", "", "37..."),
@@ -83,7 +87,7 @@ public final class Generators {
             spec("TIME", "Date/Time", "Random local time.", "", "", "13:45:09"),
 
             spec("UUID", "Technical", "Name-based UUID derived from row and seed.", "", "", "7d9..."),
-            spec("SEQUENCE", "Technical", "Prefix plus row number.", "prefix", "", "C42"),
+            spec("SEQUENCE", "Technical", "Prefix plus a running number; Start at sets the first number.", "prefix", "offset before the first number (6 starts at 7)", "C42"),
 
             spec("LITERAL", "Control", "The same fixed value in every row.", "value", "", "REDACTED"),
             spec("NULL", "Control", "Always null / empty.", "", "", ""),
@@ -183,13 +187,34 @@ public final class Generators {
             case "EMAIL": return email(p1, p2);
             case "PHONE":
             case "PHONE_US": return phoneUs(p1, p2, seed, namespace);
-            case "SSN":        return (i, r) -> ssn(r);
+            case "SSN": {
+                String format = p1 == null || p1.isBlank() ? "DASHED" : p1.trim().toUpperCase(Locale.ROOT);
+                boolean neverIssued = p2 != null && p2.trim().equalsIgnoreCase("NEVER_ISSUED");
+                return (i, r) -> ssn(r, format, neverIssued);
+            }
             case "DOB_ADULT":  return (i, r) -> LocalDate.now().minusYears(18 + r.nextInt(62)).minusDays(r.nextInt(365))
                                                 .format(DateTimeFormatter.ISO_LOCAL_DATE);
             case "AGE": return (i, r) -> String.valueOf(between(r, intOr(p1, 18), intOr(p2, 79)));
+            case "DATE_OF_BIRTH": {
+                int youngest = intOr(p1, 18), oldest = intOr(p2, 80);
+                return (i, r) -> {
+                    LocalDate today = LocalDate.now();
+                    // Born after (today - oldest - 1 year) and on or before (today - youngest): age is youngest..oldest.
+                    LocalDate latest = today.minusYears(youngest);
+                    LocalDate earliest = today.minusYears(oldest + 1L).plusDays(1);
+                    long span = java.time.temporal.ChronoUnit.DAYS.between(earliest, latest);
+                    return earliest.plusDays(span <= 0 ? 0 : r.nextLong(span + 1)).format(DateTimeFormatter.ISO_LOCAL_DATE);
+                };
+            }
+            case "CARD_EXPIRY": {
+                int soonest = intOr(p1, 1), latest = intOr(p2, 60);
+                return (i, r) -> java.time.YearMonth.now().plusMonths(between(r, soonest, latest))
+                        .format(DateTimeFormatter.ofPattern("MM/yy", Locale.ROOT));
+            }
             case "GENDER": return (i, r) -> pick(r, List.of("M", "F", "X"));
             case "GENDER_WEIGHTED": return weightedGenerator(p1 == null || p1.isBlank() ? "F:50|M:50|X:0" : p1);
 
+            case "CREDIT_CARD": return mixedCardGenerator(p1, p2, seed, namespace);
             case "CREDIT_CARD_VISA": return uniqueCardGenerator("CREDIT_CARD_VISA", new String[]{"4"}, 16, seed, namespace);
             case "CREDIT_CARD_MC":   return uniqueCardGenerator("CREDIT_CARD_MC", new String[]{"51", "52", "53", "54", "55"}, 16, seed, namespace);
             case "CREDIT_CARD_AMEX": return uniqueCardGenerator("CREDIT_CARD_AMEX", new String[]{"34", "37"}, 15, seed, namespace);
@@ -501,10 +526,12 @@ public final class Generators {
         try { return s == null || s.isBlank() ? d : LocalDate.parse(s.trim()); } catch (Exception e) { return d; }
     }
 
-    private static String ssn(Random r) {
+    private static String ssn(Random r, String format, boolean neverIssued) {
         int area;
-        do { area = 1 + r.nextInt(899); } while (area == 666);
-        return String.format(Locale.US, "%03d-%02d-%04d", area, 1 + r.nextInt(99), 1 + r.nextInt(9999));
+        if (neverIssued) area = 900 + r.nextInt(100);
+        else do { area = 1 + r.nextInt(899); } while (area == 666);
+        String separator = switch (format) { case "DIGITS" -> ""; case "SPACES" -> " "; default -> "-"; };
+        return String.format(Locale.US, "%03d%s%02d%s%04d", area, separator, 1 + r.nextInt(99), separator, 1 + r.nextInt(9999));
     }
 
     /** Maximum number of distinct PANs emitted by a card generator for one logical column. */
@@ -517,6 +544,8 @@ public final class Generators {
             case "CREDIT_CARD_JCB" -> 10_000_000_000_000L;
             case "CREDIT_CARD_DINERS" -> 200_000_000_000L;
             case "CREDIT_CARD_UNIONPAY" -> 10_000_000_000_000L;
+            // Mixed brands: bounded by the smallest brand it may use (Discover).
+            case "CREDIT_CARD" -> 100_000_000_000L;
             default -> 0L;
         };
     }
@@ -525,7 +554,7 @@ public final class Generators {
         return switch (String.valueOf(generator).trim().toUpperCase(Locale.ROOT)) {
             case "CREDIT_CARD_AMEX" -> 15;
             case "CREDIT_CARD_DINERS" -> 14;
-            case "CREDIT_CARD_VISA", "CREDIT_CARD_MC", "CREDIT_CARD_DISCOVER",
+            case "CREDIT_CARD", "CREDIT_CARD_VISA", "CREDIT_CARD_MC", "CREDIT_CARD_DISCOVER",
                     "CREDIT_CARD_JCB", "CREDIT_CARD_UNIONPAY" -> 16;
             default -> 0;
         };
@@ -533,6 +562,93 @@ public final class Generators {
 
     public static boolean isCardGenerator(String generator) {
         return cardCapacity(generator) > 0;
+    }
+
+    /** Brands of the mixed CREDIT_CARD generator: the single-brand generator each one uses. */
+    public static final Map<String, String> CARD_BRANDS = Map.of(
+            "VISA", "CREDIT_CARD_VISA", "MASTERCARD", "CREDIT_CARD_MC", "AMEX", "CREDIT_CARD_AMEX",
+            "DISCOVER", "CREDIT_CARD_DISCOVER", "JCB", "CREDIT_CARD_JCB", "DINERS", "CREDIT_CARD_DINERS",
+            "UNIONPAY", "CREDIT_CARD_UNIONPAY");
+    public static final String CARD_MIX_DEFAULT = "VISA:50|MASTERCARD:30|AMEX:8|DISCOVER:4|JCB:3|DINERS:2|UNIONPAY:3";
+
+    /**
+     * Mixed brands. The brand of a row comes from a keyed hash of the row index (so partitions and retries agree)
+     * and its number from that brand's permutation at the same row index: two rows of one brand have different
+     * indexes, and brands never share a leading prefix, so the column stays collision-free.
+     */
+    private static BiFunction<Long, Random, String> mixedCardGenerator(String weights, String format, long seed, String namespace) {
+        List<String> brands = new ArrayList<>();
+        List<Long> cumulative = new ArrayList<>();
+        long total = 0;
+        for (String part : (weights == null || weights.isBlank() ? CARD_MIX_DEFAULT : weights).split("\\|")) {
+            int at = part.lastIndexOf(':');
+            if (at <= 0) continue;
+            String brand = part.substring(0, at).trim().toUpperCase(Locale.ROOT);
+            long weight = Math.max(0, intOr(part.substring(at + 1).trim(), 0));
+            if (weight == 0 || !CARD_BRANDS.containsKey(brand)) continue;
+            total += weight;
+            brands.add(brand);
+            cumulative.add(total);
+        }
+        if (brands.isEmpty()) throw new IllegalArgumentException("CREDIT_CARD needs at least one brand with a positive weight");
+        Map<String, BiFunction<Long, Random, String>> byBrand = new java.util.HashMap<>();
+        Map<String, long[]> spread = new java.util.HashMap<>();
+        long key = mix64(seed ^ stableHash("CREDIT_CARD|brand|" + namespace));
+        for (String brand : brands) {
+            byBrand.put(brand, of(CARD_BRANDS.get(brand), null, null, seed, namespace + "|mixed|" + brand));
+            // Rows are spread over the brand's domain by a multiplier coprime to its size (a bijection), so
+            // neighbouring rows do not get neighbouring numbers. Distinct rows still get distinct numbers.
+            long capacity = cardCapacity(CARD_BRANDS.get(brand));
+            long multiplier = Math.floorMod(mix64(key ^ stableHash(brand)), capacity - 1) + 1;
+            while (gcd(multiplier, capacity) != 1) multiplier = multiplier % (capacity - 1) + 1;
+            spread.put(brand, new long[]{multiplier, capacity});
+        }
+        String style = format == null || format.isBlank() ? "DIGITS" : format.trim().toUpperCase(Locale.ROOT);
+        final long totalWeight = total;
+        return (row, random) -> {
+            long pick = Math.floorMod(mix64(key ^ row), totalWeight);
+            int index = 0;
+            while (pick >= cumulative.get(index)) index++;
+            String brand = brands.get(index);
+            long[] s = spread.get(brand);
+            long spreadRow = row < 1 || row > s[1] ? row : mulMod(s[0], row - 1, s[1]) + 1;
+            return formatCard(byBrand.get(brand).apply(spreadRow, random), style);
+        };
+    }
+
+    private static long gcd(long a, long b) {
+        while (b != 0) { long t = a % b; a = b; b = t; }
+        return a;
+    }
+
+    /** (a * b) mod m without overflow, for 0 <= a, b < m < 2^62. */
+    private static long mulMod(long a, long b, long m) {
+        long result = 0;
+        a %= m;
+        while (b > 0) {
+            if ((b & 1) == 1) { result += a; if (result >= m) result -= m; }
+            a <<= 1;
+            if (a >= m) a -= m;
+            b >>= 1;
+        }
+        return result;
+    }
+
+    /** 4-4-4-4, Amex 4-6-5, Diners 4-6-4; DIGITS leaves the number as is. */
+    static String formatCard(String digits, String style) {
+        if (digits == null || "DIGITS".equals(style)) return digits;
+        String separator = "DASHES".equals(style) ? "-" : " ";
+        int[] groups = digits.length() == 15 ? new int[]{4, 6, 5} : digits.length() == 14 ? new int[]{4, 6, 4} : new int[]{4, 4, 4, 4};
+        StringBuilder out = new StringBuilder();
+        int at = 0;
+        for (int size : groups) {
+            if (at >= digits.length()) break;
+            if (out.length() > 0) out.append(separator);
+            out.append(digits, at, Math.min(digits.length(), at + size));
+            at += size;
+        }
+        if (at < digits.length()) out.append(separator).append(digits.substring(at));
+        return out.toString();
     }
 
     private static BiFunction<Long, Random, String> uniqueCardGenerator(String name, String[] prefixes,

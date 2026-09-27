@@ -78,6 +78,10 @@ import java.util.function.BiFunction;
 @Service
 public class ProvisioningService {
 
+    private io.forgetdm.environment.EnvironmentExecutionGuard environmentGuard;
+    @org.springframework.beans.factory.annotation.Autowired
+    public void setEnvironmentGuard(io.forgetdm.environment.EnvironmentExecutionGuard guard) {environmentGuard=guard;}
+
     private static final int KEY_CHUNK_SIZE = 5_000;
     private static final int ORACLE_TIMESTAMP_WITH_TIME_ZONE = -101;
     private static final int ORACLE_TIMESTAMP_WITH_LOCAL_TIME_ZONE = -102;
@@ -636,6 +640,7 @@ public class ProvisioningService {
     /** Resume the same attempt from its last committed stable-key checkpoint. */
     public ProvisionJobEntity resume(Long jobId) {
         ProvisionJobEntity job = get(jobId);
+        if(environmentGuard!=null)environmentGuard.provisioning(job);
         if (!Set.of("FAILED", "CANCELED").contains(job.getStatus()))
             throw ApiException.bad("Only failed or canceled provisioning jobs can be resumed");
         if (!Set.of("MASK_COPY", "SUBSET_MASK").contains(job.getJobType()))
@@ -697,6 +702,7 @@ public class ProvisioningService {
 
     /** Resolve every indirect id while the request principal is still present, before async handoff. */
     private void validateGovernedReferences(ProvisionJobEntity job) {
+        if(environmentGuard!=null)environmentGuard.provisioning(job);
         if (job.getDatasetId() != null) {
             datasets.assertAuthorizedReferences(job.getDatasetId(), job.getPolicyId());
         } else {
@@ -831,6 +837,10 @@ public class ProvisioningService {
                 "Provisioning application started", null,
                 Map.of("jobId", job.getId(), "rowsProcessed", job.getRowsProcessed()));
         try {
+            if(environmentGuard!=null)io.forgetdm.security.AccessContext.callAs(
+                    job.getOwnerUserId()==null?null:access.principal(job.getOwnerUserId()),null,()->{
+                        environmentGuard.provisioning(job);return null;
+                    });
             boolean exchange = !"SYNTHETIC_LOAD".equals(job.getJobType()) && spec(job).hasNonNull("exchangePartition");
             long rows = exchange ? runPartitionExchange(job) : switch (job.getJobType()) {
                 case "MASK_COPY" -> runMaskCopy(job);
