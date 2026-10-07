@@ -38,7 +38,7 @@ export function TaskPage() {
     const response = await fetch(`/api/tasks/${selected?.id}/runs/${run.id}/download`, { credentials: 'include' });
     if (!response.ok) { const error = await response.json().catch(() => null); throw new Error(error?.message || error?.error || 'Extract is unavailable. Refresh the run and check access.'); }
     return { blob: await response.blob(), id: run.id };
-  }, onSuccess: ({ blob, id }) => { const url = URL.createObjectURL(blob); const anchor = document.createElement('a'); anchor.href = url; anchor.download = `scenara-extract-${id}.json`; anchor.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); } });
+  }, onSuccess: ({ blob, id }) => { const url = URL.createObjectURL(blob); const anchor = document.createElement('a'); anchor.href = url; anchor.download = `tdm-nexus-extract-${id}.json`; anchor.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); } });
   function patch(v: Partial<Draft>) { setDraft(current => current ? { ...current, ...v } : current); }
   const choices = draft?.engine === 'DATASCOPE' ? catalog.data?.dataScopeJobs : draft?.engine === 'SYNTHETIC' ? catalog.data?.generationJobs : draft?.engine === 'PIPELINE' ? catalog.data?.pipelines : ['ENTITY_PLAN', 'ENTITY_TEMPLATE'].includes(draft?.engine || '') ? catalog.data?.entityPlans?.filter(p => draft?.engine === 'ENTITY_TEMPLATE' ? p.mode === 'TEMPLATE' : p.mode !== 'TEMPLATE') : catalog.data?.flows.filter(f => f.kind !== 'AGENT' && f.status === 'PUBLISHED');
   return <Stack p="md">

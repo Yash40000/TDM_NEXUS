@@ -346,13 +346,13 @@ function AnalysisMethodPicker({
             : `Unavailable. ${selected.description || 'This analysis method is not configured or reachable.'}`}
         </Text>
         {selected.model ? <Text size="xs" c="dimmed">Configured model: {selected.model}</Text> : null}
-        {optionsUnavailable ? <Text size="xs" c="orange" mt={4}>Provider options could not be loaded. Scenara has kept deterministic analysis selected.</Text> : null}
+        {optionsUnavailable ? <Text size="xs" c="orange" mt={4}>Provider options could not be loaded. TDM Nexus has kept deterministic analysis selected.</Text> : null}
         {local ? <Text size="xs" c="blue" mt={4}>Local/private mode does not send the requirement to the internet, but it uses this server&apos;s CPU and memory.</Text> : null}
       </div>
       {hostedBlocked ? <Alert color="red" variant="light" title="Hosted AI is unavailable for imported requirements">
         Choose deterministic or local/private analysis. Hosted testing is limited to manually entered synthetic requirements.
       </Alert> : hosted ? <Alert color="orange" variant="light" title="Testing-only hosted AI">
-        <Text size="sm">For this one analysis, Scenara sends the requirement title, description, acceptance criteria, requested output, and any clarification answers outside Scenara to {selected.label}{selected.model ? ` (${selected.model})` : ''}. Database rows and connection credentials are not sent. Use this only with synthetic, non-sensitive test requirements.</Text>
+        <Text size="sm">For this one analysis, TDM Nexus sends the requirement title, description, acceptance criteria, requested output, and any clarification answers outside TDM Nexus to {selected.label}{selected.model ? ` (${selected.model})` : ''}. Database rows and connection credentials are not sent. Use this only with synthetic, non-sensitive test requirements.</Text>
         <Checkbox
           mt="sm"
           checked={hostedEgressApproved}

@@ -18,8 +18,8 @@ const inter = Inter({ subsets: ['latin'], variable: '--font-inter', display: 'sw
 const mono = JetBrains_Mono({ subsets: ['latin'], variable: '--font-mono', display: 'swap' });
 
 export const metadata: Metadata = {
-  title: 'Scenara',
-  description: 'Scenara — Intelligent Test Data & Automation'
+  title: 'TDM Nexus',
+  description: 'TDM Nexus — A test data management tool'
 };
 
 export default function RootLayout({ children }: Readonly<{ children: ReactNode }>) {

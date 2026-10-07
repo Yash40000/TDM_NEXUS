@@ -22,7 +22,7 @@ export const FORGE_THEME_KEY = 'forgetdm.theme';
 export const forgeThemes: ForgeThemeDefinition[] = [
   {
     value: 'default',
-    label: 'Scenara Default',
+    label: 'TDM Nexus Default',
     description: 'Clean Next UI baseline',
     mode: 'light'
   },

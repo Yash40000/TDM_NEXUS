@@ -67,7 +67,7 @@ test('plan requires full scope consent, preserves SCNs and invalidates on edits'
   expect(submitted?.wholeDatabaseAcknowledged).toBe(true); expect(submitted?.untilScn).toBe('9007199254740993');
   expect(submitted?.dataSourceId).toBe(1);
   const download = page.waitForEvent('download'); await page.getByRole('button', { name: 'Download plan', exact: true }).click();
-  expect((await download).suggestedFilename()).toBe('scenara-oracle-native-plan.json');
+  expect((await download).suggestedFilename()).toBe('tdm-nexus-oracle-native-plan.json');
   await expect(page.getByRole('button', { name: /^(Run|Execute|Provision)/ })).toHaveCount(0);
   await page.getByLabel('Dedicated staging mount path').fill('/scenara/oracle/another');
   await expect(page.getByRole('button', { name: 'Download plan', exact: true })).toHaveCount(0);

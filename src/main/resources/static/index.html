@@ -3,14 +3,14 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Scenara - Test Data Management</title>
+<title>TDM Nexus - A test data management tool</title>
 <link rel="stylesheet" href="styles.css?v=ds-modal-1">
 </head>
 <body>
 <nav id="sidebar">
   <div id="brand">
     <div class="logo">F</div>
-    <h1>Scenara<small>Test Data Platform</small></h1>
+    <h1>TDM Nexus<small>A test data management tool</small></h1>
   </div>
   <div class="theme-box">
     <label>Theme</label>
@@ -99,7 +99,7 @@
   <h2>Dashboard</h2><p class="sub">Self-service test data operations across discovery, masking, subsetting, generation, reservation, and validation.</p>
   <div class="stat-grid" id="stats"></div>
   <div class="card command-card"><div class="card-head"><h3>Forge Copilot</h3><span class="pill info">guided workflows</span></div>
-    <p class="sub tight">Start from the outcome you need. Scenara keeps the workflow visible and turns each step into an executable job or policy.</p>
+    <p class="sub tight">Start from the outcome you need. TDM Nexus keeps the workflow visible and turns each step into an executable job or policy.</p>
     <div class="command-grid">
       <button class="command" onclick="showPage('discovery')"><b>Find sensitive data</b><span>Scan, approve, and generate a masking policy.</span></button>
       <button class="command" onclick="showPage('subset')"><b>Create a right-sized subset</b><span>Use row limit, optional filters, and FK closure when available.</span></button>
@@ -120,7 +120,7 @@
 </section>
 
 <section class="page" id="page-challenges">
-  <h2>TDM Challenge Center</h2><p class="sub">The ten test data problems enterprises report most in 2025-26, each mapped to the Scenara workflow that solves it. Click an action to jump straight there.</p>
+  <h2>TDM Challenge Center</h2><p class="sub">The ten test data problems enterprises report most in 2025-26, each mapped to the TDM Nexus workflow that solves it. Click an action to jump straight there.</p>
   <div id="challenge-grid" class="challenge-grid"></div>
 </section>
 
@@ -1007,7 +1007,7 @@
 
   <!-- LogSync card (ZFS / Postgres) -->
   <div class="card" id="virt-logsync-card" data-tab-label="LogSync"><div class="card-head"><h3>LogSync — continuous WAL streaming</h3><span class="pill info">ZFS + Postgres</span></div>
-    <p class="sub tight">Enables point-in-time recovery between snapshots. Scenara runs a <code>pg_receivewal</code> container with a dedicated replication slot that ships WAL continuously to the ZFS dataset. Enable on a ZFS dSource; provisioning with a <em>Point-in-time</em> timestamp will replay WAL to the exact second.</p>
+    <p class="sub tight">Enables point-in-time recovery between snapshots. TDM Nexus runs a <code>pg_receivewal</code> container with a dedicated replication slot that ships WAL continuously to the ZFS dataset. Enable on a ZFS dSource; provisioning with a <em>Point-in-time</em> timestamp will replay WAL to the exact second.</p>
     <div class="row push">
       <div><label>Data source (ZFS dSource)</label><select id="virt-ls-ds"></select></div>
       <button class="ghost" onclick="getLogSyncStatus()">Status</button>
@@ -1019,7 +1019,7 @@
 
   <!-- Target environments card -->
   <div class="card" id="virt-env-card" data-tab-label="Environments"><div class="card-head"><h3>Target environments</h3><span class="pill info">ZFS NFS export</span></div>
-    <p class="sub tight">Register SSH-reachable target hosts. Scenara will NFS-export the ZFS clone to the environment and start the database container there — identical to Delphix's mount/export model.</p>
+    <p class="sub tight">Register SSH-reachable target hosts. TDM Nexus will NFS-export the ZFS clone to the environment and start the database container there — identical to Delphix's mount/export model.</p>
     <div class="row push">
       <div><label>Name</label><input id="env-name" placeholder="qa-host-1"></div>
       <div><label>Host</label><input id="env-host" placeholder="192.168.1.50"></div>
@@ -1424,7 +1424,7 @@
 <div id="login-modal" class="modal-backdrop login-backdrop" style="display:none">
   <div class="modal-panel login-panel">
     <div class="login-logo">F</div>
-    <h2>Sign in to Scenara</h2>
+    <h2>Sign in to TDM Nexus</h2>
     <p class="sub">Access is now controlled by users, groups, roles, and audit.</p>
     <div class="login-form">
       <label>Username</label><input id="login-username" value="admin" autocomplete="username">
@@ -1436,13 +1436,13 @@
   </div>
 </div>
 
-<!-- Scenara Copilot -->
-<button id="ai-fab" onclick="aiToggle()" title="Scenara Copilot" aria-label="Open Scenara Copilot">
+<!-- TDM Nexus Copilot -->
+<button id="ai-fab" onclick="aiToggle()" title="TDM Nexus Copilot" aria-label="Open TDM Nexus Copilot">
   <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H8l-4 4V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2z"/><path d="M8.5 10h.01M12 10h.01M15.5 10h.01"/></svg>
 </button>
-<div id="ai-panel" class="hidden" role="dialog" aria-label="Scenara Copilot">
+<div id="ai-panel" class="hidden" role="dialog" aria-label="TDM Nexus Copilot">
   <div id="ai-head">
-    <div class="ai-id"><span class="ai-dot"></span><b>Scenara Copilot</b></div>
+    <div class="ai-id"><span class="ai-dot"></span><b>TDM Nexus Copilot</b></div>
     <button class="ai-x" onclick="aiToggle()" aria-label="Close">&times;</button>
   </div>
   <div id="ai-sub" class="hidden">

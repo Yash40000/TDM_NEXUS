@@ -71,7 +71,7 @@ export function TemenosExecutionWorkspace({ workspaceId, tables, sources, enable
         {ready && <Button variant="light" disabled={busy} onClick={() => action(async () => {
           const payload = await apiFetch<unknown>(`${executions}/${selected.id}/download`);
           const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
-          const anchor = document.createElement('a'); anchor.href = url; anchor.download = `scenara-temenos-${selected.id}.json`; anchor.click(); window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+          const anchor = document.createElement('a'); anchor.href = url; anchor.download = `tdm-nexus-temenos-${selected.id}.json`; anchor.click(); window.setTimeout(() => URL.revokeObjectURL(url), 1000);
         })}>Download frozen masked snapshot</Button>}
       </Group>
     </Stack>}

@@ -60,7 +60,7 @@ public class OracleNativeService {
                 check(checks, "ROOT_SCOPE", ("YES".equals(i.cdb()) && "1".equals(i.containerId()))
                                 || ("NO".equals(i.cdb()) && "0".equals(i.containerId())),
                         "Use a CDB root connection (all PDBs included) or a non-CDB connection. A PDB/schema connection is not whole-database authorization.");
-                check(checks, "ARCHIVELOG", "ARCHIVELOG".equals(i.logMode()), "ARCHIVELOG is required; Scenara will not enable it automatically.");
+                check(checks, "ARCHIVELOG", "ARCHIVELOG".equals(i.logMode()), "ARCHIVELOG is required; TDM Nexus will not enable it automatically.");
                 check(checks, "PRIMARY", "PRIMARY".equals(i.databaseRole()) && "READ WRITE".equals(i.openMode()),
                         "This plan supports an open primary database only; standby ingestion is separate work.");
                 check(checks, "SINGLE_INSTANCE", "FALSE".equalsIgnoreCase(i.clusterDatabase()), "RAC recovery and multi-thread redo are outside the initial adapter.");
@@ -112,7 +112,7 @@ public class OracleNativeService {
         if (i.physicalFiles().stream().anyMatch(p -> overlaps(root, p) || overlaps(backups, p)))
             throw ApiException.bad("Staging or backup path overlaps a source database file. Choose isolated paths.");
 
-        String pfile = "# DBA REVIEW ONLY — not executed by Scenara\n"
+        String pfile = "# DBA REVIEW ONLY — not executed by TDM Nexus\n"
                 + "db_name='" + dbName + "'\ndb_unique_name='" + dbName + "'\ndb_domain=''\n"
                 + "db_create_file_dest='" + root + "/data'\n"
                 + "db_create_online_log_dest_1='" + root + "/redo'\n"

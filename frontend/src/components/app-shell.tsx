@@ -27,6 +27,7 @@ import { FORGE_THEME_KEY, forgeThemes, isForgeTheme, themeFor, type ForgeTheme }
 
 import { navigationGroups, overviewItem, permissionForPath, type PermissionRequirement } from './navigation-model';
 import { WorkspaceNavigation } from './workspace-navigation';
+import { BrandMark } from '@/components/brand-mark';
 
 const SHELL_COLLAPSED_KEY = 'forgetdm.shell.collapsed';
 
@@ -148,13 +149,13 @@ export function ForgeAppShell({ children }: { children: ReactNode }) {
         <Group h="100%" justify="space-between" wrap="nowrap" className="forge-shell-header-inner">
           <Group gap="sm" wrap="nowrap" className="forge-shell-brand-group">
             <Burger opened={mobileOpened} onClick={mobileNav.toggle} hiddenFrom="md" size="sm" aria-label={mobileOpened ? 'Close navigation' : 'Open navigation'} />
-            <div className="forge-brand-mark" aria-hidden="true">S</div>
+            <BrandMark />
             <div className="forge-brand-copy">
-              <Text fw={800} size="sm">
-                Scenara
+              <Text fw={800} size="sm" className="forge-brand-name">
+                <span className="forge-brand-name-prefix">TDM </span>Nexus
               </Text>
               <Text size="xs" c="dimmed">
-                Intelligent Test Data & Automation
+                A test data management tool
               </Text>
             </div>
           </Group>
@@ -171,7 +172,7 @@ export function ForgeAppShell({ children }: { children: ReactNode }) {
                 </Button>
               </Menu.Target>
               <Menu.Dropdown>
-                <Menu.Label>Scenara theme</Menu.Label>
+                <Menu.Label>TDM Nexus theme</Menu.Label>
                 {forgeThemes.map((theme) => (
                   <Menu.Item
                     key={theme.value}

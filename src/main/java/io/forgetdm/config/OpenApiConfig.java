@@ -14,10 +14,10 @@ public class OpenApiConfig {
     OpenAPI forgeTdmOpenApi() {
         String scheme = "bearerAuth";
         return new OpenAPI()
-                .info(new Info().title("Scenara Automation API").version("1.0.0")
+                .info(new Info().title("TDM Nexus Automation API").version("1.0.0")
                         .description("Discovery, masking, DataScope, synthetic generation, governance, self-service, validation, and operations APIs."))
                 .components(new Components().addSecuritySchemes(scheme,
-                        new SecurityScheme().type(SecurityScheme.Type.HTTP).scheme("bearer").bearerFormat("Scenara API token")))
+                        new SecurityScheme().type(SecurityScheme.Type.HTTP).scheme("bearer").bearerFormat("TDM Nexus API token")))
                 .addSecurityItem(new SecurityRequirement().addList(scheme));
     }
 }

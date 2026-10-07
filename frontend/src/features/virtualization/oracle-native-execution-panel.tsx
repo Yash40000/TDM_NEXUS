@@ -87,7 +87,7 @@ export function OracleNativeExecutionPanel() {
       {!['PREVIEW', 'RELEASED'].includes(run.status) && <Button mt="xs" size="compact-sm" variant="light" disabled={busy} onClick={() => void action(async () => { await apiPost(`${base}/runs/${run.id}/reconcile`, {}); await refresh(); })}>Check worker status · no replay</Button>}
       {(run.operation || 'RESTORE') === 'RESTORE' && ['SNAPSHOT_CAPTURED', 'RECOVERY_REQUIRED'].includes(run.status) && (releasing === run.id
         ? <Alert mt="xs" color="orange" title="Release this dataset slot">
-            <Text size="sm">Scenara deletes nothing. The worker checks that no operation holds the dataset, the auxiliary is shut down and the staging directory is empty.</Text>
+            <Text size="sm">TDM Nexus deletes nothing. The worker checks that no operation holds the dataset, the auxiliary is shut down and the staging directory is empty.</Text>
             <Checkbox mt="xs" label="A DBA has shut down the auxiliary and emptied the staging directory." checked={cleaned} disabled={busy} onChange={e => setCleaned(e.currentTarget.checked)} />
             <Group mt="xs" gap="xs">
               <Button size="compact-sm" color="orange" disabled={!cleaned || busy} onClick={() => void action(async () => {

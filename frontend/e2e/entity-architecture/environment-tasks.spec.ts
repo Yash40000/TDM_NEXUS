@@ -213,5 +213,5 @@ test('indexed business selection becomes a saved extract with downloadable run o
   const downloadEvent = page.waitForEvent('download');
   await page.getByRole('button', { name: /^Download JSON/ }).click();
   const download = await downloadEvent;
-  expect(download.suggestedFilename()).toBe('scenara-extract-run1.json');
+  expect(download.suggestedFilename()).toBe('tdm-nexus-extract-run1.json');
 });

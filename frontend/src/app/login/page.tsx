@@ -10,6 +10,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { apiPost } from '@/lib/api';
 import { keys } from '@/lib/keys';
 import type { AuthMe } from '@/lib/use-permissions';
+import { BrandMark } from '@/components/brand-mark';
 
 export default function LoginPage() {
   return (
@@ -53,12 +54,12 @@ function LoginForm() {
         <form onSubmit={submit}>
           <Stack gap="md">
             <div>
-              <div className="forge-brand-mark" aria-hidden="true">S</div>
+              <BrandMark className="forge-brand-mark--large" />
               <Title order={2} size="h3" mt="sm">
-                Sign in to Scenara
+                Sign in to TDM Nexus
               </Title>
               <Text size="sm" c="dimmed">
-                Use your Scenara workspace credentials.
+                Use your TDM Nexus workspace credentials.
               </Text>
             </div>
             {error ? (

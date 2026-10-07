@@ -93,7 +93,7 @@ export function ScenarioFabricPage() {
 
       {!domains.isLoading && !domains.data?.length ? (
         <Alert color="blue" title="Publish the first Test Domain">
-          Discover a Data Topology, then publish it here. Scenara will pin its system relationships and create a starter Scenario Blueprint.
+          Discover a Data Topology, then publish it here. TDM Nexus will pin its system relationships and create a starter Scenario Blueprint.
           <Button variant="light" size="compact-sm" ml="sm" onClick={() => setDomainOpen(true)}>Open Test Domains</Button>
         </Alert>
       ) : null}

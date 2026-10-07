@@ -67,7 +67,7 @@ export const navigationGroups: NavigationGroup[] = [
       { label: 'Data Topology', href: '/topology', icon: IconTopologyComplex, permission: requireAll('topology.read') },
       { label: 'Entity Architecture', href: '/entity-architecture', icon: IconGitMerge, permission: requireAll('datascope.read') },
       { label: 'Business Entities', href: '/business-entities', icon: IconId, permission: requireAll('datascope.read') },
-      { label: 'Scenara Data Store', href: '/intelligence-store', icon: IconDatabaseSearch, permission: requireAll('assistant.use') }
+      { label: 'TDM Nexus Data Store', href: '/intelligence-store', icon: IconDatabaseSearch, permission: requireAll('assistant.use') }
     ]
   },
   {

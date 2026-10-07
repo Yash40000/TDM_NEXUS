@@ -34,7 +34,7 @@ public class PostgresZfsService {
         if (pool == null || !pool.matches("[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)+")) throw PostgresPhysicalSafety.rejected("Configure a dedicated child ZFS pool dataset.");
         PostgresPhysicalSafety.bind(zfs.config().getPostgresBindAddress());
         if (zfs.remote() && zfs.config().getPostgresBindAddress().startsWith("127."))
-            throw PostgresPhysicalSafety.rejected("Remote physical PostgreSQL needs an explicit private engine bind address reachable by Scenara; loopback is local only.");
+            throw PostgresPhysicalSafety.rejected("Remote physical PostgreSQL needs an explicit private engine bind address reachable by TDM Nexus; loopback is local only.");
         if (!zfs.available()) throw PostgresPhysicalSafety.rejected("The PostgreSQL ZFS engine is unavailable.");
     }
 

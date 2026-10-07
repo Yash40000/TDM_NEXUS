@@ -296,7 +296,7 @@ test('plan and provision keeps searchable route controls usable across wide and 
               name: 'Card Servicing run',
               status: 'FAILED',
               rowsProcessed: 0,
-              message: 'Oracle target FTDM_BANK_CARDS_TGT.CARD_CUSTOMERS returned no visible columns for target user BE_CARDS. Scenara will not auto-create a table in another Oracle schema because a missing table is indistinguishable from missing object privileges.',
+              message: 'Oracle target FTDM_BANK_CARDS_TGT.CARD_CUSTOMERS returned no visible columns for target user BE_CARDS. TDM Nexus will not auto-create a table in another Oracle schema because a missing table is indistinguishable from missing object privileges.',
               sourceDataSourceName: 'cards-oracle',
               targetDataSourceName: 'cards-sit-oracle',
               specJson: JSON.stringify({ targetSchema: 'CARD_BANKING_TGT', loadAction: 'REPLACE', targetPrep: 'TRUNCATE', effectiveLoaderStrategy: 'JDBC_BATCH' }),

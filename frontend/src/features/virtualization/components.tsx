@@ -438,7 +438,7 @@ export function CaptureDrawer({
         {isOracle ? <Alert color="blue" title="Looking for native Oracle recovery?">Use the Oracle native tab to inspect readiness and prepare an RMAN staging plan. Native execution remains unavailable until the recovery adapter is qualified.</Alert> : null}
         {isDb2Zos ? (
           <Alert color="indigo" title="Db2 for z/OS virtualization path">
-            Scenara captures a read-only, schema-aware logical baseline over JDBC. POOL can materialize it into a registered target;
+            TDM Nexus captures a read-only, schema-aware logical baseline over JDBC. POOL can materialize it into a registered target;
             ZFS thin-clones the governed manifest and starts an isolated writable Db2-compatible test runtime. Neither option claims
             to clone production z/OS DASD or alter the source subsystem.
           </Alert>

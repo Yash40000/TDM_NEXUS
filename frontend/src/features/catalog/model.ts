@@ -1,7 +1,7 @@
 import type { MethodologyStage, TierDefinition } from './types';
 
 /**
- * The Scenara Method — the four-stage lifecycle the catalogue sits inside. Original to Scenara
+ * The TDM Nexus Method — the four-stage lifecycle the catalogue sits inside. Original to TDM Nexus
  * (Model → Design → Provision → Govern); the Design stage is what this page delivers.
  */
 export const FORGE_METHOD: MethodologyStage[] = [

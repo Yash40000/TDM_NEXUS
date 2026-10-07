@@ -27,7 +27,7 @@ import java.util.concurrent.RejectedExecutionException;
  *   <li>A sweep reads the worker journal of runs left DISPATCHED/RUNNING (for example after a backend restart).
  *       It never re-dispatches; it only records what the worker reports, or RECOVERY_REQUIRED.</li>
  *   <li>A finished restore run's dataset slot can be released after a DBA cleaned it up; the worker
- *       verifies the cleanup and Scenara deletes nothing itself.</li>
+ *       verifies the cleanup and TDM Nexus deletes nothing itself.</li>
  * </ul>
  */
 @Service
@@ -216,7 +216,7 @@ public class OracleNativeExecutionService {
     }
 
     /**
-     * Free the dataset slot of a finished restore run so a new restore can use the dataset. Scenara deletes
+     * Free the dataset slot of a finished restore run so a new restore can use the dataset. TDM Nexus deletes
      * nothing: a DBA shuts the auxiliary down and empties the staging directory first. The worker refuses
      * unless its lock is free, the SID is idle, the run is finished and the staging directory is empty.
      * Lifecycle runs (OPEN, BOOKMARK, branches) keep their slots; they are released on the worker by the DBA.
@@ -225,7 +225,7 @@ public class OracleNativeExecutionService {
         var principal = admin();
         var row = owned(id, principal);
         if (request == null || !request.operatorCleanupConfirmed())
-            throw ApiException.bad("Confirm that a DBA has shut down the auxiliary and emptied the staging directory. Scenara deletes nothing.");
+            throw ApiException.bad("Confirm that a DBA has shut down the auxiliary and emptied the staging directory. TDM Nexus deletes nothing.");
         var payload = read((String) row.get("request_json"));
         if (payload.containsKey("operation")) throw ApiException.bad("Only restore runs can be released here. Lifecycle runs keep their datasets.");
         String status = String.valueOf(row.get("status"));

@@ -366,7 +366,7 @@ function RequestModal({ product, draft, setDraft, busy, isAdmin, onClose, onSubm
           </Stack> : null}
 
           {step === 3 ? <Stack gap="lg">
-            <div><Title order={3}>Review the executable request</Title><Text c="dimmed">This is the flow Scenara will submit. No hidden source, policy, or target choices are added here.</Text></div>
+            <div><Title order={3}>Review the executable request</Title><Text c="dimmed">This is the flow TDM Nexus will submit. No hidden source, policy, or target choices are added here.</Text></div>
             <div className="selfx-review-flow">
               <ReviewStep number={1} title="Resolve product" detail={product.label} />
               <ReviewStep number={2} title="Apply conditions" detail={fields.length ? `${fields.length} published input${fields.length === 1 ? '' : 's'}` : 'Approved design unchanged'} />

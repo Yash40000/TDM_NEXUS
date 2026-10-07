@@ -67,7 +67,7 @@ export function TemenosMaskingPage() {
         {demo.isLoading && <Text size="sm">Loading bundled sample...</Text>}
         {demo.isError && <Alert color="red" title="Sample could not load">The updated backend is required for this demo. <Button size="compact-xs" onClick={() => demo.refetch()}>Retry sample</Button></Alert>}
         {demo.data && <Paper withBorder p="md"><Stack gap="sm">
-          <Group justify="space-between"><div><Text fw={700}>{demo.data.name}</Text><Text size="xs" c="dimmed">{demo.data.version} · Bundled with Scenara · No database connection needed</Text></div><Button variant="subtle" size="xs" leftSection={<IconDownload size={14} />} onClick={() => downloadJson(demo.data, 'forge-temenos-demo-inputs.json')}>Download sample pack</Button></Group>
+          <Group justify="space-between"><div><Text fw={700}>{demo.data.name}</Text><Text size="xs" c="dimmed">{demo.data.version} · Bundled with TDM Nexus · No database connection needed</Text></div><Button variant="subtle" size="xs" leftSection={<IconDownload size={14} />} onClick={() => downloadJson(demo.data, 'forge-temenos-demo-inputs.json')}>Download sample pack</Button></Group>
           <Text size="sm" c="dimmed">{demo.data.dictionaryNotice}</Text>
           <details><summary style={{ cursor: 'pointer' }}>Review positional XML and separate dictionary</summary><Stack mt="sm" gap="sm">
             <Group gap="xs">{demo.data.samples.map((sample, index) => <Button key={`${sample.application}:${sample.recid}`} size="compact-xs" variant={sampleIndex === index ? 'filled' : 'light'} onClick={() => setSampleIndex(index)}>{sample.application} {sample.recid}</Button>)}</Group>

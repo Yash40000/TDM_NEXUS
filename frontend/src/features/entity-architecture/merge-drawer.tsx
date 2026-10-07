@@ -61,7 +61,7 @@ export function MergeDrawer({ opened, applications, initialAnchors, saving, onCl
     <Drawer opened={opened} onClose={onClose} position="right" size="lg" title="Create entity application">
       <Stack gap="lg">
         <Alert icon={<IconInfoCircle size={17} />} color="blue" variant="light">
-          Map each application&apos;s authoritative identity key. Scenara will not assume that similarly named columns represent the same customer.
+          Map each application&apos;s authoritative identity key. TDM Nexus will not assume that similarly named columns represent the same customer.
         </Alert>
         <TextInput
           label="Entity name"

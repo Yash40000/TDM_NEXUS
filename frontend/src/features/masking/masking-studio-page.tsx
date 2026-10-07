@@ -203,7 +203,7 @@ export function MaskingStudioPage({ embedded = false }: { embedded?: boolean }) 
     <Drawer opened={tryOpen && (!workspace || workspace.tab === 'functions')} onClose={() => { invalidate(); setTryOpen(false); }} title={`Configure & test · ${selectedFunction}`} position="right" size="xl">
       <Stack gap="md">
         <Text size="sm" c="dimmed">{functionSummary(selectedFunction)}</Text>
-        <Text size="xs" c="dimmed">Use fictional samples. Inputs are sent to the Scenara backend for preview. No source/target records are written by this page. A successful preview does not prove format compliance or referential integrity.</Text>
+        <Text size="xs" c="dimmed">Use fictional samples. Inputs are sent to the TDM Nexus backend for preview. No source/target records are written by this page. A successful preview does not prove format compliance or referential integrity.</Text>
         {!available ? <Alert color="red">This function is unavailable. Close this panel and reload the catalog; no substitute function will be used.</Alert> : null}
         <div className={styles.parameters}>
           <Text fw={700} size="sm" mb="sm">Configuration</Text>

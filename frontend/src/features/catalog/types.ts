@@ -1,5 +1,5 @@
 /**
- * The Scenara Data Design Catalogue.
+ * The TDM Nexus Data Design Catalogue.
  *
  * A composable catalogue: testers browse reusable design assets and assemble them into
  * runnable data products, instead of hand-building test data every sprint. The catalogue is
@@ -12,7 +12,7 @@
  *   Recipes     → runnable designs (a DataScope blueprint or synthetic case)
  *   Programs    → published, end-to-end products the whole org can self-serve
  *
- * Every tier is backed by assets Scenara already manages, so the catalogue is a design layer
+ * Every tier is backed by assets TDM Nexus already manages, so the catalogue is a design layer
  * over real building blocks rather than a parallel data store.
  */
 
@@ -52,7 +52,7 @@ export type MethodologyStage = {
   label: string;      // MODEL / DESIGN / PROVISION / GOVERN
   headline: string;
   detail: string;
-  /** Scenara surfaces that live in this stage. */
+  /** TDM Nexus surfaces that live in this stage. */
   surfaces: string[];
 };
 

@@ -109,7 +109,7 @@ export function MissionRequestDrawer({
           <div>
             <Text fw={850} size="lg">New test data mission</Text>
             <Text size="sm" c="dimmed">
-              Describe the state your test needs. Scenara compiles coverage and uses an approved delivery product.
+              Describe the state your test needs. TDM Nexus compiles coverage and uses an approved delivery product.
             </Text>
           </div>
         </div>

@@ -51,7 +51,7 @@ export function DashboardPage() {
   const data = overview.isError ? undefined : overview.data;
   return <main className={styles.page}>
     <Group justify="space-between" gap="sm" className={styles.header}>
-      <div><Text size="xs" fw={700} c="dimmed" tt="uppercase">Scenara workspace</Text><Title order={1} size="h2">Your work, at a glance</Title></div>
+      <div><Text size="xs" fw={700} c="dimmed" tt="uppercase">TDM Nexus workspace</Text><Title order={1} size="h2">Your work, at a glance</Title></div>
       <Group gap={6}>{quickActions.map(a => <Button key={a.href} component={Link} href={a.href} variant={a.href === '/self-service' ? 'filled' : 'default'} size="xs" leftSection={<a.icon size={15}/>}>{a.label}</Button>)}</Group>
     </Group>
     <Tabs value={tab} onChange={setTab} keepMounted={false}>

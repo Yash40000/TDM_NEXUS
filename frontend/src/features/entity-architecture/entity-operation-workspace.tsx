@@ -1300,7 +1300,7 @@ export function EntityOperationWorkspace({ opened, entity, applications, relatio
       title: 'In-place masking changes the source',
       danger: true,
       okText: 'Use in-place masking',
-      message: `Scenara will mask the source tables in ${application.dataSourceName} / ${application.schema}; no copy is created.\n\nBecause this entity run has a driver row limit or subset criteria, rows outside the selected scope may be permanently deleted from those source tables. Use this only on a recoverable, non-production copy. Continue?`
+      message: `TDM Nexus will mask the source tables in ${application.dataSourceName} / ${application.schema}; no copy is created.\n\nBecause this entity run has a driver row limit or subset criteria, rows outside the selected scope may be permanently deleted from those source tables. Use this only on a recoverable, non-production copy. Continue?`
     });
     if (!accepted) return;
 
@@ -2067,7 +2067,7 @@ export function EntityOperationWorkspace({ opened, entity, applications, relatio
             <section className="entity-operation-stage entity-operation-centered">
               <IconCheck size={42} />
               <Text fw={900} size="xl">Reconcile the entity release</Text>
-              <Text c="dimmed" maw={720} ta="center">All application jobs must complete. Scenara then records row totals, referential-integrity evidence, deterministic cross-application identity, and loader decisions.</Text>
+              <Text c="dimmed" maw={720} ta="center">All application jobs must complete. TDM Nexus then records row totals, referential-integrity evidence, deterministic cross-application identity, and loader decisions.</Text>
               <div className="entity-reconcile-facts"><Fact label="Applications" value={String(status?.applications?.length || 0)} /><Fact label="Rows" value={Number((status?.applications || []).reduce((sum, run) => sum + Number(run.rowsProcessed || 0), 0)).toLocaleString()} /><Fact label="Reconciliation" value={reconciled ? 'PASSED' : 'PENDING'} /><Fact label="Next" value="VALIDATE DATA" /></div>
               <Group><Button variant="default" disabled={!completed || reconciled} loading={reconcile.isPending} onClick={() => reconcile.mutate()}>Reconcile</Button><Button disabled={!reconciled} onClick={() => setActiveStep('VALIDATE')}>Review sample data</Button></Group>
             </section>
@@ -2229,7 +2229,7 @@ export function EntityOperationWorkspace({ opened, entity, applications, relatio
 
       <Modal opened={sourceBaselineRequired && baselineCaptureOpened} onClose={() => setBaselineCaptureOpened(false)} title="Capture accepted schema baselines" size="lg" centered>
         <Stack gap="md">
-          <Text size="sm" c="dimmed">Scenara will read live metadata for every missing application DataScope and retain a new immutable accepted baseline. No source or target data is changed.</Text>
+          <Text size="sm" c="dimmed">TDM Nexus will read live metadata for every missing application DataScope and retain a new immutable accepted baseline. No source or target data is changed.</Text>
           <Stack gap="xs">
             {missingBaselines.map((state) => (
               <Group key={state.application.id} justify="space-between" wrap="nowrap">
@@ -2300,7 +2300,7 @@ export function EntityOperationWorkspace({ opened, entity, applications, relatio
 
       <Modal opened={lifecycleOpened} onClose={() => setLifecycleOpened(false)} title="Refresh / rewind coordinated entity state" size="xl" centered>
         <Stack>
-          <Text size="sm" c="dimmed">Map each application source to the target VDB that should be refreshed or rewound. Scenara previews every member action before execution.</Text>
+          <Text size="sm" c="dimmed">Map each application source to the target VDB that should be refreshed or rewound. TDM Nexus previews every member action before execution.</Text>
           {applications.map((application) => (
             <TextInput
               key={application.id}
@@ -2659,7 +2659,7 @@ function HttpApiOutputEditor({
       <TextInput
         className="entity-output-idempotency"
         label="Idempotency header"
-        description="Optional header name; Scenara derives a stable value for retries."
+        description="Optional header name; TDM Nexus derives a stable value for retries."
         aria-label={`HTTP idempotency header for ${application.label}`}
         placeholder="Idempotency-Key"
         value={configuration.idempotencyHeader || ''}

@@ -334,7 +334,7 @@ export function AutomationPage() {
                   step="4"
                   icon={<IconPlugConnected size={18} />}
                   title="Signal downstream tools"
-                  body="Send signed events to an approved integration gateway for ServiceNow, Jira, Azure DevOps, or a generic listener. Scenara retries delivery and retains operational evidence."
+                  body="Send signed events to an approved integration gateway for ServiceNow, Jira, Azure DevOps, or a generic listener. TDM Nexus retries delivery and retains operational evidence."
                   action={canReadIntegrations ? (canManageIntegrations ? 'Manage integrations' : 'View integrations') : undefined}
                   onClick={canReadIntegrations ? () => setActiveTab('integrations') : undefined}
                 />
@@ -353,7 +353,7 @@ export function AutomationPage() {
                   <Text fw={800}>Why a banking team uses this</Text>
                   <Stack gap={5} mt="sm">
                     <Benefit text="Repeatability: the UI, scheduler, and pipeline execute the same saved design." />
-                    <Benefit text="Least privilege: automation receives only the caller's current Scenara permissions." />
+                    <Benefit text="Least privilege: automation receives only the caller's current TDM Nexus permissions." />
                     <Benefit text="Governance: approval, masking, audit, and environment guardrails are not bypassed." />
                     <Benefit text="Operations: signed events, retries, delivery IDs, and visible failures reduce silent pipeline breaks." />
                   </Stack>
@@ -370,7 +370,7 @@ export function AutomationPage() {
             <Group justify="space-between" mb="md">
               <div>
                 <Text fw={750}>Pipeline credentials</Text>
-                <Text size="sm" c="dimmed">The clear token is shown once. Scenara stores only its hash.</Text>
+                <Text size="sm" c="dimmed">The clear token is shown once. TDM Nexus stores only its hash.</Text>
               </div>
               <Button size="xs" leftSection={<IconPlus size={14} />} onClick={() => setTokenModal(true)}>Create token</Button>
             </Group>
@@ -400,7 +400,7 @@ export function AutomationPage() {
                 );
               })}
             </SimpleGrid>
-            {!tokens.length ? <Alert color="blue">No API tokens yet. Create one when a pipeline or scheduler is ready to call Scenara.</Alert> : null}
+            {!tokens.length ? <Alert color="blue">No API tokens yet. Create one when a pipeline or scheduler is ready to call TDM Nexus.</Alert> : null}
           </Tabs.Panel>
 
           {canReadIntegrations ? (
@@ -456,7 +456,7 @@ export function AutomationPage() {
                   );
                 })}
               </SimpleGrid>
-              {!integrations.length ? <Alert color="blue">No integrations configured. Add an approved HTTPS gateway when another system needs Scenara lifecycle events.</Alert> : null}
+              {!integrations.length ? <Alert color="blue">No integrations configured. Add an approved HTTPS gateway when another system needs TDM Nexus lifecycle events.</Alert> : null}
             </Tabs.Panel>
           ) : null}
 

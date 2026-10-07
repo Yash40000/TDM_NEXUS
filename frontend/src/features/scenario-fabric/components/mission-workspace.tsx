@@ -144,7 +144,7 @@ export function MissionWorkspace({
               <SimpleGrid cols={{ base: 1, xl: 2 }} spacing="lg">
                 <section className="scenario-section">
                   <div className="scenario-section-head">
-                    <div><Text fw={800}>Execution story</Text><Text size="sm" c="dimmed">What Scenara will do, in business-readable order.</Text></div>
+                    <div><Text fw={800}>Execution story</Text><Text size="sm" c="dimmed">What TDM Nexus will do, in business-readable order.</Text></div>
                   </div>
                   <div className="scenario-step-list">
                     {steps.map((value, index) => {

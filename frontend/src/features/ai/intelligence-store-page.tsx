@@ -49,7 +49,7 @@ export function IntelligenceStorePage() {
         queryClient.invalidateQueries({ queryKey: keys.ai.dataStoreStatus }),
         queryClient.invalidateQueries({ queryKey: ['ai', 'data-store', 'documents'] })
       ]);
-      notifications.show({ color: result.warnings?.length ? 'yellow' : 'green', title: 'Scenara Data Store synchronized', message: `${result.documents.toLocaleString()} governed documents are available for grounding.` });
+      notifications.show({ color: result.warnings?.length ? 'yellow' : 'green', title: 'TDM Nexus Data Store synchronized', message: `${result.documents.toLocaleString()} governed documents are available for grounding.` });
     } catch (error) { notifyError('Data Store refresh failed', error); }
     finally { setSyncing(false); }
   };
@@ -77,8 +77,8 @@ export function IntelligenceStorePage() {
     const confirmed = await confirm({
       title: systemRecord ? 'Exclude catalog record?' : 'Delete governed knowledge?',
       message: systemRecord
-        ? `Exclude "${document.title}" from Scenara Data Store grounding? It will remain excluded after future metadata synchronization.`
-        : `Permanently delete "${document.title}" from Scenara Data Store? Future plans will no longer cite it.`,
+        ? `Exclude "${document.title}" from TDM Nexus Data Store grounding? It will remain excluded after future metadata synchronization.`
+        : `Permanently delete "${document.title}" from TDM Nexus Data Store? Future plans will no longer cite it.`,
       okText: systemRecord ? 'Exclude record' : 'Delete record',
       danger: true
     });
@@ -98,8 +98,8 @@ export function IntelligenceStorePage() {
     } catch (error) { notifyError('Knowledge could not be removed', error); }
   };
 
-  if (!ready) return <main className="forge-page intelligence-page"><Paper p="lg"><Text c="dimmed">Checking Scenara Data Store access...</Text></Paper></main>;
-  if (!canUseAssistant) return <main className="forge-page intelligence-page"><Paper p="lg"><Text fw={800}>Scenara Data Store is not available</Text><Text c="dimmed">Your role does not include access to private AI grounding data.</Text></Paper></main>;
+  if (!ready) return <main className="forge-page intelligence-page"><Paper p="lg"><Text c="dimmed">Checking TDM Nexus Data Store access...</Text></Paper></main>;
+  if (!canUseAssistant) return <main className="forge-page intelligence-page"><Paper p="lg"><Text fw={800}>TDM Nexus Data Store is not available</Text><Text c="dimmed">Your role does not include access to private AI grounding data.</Text></Paper></main>;
 
   return <main className="forge-page intelligence-page">
     {confirmElement}
@@ -107,7 +107,7 @@ export function IntelligenceStorePage() {
       <Group gap="sm" wrap="nowrap">
         <ThemeIcon size={42} radius="md" variant="light"><IconDatabaseSearch size={22} /></ThemeIcon>
         <div>
-          <Group gap="xs"><Title order={1}>Scenara Data Store</Title><Badge color={status?.stale ? 'yellow' : 'green'} variant="light">{status?.stale ? 'Refresh due' : 'Grounding current'}</Badge></Group>
+          <Group gap="xs"><Title order={1}>TDM Nexus Data Store</Title><Badge color={status?.stale ? 'yellow' : 'green'} variant="light">{status?.stale ? 'Refresh due' : 'Grounding current'}</Badge></Group>
           <Text c="dimmed">Private, versioned business and TDM context for grounded Story to Data plans.</Text>
         </div>
       </Group>
@@ -135,7 +135,7 @@ export function IntelligenceStorePage() {
       </Group>
       <Stack gap={0} mt="md" className="intelligence-document-list">
         {(documentsQuery.data || []).map((document) => <DocumentRow key={document.id} document={document} canManage={canManage} onOpen={setSelectedDocument} onRemove={remove} />)}
-        {!documentsQuery.isLoading && !documentsQuery.data?.length ? <Stack align="center" py={60}><ThemeIcon size={48} variant="light"><IconDatabaseSearch size={24} /></ThemeIcon><Text fw={800}>No grounding documents match</Text><Text size="sm" c="dimmed">Synchronize Scenara metadata or add governed business terminology.</Text></Stack> : null}
+        {!documentsQuery.isLoading && !documentsQuery.data?.length ? <Stack align="center" py={60}><ThemeIcon size={48} variant="light"><IconDatabaseSearch size={24} /></ThemeIcon><Text fw={800}>No grounding documents match</Text><Text size="sm" c="dimmed">Synchronize TDM Nexus metadata or add governed business terminology.</Text></Stack> : null}
       </Stack>
     </Paper>
 
@@ -237,7 +237,7 @@ function DocumentDrawer({ document, onClose }: { document: DataStoreDocument | n
 
         <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="sm">
           <DetailFact label="Citation" value={document.citation} />
-          <DetailFact label="Origin" value={document.origin === 'USER' ? 'User-curated knowledge' : 'Synchronized from Scenara'} />
+          <DetailFact label="Origin" value={document.origin === 'USER' ? 'User-curated knowledge' : 'Synchronized from TDM Nexus'} />
           <DetailFact label="Trust class" value={document.sensitivity === 'METADATA_ONLY' ? 'Sanitized metadata' : human(document.sensitivity)} />
           <DetailFact label="Updated" value={document.updatedAt ? new Date(document.updatedAt).toLocaleString() : 'Not reported'} />
         </SimpleGrid>
