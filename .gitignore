@@ -2,6 +2,7 @@ config/native-loaders.local.ps1
 config/local.env.ps1
 config/runtime.local.json
 config/runtime.secrets.clixml
+config/portable-recovery-key.txt
 *.local.ps1
 .vscode/
 New Text Document.txt

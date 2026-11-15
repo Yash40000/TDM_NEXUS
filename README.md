@@ -1,8 +1,7 @@
 # Scenara — Intelligent Test Data & Automation
 
-Private source repository: [Yash40000/scenara-platform](https://github.com/Yash40000/scenara-platform).
-Download the complete source from **Code → Download ZIP** on the `main` branch.
-Local secrets, compiled output and saved metadata-database contents are not included.
+Private source and portable demo-state repository: [Yash40000/yash](https://github.com/Yash40000/yash).
+For another Windows laptop, use Git LFS and the [portable workspace migration guide](docs/enterprise/PORTABLE_WORKSPACE_MIGRATION.md). A source ZIP alone does not restore saved architectures, flows or local demo databases; the encrypted state bundle also needs its separately transferred recovery key.
 
 ## Technical specification and client onboarding
 
@@ -13,7 +12,7 @@ Local secrets, compiled output and saved metadata-database contents are not incl
 - [Detailed technical specification](docs/client/SCENARA_TECHNICAL_SPECIFICATION.md) — setup commands, configuration, evidence boundaries, source references and remaining qualification work.
 - [Deck source](scripts/docs/build-technical-deck.cjs) — reproducible editable PowerPoint with detailed speaker notes. Install `pptxgenjs` in a separate build directory and set `NODE_PATH` to its `node_modules` before running it.
 
-These documents describe source capabilities, not a production certification. Saved client architectures, API/agent flows and run histories live in the metadata database; portable demo installers are included, but local database backups and credentials are not.
+These documents describe source capabilities, not a production certification. Saved architectures, API/agent flows and run histories live in the metadata database. The private repository's encrypted portable snapshot includes this laptop's point-in-time local database state; its recovery key is held separately.
 
 Scenara is the new product name for ForgeTDM. This is a branding change, not a data or configuration migration. Existing `FORGETDM_*` environment variables, `forgetdm` database/package/artifact names, API routes, authentication, browser storage keys, repository URLs and installation paths remain supported and unchanged. Existing saved jobs and historical records are not renamed. The legacy `Managed ForgeTDM artifact` receiver value remains valid for API compatibility.
 

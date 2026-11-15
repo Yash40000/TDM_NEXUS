@@ -3,3 +3,4 @@ deploy/linux/** text eol=lf
 scripts/release/** text eol=lf
 frontend/Dockerfile text eol=lf
 frontend/.dockerignore text eol=lf
+portable-state/*.enc filter=lfs diff=lfs merge=lfs -text
