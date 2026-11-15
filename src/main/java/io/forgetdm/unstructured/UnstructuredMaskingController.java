@@ -39,7 +39,7 @@ public class UnstructuredMaskingController {
         return service.preview(request.profileId(), request.text(), request.seed());
     }
 
-    /** Classify a CSV/TSV/Excel file's columns like table discovery; the file is sampled, not stored. */
+    /** Classify sampled columns or content paths; the file is not stored by discovery. */
     @PostMapping(value = "/scan", consumes = "multipart/form-data")
     public FileColumnDiscoveryService.ScanResult scan(@RequestPart("file") MultipartFile file) {
         return fileDiscovery.scan(file);

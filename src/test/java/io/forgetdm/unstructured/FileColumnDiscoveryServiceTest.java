@@ -11,6 +11,13 @@ import org.apache.commons.csv.CSVRecord;
 import org.apache.poi.xssf.usermodel.XSSFRow;
 import org.apache.poi.xssf.usermodel.XSSFSheet;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+import org.apache.poi.xwpf.usermodel.XWPFDocument;
+import org.apache.poi.xslf.usermodel.XMLSlideShow;
+import org.apache.pdfbox.pdmodel.PDDocument;
+import org.apache.pdfbox.pdmodel.PDPage;
+import org.apache.pdfbox.pdmodel.PDPageContentStream;
+import org.apache.pdfbox.pdmodel.font.PDType1Font;
+import org.apache.pdfbox.pdmodel.font.Standard14Fonts;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
@@ -158,7 +165,7 @@ class FileColumnDiscoveryServiceTest {
     }
 
     @Test
-    void approvalNeedsColumnsAndFunctionsAndRejectsOtherFormats() throws Exception {
+    void approvalNeedsColumnsAndFunctionsAndDiscoversText() throws Exception {
         try (UnstructuredTestSupport support = new UnstructuredTestSupport()) {
             FileColumnDiscoveryService discovery = discovery(support);
             assertThrows(ApiException.class, () -> discovery.saveApproved(
@@ -167,9 +174,126 @@ class FileColumnDiscoveryServiceTest {
                     List.of(new FileColumnDiscoveryService.ApprovedColumn("ssn", "SSN", "", "", "")))));
             assertThrows(ApiException.class, () -> discovery.saveApproved(new FileColumnDiscoveryService.ApprovalRequest("x", null, null,
                     List.of(new FileColumnDiscoveryService.ApprovedColumn("ssn", "SSN", "NOT_A_FUNCTION", "", "")))));
-            ApiException other = assertThrows(ApiException.class, () -> discovery.scan(
-                    UnstructuredTestSupport.file("note.txt", "hello".getBytes(StandardCharsets.UTF_8))));
-            assertTrue(other.getMessage().contains("CSV, TSV and Excel"));
+            FileColumnDiscoveryService.ScanResult text = discovery.scan(
+                    UnstructuredTestSupport.file("note.txt", "Contact jane@example.test".getBytes(StandardCharsets.UTF_8)));
+            assertEquals("TEXT", text.format());
+            assertEquals("$", text.sheets().get(0).columns().get(0).selector());
+            assertEquals("FREE_TEXT", text.sheets().get(0).columns().get(0).piiType());
+        }
+    }
+
+    @Test
+    void jsonXmlAndHtmlDiscoverExactSelectorsThatMaskTheApprovedValues() throws Exception {
+        try (UnstructuredTestSupport support = new UnstructuredTestSupport()) {
+            FileColumnDiscoveryService discovery = discovery(support);
+            String jsonInput = "{\"customer\":{\"email\":\"jane@example.test\",\"accountNumber\":123456},\"status\":\"ACTIVE\"}";
+            FileColumnDiscoveryService.ScanResult jsonScan = discovery.scan(
+                    UnstructuredTestSupport.file("case.json", jsonInput.getBytes(StandardCharsets.UTF_8)));
+            assertEquals("JSON", jsonScan.format());
+            assertTrue(jsonScan.sheets().get(0).columns().stream().anyMatch(c -> "$.customer.email".equals(c.selector())));
+            assertTrue(jsonScan.sheets().get(0).columns().stream().anyMatch(c -> "$.customer.accountNumber".equals(c.selector())));
+            UnstructuredProfileEntity jsonProfile = discovery.saveApproved(new FileColumnDiscoveryService.ApprovalRequest(
+                    "approved-json", null, null, List.of(
+                    new FileColumnDiscoveryService.ApprovedColumn("$.customer.email", "EMAIL", "EMAIL", "", ""),
+                    new FileColumnDiscoveryService.ApprovedColumn("$.customer.accountNumber", "CUSTOM", "FIXED", "987654", ""))));
+            UnstructuredJobEntity jsonJob = support.run(jsonProfile.getId(), "case.json", jsonInput.getBytes(StandardCharsets.UTF_8));
+            String jsonOutput = new String(support.output(jsonJob.getId()), StandardCharsets.UTF_8);
+            assertFalse(jsonOutput.contains("jane@example.test"));
+            assertEquals(987654, new ObjectMapper().readTree(jsonOutput).path("customer").path("accountNumber").asInt());
+            assertTrue(jsonOutput.contains("ACTIVE"));
+
+            String xmlInput = "<root reference=\"jane@example.test\"><email>jane@example.test</email><status>ACTIVE</status></root>";
+            FileColumnDiscoveryService.ScanResult xmlScan = discovery.scan(
+                    UnstructuredTestSupport.file("case.xml", xmlInput.getBytes(StandardCharsets.UTF_8)));
+            assertEquals("XML", xmlScan.format());
+            assertTrue(xmlScan.sheets().get(0).columns().stream().anyMatch(c -> "$.root.email".equals(c.selector())));
+            assertTrue(xmlScan.sheets().get(0).columns().stream().anyMatch(c -> "$.root@reference".equals(c.selector())));
+            UnstructuredProfileEntity xmlProfile = discovery.saveApproved(new FileColumnDiscoveryService.ApprovalRequest(
+                    "approved-xml", null, null, List.of(
+                    new FileColumnDiscoveryService.ApprovedColumn("$.root.email", "EMAIL", "EMAIL", "", ""),
+                    new FileColumnDiscoveryService.ApprovedColumn("$.root@reference", "EMAIL", "EMAIL", "", ""))));
+            UnstructuredJobEntity xmlJob = support.run(xmlProfile.getId(), "case.xml", xmlInput.getBytes(StandardCharsets.UTF_8));
+            String xmlOutput = new String(support.output(xmlJob.getId()), StandardCharsets.UTF_8);
+            assertFalse(xmlOutput.contains("jane@example.test"));
+            assertTrue(xmlOutput.contains("ACTIVE"));
+
+            String htmlInput = "<html><body><p>jane@example.test</p><a href=\"mailto:jane@example.test\">Contact</a><script>const email='jane@example.test';</script></body></html>";
+            FileColumnDiscoveryService.ScanResult htmlScan = discovery.scan(
+                    UnstructuredTestSupport.file("case.html", htmlInput.getBytes(StandardCharsets.UTF_8)));
+            assertEquals("HTML", htmlScan.format());
+            assertTrue(htmlScan.sheets().get(0).columns().stream().anyMatch(c -> "p".equals(c.selector())));
+            assertTrue(htmlScan.sheets().get(0).columns().stream().anyMatch(c -> "a@href".equals(c.selector())));
+            assertTrue(htmlScan.sheets().get(0).columns().stream().anyMatch(c -> "script".equals(c.selector())));
+            UnstructuredProfileEntity htmlProfile = discovery.saveApproved(new FileColumnDiscoveryService.ApprovalRequest(
+                    "approved-html", null, null, List.of(
+                    new FileColumnDiscoveryService.ApprovedColumn("p", "FREE_TEXT", FileColumnDiscoveryService.TEXT_RULES, "", ""),
+                    new FileColumnDiscoveryService.ApprovedColumn("a@href", "FREE_TEXT", FileColumnDiscoveryService.TEXT_RULES, "", ""),
+                    new FileColumnDiscoveryService.ApprovedColumn("script", "FREE_TEXT", FileColumnDiscoveryService.TEXT_RULES, "", ""))));
+            UnstructuredJobEntity htmlJob = support.run(htmlProfile.getId(), "case.html", htmlInput.getBytes(StandardCharsets.UTF_8));
+            String htmlOutput = new String(support.output(htmlJob.getId()), StandardCharsets.UTF_8);
+            assertFalse(htmlOutput.contains("jane@example.test"));
+        }
+    }
+
+    @Test
+    void wordDocumentDiscoveryProducesApprovedTextRuleAndTextOutput() throws Exception {
+        byte[] docx;
+        try (XWPFDocument document = new XWPFDocument(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            document.createParagraph().createRun().setText("Contact jane@example.test about claim 123");
+            document.write(out); docx = out.toByteArray();
+        }
+        try (UnstructuredTestSupport support = new UnstructuredTestSupport()) {
+            FileColumnDiscoveryService discovery = discovery(support);
+            FileColumnDiscoveryService.ScanResult scan = discovery.scan(UnstructuredTestSupport.file("letter.docx", docx));
+            assertEquals("DOCUMENT", scan.format());
+            assertEquals("$", scan.sheets().get(0).columns().get(0).selector());
+            assertEquals("FREE_TEXT", scan.sheets().get(0).columns().get(0).piiType());
+            UnstructuredProfileEntity profile = discovery.saveApproved(new FileColumnDiscoveryService.ApprovalRequest(
+                    "approved-docx", null, null, List.of(new FileColumnDiscoveryService.ApprovedColumn(
+                    "$", "FREE_TEXT", FileColumnDiscoveryService.TEXT_RULES, "", ""))));
+            UnstructuredJobEntity job = support.run(profile.getId(), "letter.docx", docx);
+            assertEquals("SAFE_TEXT_REBUILD", job.getOutputStrategy());
+            assertFalse(new String(support.output(job.getId()), StandardCharsets.UTF_8).contains("jane@example.test"));
+        }
+    }
+
+    @Test
+    void presentationAndPdfDiscoveryExposeExtractedTextForReview() throws Exception {
+        byte[] pptx;
+        try (XMLSlideShow slides = new XMLSlideShow(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            slides.createSlide().createTextBox().setText("Contact jane@example.test");
+            slides.write(out); pptx = out.toByteArray();
+        }
+        byte[] pdf;
+        try (PDDocument document = new PDDocument(); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            PDPage page = new PDPage(); document.addPage(page);
+            try (PDPageContentStream content = new PDPageContentStream(document, page)) {
+                content.beginText(); content.setFont(new PDType1Font(Standard14Fonts.FontName.HELVETICA), 12);
+                content.newLineAtOffset(50, 700); content.showText("Contact jane@example.test"); content.endText();
+            }
+            document.save(out); pdf = out.toByteArray();
+        }
+        try (UnstructuredTestSupport support = new UnstructuredTestSupport()) {
+            FileColumnDiscoveryService discovery = discovery(support);
+            for (Map.Entry<String, byte[]> document : Map.of("notice.pptx", pptx, "notice.pdf", pdf).entrySet()) {
+                FileColumnDiscoveryService.ScanResult scan = discovery.scan(UnstructuredTestSupport.file(document.getKey(), document.getValue()));
+                assertEquals("DOCUMENT", scan.format());
+                assertEquals("$", scan.sheets().get(0).columns().get(0).selector());
+                assertEquals("FREE_TEXT", scan.sheets().get(0).columns().get(0).piiType());
+            }
+        }
+    }
+
+    @Test
+    void jsonNumericRuleCannotSilentlyChangeAFieldToText() throws Exception {
+        try (UnstructuredTestSupport support = new UnstructuredTestSupport()) {
+            FileColumnDiscoveryService discovery = discovery(support);
+            UnstructuredProfileEntity profile = discovery.saveApproved(new FileColumnDiscoveryService.ApprovalRequest(
+                    "bad-numeric-output", null, null, List.of(new FileColumnDiscoveryService.ApprovedColumn(
+                    "$.accountNumber", "CUSTOM", "FIXED", "not-a-number", ""))));
+            UnstructuredJobEntity job = support.run(profile.getId(), "account.json", "{\"accountNumber\":123456}".getBytes(StandardCharsets.UTF_8));
+            assertEquals("FAILED", job.getStatus());
+            assertNull(job.getOutputName());
         }
     }
 

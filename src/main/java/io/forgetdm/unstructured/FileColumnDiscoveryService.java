@@ -1,5 +1,7 @@
 package io.forgetdm.unstructured;
 
+import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.forgetdm.audit.AuditService;
 import io.forgetdm.common.ApiException;
@@ -10,6 +12,15 @@ import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVParser;
 import org.apache.commons.csv.CSVRecord;
 import org.apache.tika.Tika;
+import org.apache.tika.metadata.Metadata;
+import org.apache.tika.metadata.TikaCoreProperties;
+import org.apache.tika.parser.AutoDetectParser;
+import org.apache.tika.parser.ParseContext;
+import org.apache.tika.sax.BodyContentHandler;
+import org.jsoup.Jsoup;
+import org.jsoup.nodes.Document;
+import org.jsoup.nodes.Element;
+import org.jsoup.nodes.TextNode;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -21,6 +32,7 @@ import java.io.InputStreamReader;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -28,11 +40,14 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import javax.xml.stream.XMLInputFactory;
+import javax.xml.stream.XMLStreamConstants;
+import javax.xml.stream.XMLStreamReader;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Discovery for uploaded CSV, TSV and Excel files, so a file is reviewed like a table: columns are
+ * Discovery for supported uploaded files, so a file is reviewed like a table: columns or paths are
  * classified with the table discovery rules, the analyst approves columns and their masking
  * functions, and the approval is saved as a masking profile whose rules apply to exactly those
  * columns. Files are read for sampling only and are not stored.
@@ -45,6 +60,9 @@ public class FileColumnDiscoveryService {
     /** Whole cell value, keeping surrounding whitespace. */
     static final String WHOLE_VALUE = "(?s)\\S(?:.*\\S)?";
     private static final double FREE_TEXT_SHARE = 0.2;
+    private static final int MAX_PATHS = 500;
+    private static final int MAX_HTML_SCAN_BYTES = 8 * 1024 * 1024;
+    private static final int MAX_EXTRACTED_SAMPLE_CHARS = 250_000;
 
     @FunctionalInterface
     public interface Classifier {
@@ -105,8 +123,18 @@ public class FileColumnDiscoveryService {
             } else if (mediaType.contains("csv") || mediaType.contains("tab-separated") || lower.endsWith(".csv") || lower.endsWith(".tsv")) {
                 format = lower.endsWith(".tsv") ? "TSV" : "CSV";
                 sheets = List.of(scanDelimited(file, lower.endsWith(".tsv") ? '\t' : ','));
+            } else if (mediaType.contains("json") || lower.endsWith(".json")) {
+                format = "JSON"; sheets = List.of(scanJson(file));
+            } else if (UnstructuredMaskingService.isXml(mediaType, lower)) {
+                format = "XML"; sheets = List.of(scanXml(file));
+            } else if (mediaType.contains("html") || lower.endsWith(".html") || lower.endsWith(".htm")) {
+                format = "HTML"; sheets = List.of(scanHtml(file));
+            } else if (mediaType.startsWith("text/") || lower.endsWith(".txt") || lower.endsWith(".log")) {
+                format = "TEXT"; sheets = List.of(scanExtracted(file, "Text content", false));
+            } else if (mediaType.startsWith("image/") || mediaType.startsWith("audio/") || mediaType.startsWith("video/")) {
+                throw ApiException.bad("Image, audio and video discovery require an approved OCR or transcription adapter");
             } else {
-                throw ApiException.bad("Column discovery works on CSV, TSV and Excel files. Other files are masked with a text-rule profile.");
+                format = "DOCUMENT"; sheets = List.of(scanExtracted(file, "Extracted document text", true));
             }
             long columns = sheets.stream().mapToLong(sheet -> sheet.columns().size()).sum();
             long suggested = sheets.stream().flatMap(sheet -> sheet.columns().stream()).filter(c -> c.piiType() != null).count();
@@ -117,7 +145,7 @@ public class FileColumnDiscoveryService {
         } catch (ApiException e) {
             throw e;
         } catch (Exception e) {
-            throw ApiException.bad("The file could not be read for column discovery: " + e.getMessage());
+            throw ApiException.bad("The file could not be read for field discovery: " + e.getMessage());
         }
     }
 
@@ -148,6 +176,128 @@ public class FileColumnDiscoveryService {
         }
         return new ScannedSheet("", false, sampled, classify(columns));
     }
+
+    private ScannedSheet scanJson(MultipartFile file) throws IOException {
+        Map<String, List<String>> values = new LinkedHashMap<>();
+        try (InputStream in = file.getInputStream(); JsonParser parser = json.getFactory().createParser(in)) {
+            if (parser.nextToken() == null) throw ApiException.bad("JSON file is empty");
+            walkJson(parser, "$", values);
+            if (parser.nextToken() != null) throw ApiException.bad("JSON contains more than one root value");
+        }
+        return new ScannedSheet("JSON paths", false, sampleRows, classifyPaths(values));
+    }
+
+    private void walkJson(JsonParser parser, String path, Map<String, List<String>> values) throws IOException {
+        JsonToken token = parser.currentToken();
+        if (token == JsonToken.START_OBJECT) {
+            while (parser.nextToken() != JsonToken.END_OBJECT) {
+                if (parser.currentToken() != JsonToken.FIELD_NAME) throw ApiException.bad("Invalid JSON object");
+                String field = parser.currentName();
+                if (parser.nextToken() == null) throw ApiException.bad("Incomplete JSON value");
+                walkJson(parser, path + "." + field, values);
+            }
+        } else if (token == JsonToken.START_ARRAY) {
+            while (parser.nextToken() != JsonToken.END_ARRAY) {
+                if (parser.currentToken() == null) throw ApiException.bad("Incomplete JSON array");
+                walkJson(parser, path + "[]", values);
+            }
+        } else if (token == JsonToken.VALUE_STRING || token.isNumeric()) {
+            addSample(values, path, parser.getText());
+        }
+    }
+
+    private ScannedSheet scanXml(MultipartFile file) throws Exception {
+        XMLInputFactory factory = XMLInputFactory.newFactory();
+        factory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+        factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+        factory.setProperty(XMLInputFactory.IS_COALESCING, true);
+        factory.setXMLResolver((publicId, systemId, baseUri, namespace) -> {
+            throw new javax.xml.stream.XMLStreamException("External XML entities are disabled");
+        });
+        Map<String, List<String>> values = new LinkedHashMap<>();
+        List<String> names = new ArrayList<>();
+        try (InputStream in = file.getInputStream()) {
+            XMLStreamReader reader = factory.createXMLStreamReader(in);
+            try {
+                while (reader.hasNext()) {
+                    int event = reader.next();
+                    if (event == XMLStreamConstants.START_ELEMENT) {
+                        names.add(qualified(reader.getPrefix(), reader.getLocalName()));
+                        String path = "$" + names.stream().map(name -> "." + name).collect(java.util.stream.Collectors.joining());
+                        for (int i = 0; i < reader.getAttributeCount(); i++)
+                            addSample(values, path + "@" + qualified(reader.getAttributePrefix(i), reader.getAttributeLocalName(i)),
+                                    reader.getAttributeValue(i));
+                    } else if ((event == XMLStreamConstants.CHARACTERS || event == XMLStreamConstants.CDATA)
+                            && !reader.isWhiteSpace() && !names.isEmpty()) {
+                        String path = "$" + names.stream().map(name -> "." + name).collect(java.util.stream.Collectors.joining());
+                        addSample(values, path, reader.getText());
+                    } else if (event == XMLStreamConstants.END_ELEMENT && !names.isEmpty()) names.remove(names.size() - 1);
+                }
+            } finally { reader.close(); }
+        }
+        return new ScannedSheet("XML paths", false, sampleRows, classifyPaths(values));
+    }
+
+    private ScannedSheet scanHtml(MultipartFile file) throws IOException {
+        if (file.getSize() > MAX_HTML_SCAN_BYTES)
+            throw ApiException.bad("HTML discovery is limited to 8 MB. Split the file before approving path rules");
+        Map<String, List<String>> values = new LinkedHashMap<>();
+        Document doc;
+        try (InputStream in = file.getInputStream()) { doc = Jsoup.parse(in, "UTF-8", ""); }
+        for (Element element : doc.getAllElements()) {
+            String tag = element.normalName();
+            for (org.jsoup.nodes.Attribute attribute : element.attributes())
+                addSample(values, tag + "@" + attribute.getKey(), attribute.getValue());
+            for (TextNode text : element.textNodes()) addSample(values, tag, text.getWholeText());
+            for (org.jsoup.nodes.DataNode data : element.dataNodes()) addSample(values, tag, data.getWholeData());
+        }
+        return new ScannedSheet("HTML elements", false, sampleRows, classifyPaths(values));
+    }
+
+    private ScannedSheet scanExtracted(MultipartFile file, String name, boolean parseDocument) throws Exception {
+        String text;
+        if (parseDocument) {
+            BodyContentHandler handler = new BodyContentHandler(MAX_EXTRACTED_SAMPLE_CHARS);
+            Metadata metadata = new Metadata(); metadata.set(TikaCoreProperties.RESOURCE_NAME_KEY, file.getOriginalFilename());
+            try (InputStream in = file.getInputStream()) {
+                new AutoDetectParser().parse(in, handler, metadata, new ParseContext());
+            }
+            text = handler.toString();
+        } else {
+            try (InputStream in = file.getInputStream()) {
+                byte[] bytes = in.readNBytes(MAX_EXTRACTED_SAMPLE_CHARS * 4 + 1);
+                if (bytes.length > MAX_EXTRACTED_SAMPLE_CHARS * 4)
+                    throw ApiException.bad("Text discovery exceeds the safety limit; split the file for review");
+                text = new String(bytes, StandardCharsets.UTF_8);
+            }
+        }
+        if (text.isBlank()) throw ApiException.bad("No text could be extracted for discovery. Image-only files need approved OCR");
+        if (text.length() > MAX_EXTRACTED_SAMPLE_CHARS)
+            throw ApiException.bad("Extracted text exceeds the discovery safety limit; split the document for review");
+        return new ScannedSheet(name, false, 1, classifyPaths(Map.of("$", List.of(text))));
+    }
+
+    private void addSample(Map<String, List<String>> values, String path, String value) {
+        if (value == null || value.isBlank()) return;
+        List<String> samples = values.get(path);
+        if (samples == null) {
+            if (values.size() >= MAX_PATHS) throw ApiException.bad("File has more than 500 distinct paths; split it before approving rules");
+            samples = new ArrayList<>(); values.put(path, samples);
+        }
+        if (samples.size() < sampleRows) samples.add(value.length() > 1000 ? value.substring(0, 1000) : value);
+    }
+
+    private List<ScannedColumn> classifyPaths(Map<String, List<String>> values) {
+        List<ExcelWorkbookMasker.ColumnSample> columns = new ArrayList<>();
+        for (Map.Entry<String, List<String>> entry : values.entrySet()) {
+            String path = entry.getKey();
+            String name = path.equals("$") ? "Document text" : path.substring(Math.max(path.lastIndexOf('.'), path.lastIndexOf('@')) + 1);
+            columns.add(new ExcelWorkbookMasker.ColumnSample(columns.size(), name, path, entry.getValue()));
+        }
+        return classify(columns);
+    }
+
+    private static String qualified(String prefix, String local) { return prefix == null || prefix.isEmpty() ? local : prefix + ":" + local; }
 
     private List<ScannedColumn> classify(List<ExcelWorkbookMasker.ColumnSample> columns) {
         List<DiscoveryService.FileColumnSample> samples = columns.stream()

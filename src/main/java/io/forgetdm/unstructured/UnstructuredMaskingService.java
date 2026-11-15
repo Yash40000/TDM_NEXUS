@@ -374,10 +374,20 @@ public class UnstructuredMaskingService {
     private Processed processHtml(UnstructuredJobEntity job, List<Rule> rules, MaskingEngine engine, Map<String, Long> findings) throws Exception {
         String html; try (InputStream in = source(job)) { html = readBounded(in); }
         Document doc = Jsoup.parse(html); long[] chars = {0};
-        for (org.jsoup.nodes.Element element : doc.getAllElements()) for (TextNode node : element.textNodes()) {
-            if (node.parent() != null && Set.of("script", "style").contains(node.parent().normalName())) continue;
-            String value = node.getWholeText(); chars[0] += value.length();
-            node.text(maskText(value, node.parent() == null ? "$" : node.parent().normalName(), rules, engine, findings).text());
+        for (org.jsoup.nodes.Element element : doc.getAllElements()) {
+            String tag = element.normalName();
+            for (org.jsoup.nodes.Attribute attribute : element.attributes()) {
+                String value = attribute.getValue(); chars[0] += value.length();
+                attribute.setValue(maskText(value, tag + "@" + attribute.getKey(), rules, engine, findings).text());
+            }
+            for (TextNode node : element.textNodes()) {
+                String value = node.getWholeText(); chars[0] += value.length();
+                node.text(maskText(value, tag, rules, engine, findings).text());
+            }
+            for (org.jsoup.nodes.DataNode node : element.dataNodes()) {
+                String value = node.getWholeData(); chars[0] += value.length();
+                node.setWholeData(maskText(value, tag, rules, engine, findings).text());
+            }
         }
         return new Processed(doc.outerHtml().getBytes(StandardCharsets.UTF_8), "html", "NATIVE_HTML", chars[0], findings);
     }
@@ -386,12 +396,30 @@ public class UnstructuredMaskingService {
         if (node == null) return;
         if (node.isObject()) node.fields().forEachRemaining(e -> {
             JsonNode value = e.getValue(); String child = path + "." + e.getKey();
-            if (value.isTextual()) { String text = value.asText(); chars[0] += text.length(); ((com.fasterxml.jackson.databind.node.ObjectNode) node).put(e.getKey(), maskText(text, child, rules, engine, findings).text()); }
+            if (value.isTextual() || value.isNumber()) {
+                chars[0] += value.asText().length();
+                ((com.fasterxml.jackson.databind.node.ObjectNode) node).set(e.getKey(), maskJsonScalar(value, child, rules, engine, findings));
+            }
             else maskJson(value, child, rules, engine, findings, chars);
         });
         else if (node.isArray()) for (int i = 0; i < node.size(); i++) {
-            JsonNode value = node.get(i); if (value.isTextual()) { String text = value.asText(); chars[0] += text.length(); ((com.fasterxml.jackson.databind.node.ArrayNode) node).set(i, json.getNodeFactory().textNode(maskText(text, path + "[]", rules, engine, findings).text())); }
+            JsonNode value = node.get(i); if (value.isTextual() || value.isNumber()) {
+                chars[0] += value.asText().length();
+                ((com.fasterxml.jackson.databind.node.ArrayNode) node).set(i, maskJsonScalar(value, path + "[]", rules, engine, findings));
+            }
             else maskJson(value, path + "[]", rules, engine, findings, chars);
+        }
+    }
+
+    private JsonNode maskJsonScalar(JsonNode value, String path, List<Rule> rules, MaskingEngine engine,
+                                    Map<String, Long> findings) {
+        String original = value.asText();
+        String masked = maskText(original, path, rules, engine, findings).text();
+        if (value.isTextual()) return json.getNodeFactory().textNode(masked);
+        if (original.equals(masked)) return value;
+        try { return json.getNodeFactory().numberNode(new java.math.BigDecimal(masked)); }
+        catch (NumberFormatException invalid) {
+            throw ApiException.bad("An approved rule produced non-numeric output for JSON number at " + path);
         }
     }
 

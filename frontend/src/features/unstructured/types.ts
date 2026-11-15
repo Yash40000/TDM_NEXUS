@@ -85,7 +85,7 @@ export type ScannedSheet = { name: string; hidden: boolean; sampledRows: number;
 
 export type FileColumnScan = {
   fileName: string;
-  format: 'CSV' | 'TSV' | 'EXCEL';
+  format: 'CSV' | 'TSV' | 'EXCEL' | 'JSON' | 'XML' | 'HTML' | 'TEXT' | 'DOCUMENT';
   mediaType: string;
   sampleRowLimit: number;
   sheets: ScannedSheet[];

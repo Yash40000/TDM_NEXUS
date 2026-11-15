@@ -149,7 +149,7 @@ export function UnstructuredMaskingPage() {
           <Paper p="sm" withBorder className={styles.panel}>
             {mode === 'file' ? <>
               <Text fw={700}>Upload a document or data file</Text>
-              <Text size="sm" c="dimmed" mt={5}>CSV comes back as CSV and Excel as an .xlsx workbook. For CSV and Excel, discover and approve columns below, as for a table. Some document formats produce masked text; see Format support.</Text>
+              <Text size="sm" c="dimmed" mt={5}>Discover and approve columns, JSON/XML paths, HTML elements or extractable document text below. CSV returns CSV, Excel returns .xlsx, and extracted documents return masked text.</Text>
               <FileInput mt="sm" label="File to mask" placeholder="Choose a file" value={file} onChange={value => { latestFile.current = value; setFile(value); setFileReview(null); setApprovedRules([]); setError(null); }} disabled={!can('unstructured.run') || starting || reviewing} clearable leftSection={<IconFile size={16} />} />
               {file && <Text size="xs" mt={6}>{(file.size / 1024).toLocaleString(undefined, { maximumFractionDigits: 1 })} KB · upload limits are enforced by the server.</Text>}
               <Group mt="md" gap="xs"><Button variant="light" loading={reviewing} disabled={!can('unstructured.run') || !file?.size || profile?.status !== 'ACTIVE' || profilesQuery.isError || starting} onClick={() => void reviewFile()}>Review file &amp; rules</Button>
@@ -180,7 +180,7 @@ export function UnstructuredMaskingPage() {
           <Group justify="space-between"><Text fw={700}>Approve rules for {visibleReview.fileName}</Text><Badge color={approvedRules.length === visibleReview.rules.length ? 'green' : 'yellow'}>{approvedRules.length}/{visibleReview.rules.length} approved</Badge></Group>
           <Text size="sm" mt={5}>Detected {visibleReview.mediaType}. Output: {human(visibleReview.outputStrategy)} (.{visibleReview.outputExtension}). Profile version {visibleReview.profileVersion} and file SHA-256 {visibleReview.sourceSha256.slice(0, 12)}… are frozen for this run.</Text>
           {visibleReview.outputStrategy === 'SAFE_TEXT_REBUILD' && <Alert color="yellow" mt="sm">This format is extracted to masked plain text. The original layout, images and embedded objects will not be preserved. Image-only or encrypted content may fail.</Alert>}
-          <Alert color="blue" mt="sm">This review shows the saved rules that will run. It does not prove that every sensitive value was detected. For CSV and Excel, use column discovery below; for other formats, inspect selectors and test representative fictional content before approving.</Alert>
+          <Alert color="blue" mt="sm">This review shows the saved rules that will run. It does not prove that every sensitive value was detected. Use field and path discovery below, inspect unmatched content, and test representative fictional samples before approving.</Alert>
           <Stack gap="xs" mt="sm">{visibleReview.rules.map(rule => <Paper key={rule.index} p="xs" withBorder>
             <Checkbox checked={approvedRules.includes(rule.index)} onChange={event => { const checked = event.currentTarget.checked; setApprovedRules(current => checked ? [...current, rule.index] : current.filter(index => index !== rule.index)); }}
               label={<span><strong>{rule.name}</strong> · {rule.piiType} → {rule.function} · {rule.selector || 'All content'}</span>} />

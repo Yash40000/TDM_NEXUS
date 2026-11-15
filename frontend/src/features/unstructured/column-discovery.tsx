@@ -13,8 +13,8 @@ import type { FileColumnScan, UnstructuredProfile } from './types';
 const TEXT_RULES = 'TEXT_RULES';
 const NOT_DETECTED = 'NOT_DETECTED';
 
-/** CSV, TSV and Excel files are reviewed column by column, like a discovered table. */
-export const discoverable = (file: File | null) => !!file && /\.(csv|tsv|xlsx|xlsm|xltx|xltm|xls)$/i.test(file.name);
+/** Every text-extractable file can be reviewed; unsupported media fails closed on the server. */
+export const discoverable = (file: File | null) => !!file;
 
 type FileFinding = DiscoveryFinding & { selector: string };
 
@@ -87,7 +87,7 @@ export function ColumnDiscovery({ file, canScan, canSave, onSaved }: {
       }));
       setScan({ file, result }); setFindings(rows); setSelectedIds([]);
       setSheetFilter(null); setTypeFilter(null); setStatusFilter(null); setSearch('');
-      setName(file.name.replace(/\.[^.]+$/, '') + ' · approved columns');
+      setName(file.name.replace(/\.[^.]+$/, '') + ' · approved file fields');
     } catch (failure) { setError(failure instanceof Error ? failure.message : 'Column discovery failed.'); }
     finally { setBusy(null); }
   };
@@ -137,24 +137,25 @@ export function ColumnDiscovery({ file, canScan, canSave, onSaved }: {
   return <Paper className="pii-panel pii-findings-panel" p={0} mt="sm">
     <div className="pii-panel-head">
       <div>
-        <Text fw={760}>{current ? `${visible.length} matching findings · ${selected.length} selected` : 'Discover columns like a table'}</Text>
+        <Text fw={760}>{current ? `${visible.length} matching findings · ${selected.length} selected` : 'Discover fields and content paths'}</Text>
         <Text size="sm" c="dimmed">{current
-          ? 'Review each column as in PII Discovery: configure its masking rule, then approve it or mark it not PII. Only approved columns are masked.'
-          : 'Classify every column of this ' + (/\.(csv|tsv)$/i.test(file.name) ? 'file' : 'workbook') + ' with the database discovery rules, then approve fields and configure their masking.'}</Text>
+          ? 'Review each sampled field or path: configure its masking rule, then approve it or mark it not PII. Only approved selectors are saved.'
+          : 'Inspect this file’s columns, JSON/XML paths, HTML elements or extractable text. Approve the suggested rules and review any paths discovery could not classify.'}</Text>
       </div>
       <Group gap="xs">
         {current && canSave ? <>
           <Button size="xs" variant="default" disabled={!selected.length} onClick={() => bulk('APPROVED')}>Approve selected ({selected.length})</Button>
           <Button size="xs" variant="light" color="red" disabled={!selected.length} onClick={() => bulk('REJECTED')}>Mark selected not PII ({selected.length})</Button>
         </> : null}
-        <Button size="xs" variant={current ? 'subtle' : 'filled'} leftSection={<IconListSearch size={15} />} loading={busy === 'scan'} disabled={!canScan || busy !== null} onClick={() => void discover()}>{current ? 'Discover again' : 'Discover columns'}</Button>
+        <Button size="xs" variant={current ? 'subtle' : 'filled'} leftSection={<IconListSearch size={15} />} loading={busy === 'scan'} disabled={!canScan || busy !== null} onClick={() => void discover()}>{current ? 'Discover again' : 'Discover fields'}</Button>
       </Group>
     </div>
-    {!canScan && <Text size="xs" c="dimmed" px="md" pb="sm">Column discovery needs permission to run file masking.</Text>}
+    {!canScan && <Text size="xs" c="dimmed" px="md" pb="sm">File discovery needs permission to run file masking.</Text>}
     {error && <Alert mx="md" mb="sm" color="red" withCloseButton onClose={() => setError(null)}>{error}</Alert>}
     {current && <>
+      {current.format === 'DOCUMENT' && <Alert color="yellow" mx="md" mt="sm">Document discovery examines extracted text. Masking produces a text file, so layout and embedded objects are not preserved. Image-only pages need OCR.</Alert>}
       <div className={reviewStyles.filters}>
-        <Select aria-label="Filter findings by sheet" placeholder={current.format === 'EXCEL' ? 'All sheets' : 'All columns'} data={sheets} value={sheetFilter} onChange={setSheetFilter} searchable clearable nothingFoundMessage="No matching sheet" disabled={sheets.length < 2} />
+        <Select aria-label="Filter findings by section" placeholder={current.format === 'EXCEL' ? 'All sheets' : 'All sections'} data={sheets} value={sheetFilter} onChange={setSheetFilter} searchable clearable nothingFoundMessage="No matching section" disabled={sheets.length < 2} />
         <TextInput leftSection={<IconSearch size={15} />} aria-label="Search findings" placeholder="Search field, type or masking rule" value={search} onChange={event => setSearch(event.currentTarget?.value || '')} spellCheck={false} />
         <Select aria-label="Filter findings by PII type" placeholder="Any PII type" data={types} value={typeFilter} onChange={setTypeFilter} clearable searchable />
         <Select aria-label="Filter findings by status" placeholder="Any status" data={statuses} value={statusFilter} onChange={setStatusFilter} clearable />
@@ -175,8 +176,8 @@ export function ColumnDiscovery({ file, canScan, canSave, onSaved }: {
         onSelect={(id, checked) => setSelectedIds(ids => checked ? [...new Set([...ids, id])] : ids.filter(value => value !== id))}
       />
       <Group align="flex-end" p="md">
-        <TextInput label="Save approved columns as a masking profile" value={name} maxLength={200} disabled={!canSave || busy !== null} onChange={event => setName(event.currentTarget.value)} style={{ flex: 1 }} />
-        <Button leftSection={<IconShieldCheck size={16} />} loading={busy === 'save'} disabled={!canSave || !approved.length || !name.trim() || busy !== null} onClick={() => void save()}>Save {approved.length} approved column{approved.length === 1 ? '' : 's'}</Button>
+        <TextInput label="Save approved fields as a masking profile" value={name} maxLength={200} disabled={!canSave || busy !== null} onChange={event => setName(event.currentTarget.value)} style={{ flex: 1 }} />
+        <Button leftSection={<IconShieldCheck size={16} />} loading={busy === 'save'} disabled={!canSave || !approved.length || !name.trim() || busy !== null} onClick={() => void save()}>Save {approved.length} approved field{approved.length === 1 ? '' : 's'}</Button>
       </Group>
       <Text size="xs" c="dimmed" px="md" pb="md">{!canSave ? 'Approving columns needs masking-profile management permission.'
         : savedName ? 'Saved as "' + savedName + '" and selected for this run. Start masking when ready.'
