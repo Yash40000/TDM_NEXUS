@@ -31,6 +31,7 @@ const sampleValues: Record<string, string> = {
   LAST_NAME: 'Patel',
   COMPANY: 'Forge Bank',
   DATE_SHIFT: '2026-11-05',
+  AGE: '2026-11-15',
   DOB_AGE_BAND: '1987-04-12',
   CITY_STATE_ZIP: 'Austin, TX 73301',
   CHARACTER_MAP: 'DL-8451-2298',
@@ -115,7 +116,7 @@ export function MaskingStudioPage({ embedded = false }: { embedded?: boolean }) 
     if (!functions.includes(fn)) return;
     invalidate();
     const defaults = defaultMaskParamsForMap(fn, null);
-    setDraft({ functionName: fn, value: '', seed: '', param1: defaults.param1 || '', param2: defaults.param2 || '' });
+    setDraft({ functionName: fn, value: '', seed: '', param1: fn === 'AGE' ? '+5d' : defaults.param1 || '', param2: defaults.param2 || '' });
     setSamples([{ id: nextSample.current++, value: sampleValues[fn] || '', isNull: false }]);
     setRecent([fn, ...safeRecent.filter(value => value !== fn)].slice(0, 8));
     setTryOpen(true);
@@ -204,6 +205,7 @@ export function MaskingStudioPage({ embedded = false }: { embedded?: boolean }) 
       <Stack gap="md">
         <Text size="sm" c="dimmed">{functionSummary(selectedFunction)}</Text>
         <Text size="xs" c="dimmed">Use fictional samples. Inputs are sent to the TDM Nexus backend for preview. No source/target records are written by this page. A successful preview does not prove format compliance or referential integrity.</Text>
+        {selectedFunction === 'AGE' ? <Text size="xs" c="dimmed">Try +5d or -5d on the sample date. For ambiguous dates such as 03/04/2026, choose the Date format explicitly. Invalid dates now fail preview instead of appearing unchanged.</Text> : null}
         {!available ? <Alert color="red">This function is unavailable. Close this panel and reload the catalog; no substitute function will be used.</Alert> : null}
         <div className={styles.parameters}>
           <Text fw={700} size="sm" mb="sm">Configuration</Text>

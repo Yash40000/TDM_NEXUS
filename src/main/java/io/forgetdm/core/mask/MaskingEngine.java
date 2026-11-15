@@ -11,6 +11,7 @@ import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.time.LocalDate;
+import java.time.DateTimeException;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
@@ -673,17 +674,18 @@ public class MaskingEngine {
     }
 
     /**
-     * IBM-Optim-style AGE: shift every date by the SAME fixed amount, so intervals between rows and
-     * columns are preserved exactly — the classic way to make a copied environment's dates current
-     * ("age forward 1 year") or to de-identify DOBs while keeping cohort spacing. spec tokens:
+     * AGE applies the same configured calendar shift to each date. Day and week shifts preserve
+     * intervals; month and year shifts may clamp month ends or leap days. spec tokens:
      * "+1y -2m +3w +10d" (any subset, any order; no sign = plus). Applied in y→m→w→d order with
-     * calendar clamping (Jan 31 +1m → Feb 28/29), matching Optim's month-end rules. Values that don't
-     * parse as dates pass through unchanged — aging must never scramble non-date data. A timestamp's
-     * time-of-day suffix is preserved verbatim.
+     * calendar clamping (Jan 31 +1m → Feb 28/29). Invalid or ambiguous dates fail rather than
+     * appearing to have been masked while retaining the original value. A timestamp's time-of-day
+     * suffix is preserved verbatim.
      */
     private String age(String value, String spec, String fmt) {
         if (spec == null || spec.isBlank())
             throw new IllegalStateException("AGE needs a shift spec in param1, e.g. \"+1y\", \"-2m\", \"+1y -2m +10d\"");
+        if (!spec.trim().matches("(?i)(?:[+-]?\\d+\\s*[ymwd]\\s*)+"))
+            throw new IllegalStateException("AGE shift must contain only y/m/w/d tokens");
         long years = 0, months = 0, weeks = 0, days = 0;
         Matcher m = Pattern.compile("([+-]?\\d+)\\s*([ymwd])", Pattern.CASE_INSENSITIVE).matcher(spec.trim());
         boolean anyToken = false;
@@ -701,24 +703,42 @@ public class MaskingEngine {
             throw new IllegalStateException("AGE shift spec '" + spec + "' has no y/m/w/d tokens — e.g. \"+1y -2m +10d\"");
 
         String trimmed = value.trim();
-        DateTimeFormatter f = formatter(fmt, trimmed);
-        // full value first; else the leading date part of a timestamp (suffix kept verbatim)
         String datePart = trimmed, suffix = "";
+        if (trimmed.length() > 10 && (trimmed.charAt(10) == 'T' || trimmed.charAt(10) == ' ')) {
+            datePart = trimmed.substring(0, 10);
+            suffix = trimmed.substring(10);
+        } else if (trimmed.length() > 8 && trimmed.substring(0, 8).matches("\\d{8}")
+                && (trimmed.charAt(8) == 'T' || trimmed.charAt(8) == ' ')) {
+            datePart = trimmed.substring(0, 8);
+            suffix = trimmed.substring(8);
+        }
+        DateTimeFormatter f = ageFormatter(fmt, datePart);
         try {
             LocalDate d = LocalDate.parse(datePart, f);
-            return d.plusYears(years).plusMonths(months).plusWeeks(weeks).plusDays(days).format(f);
-        } catch (DateTimeParseException first) {
-            if (trimmed.length() > 10) {
-                datePart = trimmed.substring(0, 10);
-                suffix = trimmed.substring(10);
-                try {
-                    LocalDate d = LocalDate.parse(datePart, formatter(fmt, datePart));
-                    return d.plusYears(years).plusMonths(months).plusWeeks(weeks).plusDays(days)
-                            .format(formatter(fmt, datePart)) + suffix;
-                } catch (DateTimeParseException ignored) { /* fall through */ }
-            }
-            return value;   // not a date — never scramble
+            if (!d.format(f).equals(datePart)) throw new IllegalStateException("AGE sample is not a valid calendar date");
+            return d.plusYears(years).plusMonths(months).plusWeeks(weeks).plusDays(days).format(f) + suffix;
+        } catch (DateTimeException e) {
+            throw new IllegalStateException("AGE could not parse the value as a date; choose the matching Date format", e);
         }
+    }
+
+    private static DateTimeFormatter ageFormatter(String fmt, String value) {
+        if (fmt != null && !fmt.isBlank()) return formatter(fmt, value);
+        if (value.matches("\\d{8}")) return DateTimeFormatter.ofPattern("uuuuMMdd");
+        if (value.matches("\\d{2}[/\\-]\\d{2}[/\\-]\\d{4}")) {
+            char separator = value.charAt(2);
+            int first = Integer.parseInt(value.substring(0, 2));
+            int second = Integer.parseInt(value.substring(3, 5));
+            if (first <= 12 && second <= 12)
+                throw new IllegalStateException("AGE date is ambiguous; choose dd/MM/yyyy or MM/dd/yyyy in Date format");
+            if (first > 12 && second > 12)
+                throw new IllegalStateException("AGE sample is not a valid calendar date");
+            String pattern = first > 12 ? "dd" : "MM";
+            pattern += separator == '/' ? "/" : "-";
+            pattern += first > 12 ? "MM/yyyy" : "dd/yyyy";
+            return DateTimeFormatter.ofPattern(pattern);
+        }
+        return formatter(null, value);
     }
 
     private String dateShift(String salt, String value, String shiftSpec, String fmt, MaskContext ctx) {
