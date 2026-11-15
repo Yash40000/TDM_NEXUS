@@ -2772,6 +2772,15 @@ public class BusinessEntityEnterpriseService {
             String[] target = new String[]{parentTableRoot, parentColumnRoot};
             String[] prior = foreignKeyByLogicalColumn.putIfAbsent(childColumnRoot, target);
             if (prior != null && (!prior[0].equals(target[0]) || !prior[1].equals(target[1]))) {
+                // A single generated row per table makes transitive paths to the same
+                // parent value unambiguous. For multiple rows, independently allocated
+                // foreign keys could break a composite relationship, so keep blocking.
+                String priorRoot = syntheticForeignKeyRoot(prior[1], foreignKeyByLogicalColumn);
+                String targetRoot = syntheticForeignKeyRoot(target[1], foreignKeyByLogicalColumn);
+                if (priorRoot != null && priorRoot.equals(targetRoot)
+                        && logicalRows.getOrDefault(parentTableRoot, rowsPerTable) == 1
+                        && logicalRows.getOrDefault(prior[0], rowsPerTable) == 1
+                        && logicalRows.getOrDefault(childTableRoot, rowsPerTable) == 1) continue;
                 throw ApiException.bad("Synthetic column participates in conflicting parent relationships: "
                         + childTable + "." + mapText(relationship, "childColumn"));
             }
@@ -3046,6 +3055,18 @@ public class BusinessEntityEnterpriseService {
     private static String physicalTableKeyFromColumn(String columnKey) {
         int last = columnKey.lastIndexOf('\u001f');
         return last < 0 ? columnKey : columnKey.substring(0, last);
+    }
+
+    static String syntheticForeignKeyRoot(String column,
+                                          Map<String, String[]> foreignKeys) {
+        Set<String> visited = new HashSet<>();
+        String current = column;
+        while (visited.add(current)) {
+            String[] parent = foreignKeys.get(current);
+            if (parent == null) return current;
+            current = parent[1];
+        }
+        return null;
     }
 
     private static String syntheticIdentifier(String prefix, String stableKey) {

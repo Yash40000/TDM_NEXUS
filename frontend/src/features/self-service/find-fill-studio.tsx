@@ -18,6 +18,8 @@ type CandidateDetails = { candidateId: string; rootKey: Record<string, string | 
 type CandidateBinding = { applicationId: string; table: string; column: string };
 type IndexStatus = { snapshotId: string | null; entityId: number; environmentId: number; rootCount: number; rowCount: number; refreshedAt: string | null; current: boolean };
 type Adjustment = { id: string; previewId: string; candidateId: string; flowId: string; runId: string; status: string; count: number };
+type ProposedAdjustment = { candidateId: string; rootKey: Record<string, string | number>; flowId: string; inputs: Record<string, string | number | boolean>; reason: string };
+type Fulfillment = { id: string; status: string; initialAvailable: number; available: number; remaining: number; proposals: ProposedAdjustment[]; selectedCandidateIds: string[]; generateRemaining: boolean; nextAdjustment: number; currentPreviewId: string | null; activeRunId: string | null; generationId: string | null; finalPreviewId: string | null; reservationId: number | null; message: string; request: { count: number; scenario: string } };
 type FlowDetail = LinkedFlow & { definition: { inputs: Record<string, string | number | boolean | null>; candidateBindings?: Record<string, CandidateBinding> } };
 type FlowRun = { id: string; status: string; message?: string; completedRecords?: number; outputAvailable?: boolean };
 type TopUp = { id: string; previewId: string; plannedEntities: number; status: string; message: string; steps: { capsuleId: number; versionNo: number; previewRunId: number; executionRunId: number | null; status: string; message: string }[] };
@@ -62,12 +64,18 @@ export function FindFillStudio({ onOpenGeneration }: { onOpenGeneration: (id: st
   const [adjustmentInputs, setAdjustmentInputs] = useState<Record<string, string | number | boolean | null>>({});
   const [candidateSelections, setCandidateSelections] = useState<Record<string, string>>({});
   const [adjustment, setAdjustment] = useState<Adjustment | null>(null);
+  const [fulfillment, setFulfillment] = useState<Fulfillment | null>(null);
+  const [fulfillmentFlowId, setFulfillmentFlowId] = useState<string | null>(null);
+  const [plannedCandidates, setPlannedCandidates] = useState<string[]>([]);
+  const [generateRemaining, setGenerateRemaining] = useState(true);
   const fields = useQuery({ queryKey: ['find-fill-fields', entityId], queryFn: () => apiFetch<Field[]>(`${BASE}/fields/${entityId}`), enabled: Boolean(entityId) });
   const qaIndex = useQuery({ queryKey: ['find-fill-index', entityId, environmentId], queryFn: () => apiFetch<IndexStatus>(`${BASE}/index/${entityId}/${environmentId}`), enabled: Boolean(entityId && environmentId) });
   const flows = useQuery({ queryKey: ['find-fill-linked-flows', preview?.entityId], queryFn: () => apiFetch<LinkedFlow[]>('/api/api-flows'), enabled: Boolean(preview && preview.shortfall > 0 && can('datascope.read')) });
   const flowDetail = useQuery({ queryKey: ['find-fill-flow', adjustmentFlowId], queryFn: () => apiFetch<FlowDetail>(`/api/api-flows/${adjustmentFlowId}`), enabled: Boolean(adjustmentFlowId) });
   const candidateDetail = useQuery({ queryKey: ['find-fill-candidate', preview?.id, adjustmentCandidateId], queryFn: () => apiFetch<CandidateDetails>(`${BASE}/${preview?.id}/candidates/${adjustmentCandidateId}`), enabled: Boolean(preview?.id && adjustmentCandidateId) });
   const adjustmentRun = useQuery({ queryKey: ['find-fill-adjustment-run', adjustment?.runId], queryFn: () => apiFetch<FlowRun>(`/api/api-flows/runs/${adjustment?.runId}`), enabled: Boolean(adjustment?.runId), refetchInterval: (query) => ['RUNNING', 'APPROVED', 'PENDING_APPROVAL'].includes((query.state.data as FlowRun | undefined)?.status || '') ? 2000 : false });
+  const fulfillmentRun = useQuery({ queryKey: ['find-fill-fulfillment-run', fulfillment?.activeRunId], queryFn: () => apiFetch<FlowRun>(`/api/api-flows/runs/${fulfillment?.activeRunId}`), enabled: Boolean(fulfillment?.activeRunId), refetchInterval: (query) => ['RUNNING', 'APPROVED', 'PENDING_APPROVAL'].includes((query.state.data as FlowRun | undefined)?.status || '') ? 2000 : false });
+  const fulfillmentHistory = useQuery({ queryKey: ['find-fill-fulfillment-history'], queryFn: () => apiFetch<Fulfillment[]>(`${BASE}/fulfillments`) });
   const maskProfiles = useQuery({ queryKey: ['find-fill-mask-profiles'], queryFn: () => apiFetch<MaskProfile[]>('/api/unstructured/profiles'), enabled: can('unstructured.read') });
   const maskJob = useQuery({ queryKey: ['find-fill-mask-job', maskJobId], queryFn: () => apiFetch<MaskJob>(`/api/unstructured/jobs/${maskJobId}`), enabled: Boolean(maskJobId), refetchInterval: (query) => ['QUEUED', 'RUNNING'].includes((query.state.data as MaskJob | undefined)?.status || '') ? 2000 : false });
   const fieldOptions = useMemo(() => (fields.data || []).map((field) => ({ value: `${field.memberId}:${field.column}`, label: `${field.label} · ${field.column}` })), [fields.data]);
@@ -135,7 +143,7 @@ export function FindFillStudio({ onOpenGeneration }: { onOpenGeneration: (id: st
   };
 
   const search = async () => {
-    setError(null); setBusy('search'); setPreview(null); setTopUp(null); setAdjustment(null);
+    setError(null); setBusy('search'); setPreview(null); setTopUp(null); setAdjustment(null); setFulfillment(null);
     try {
       const result = await apiPost<Preview>(`${BASE}/search`, {
         entityId: Number(entityId), environmentId: Number(environmentId), count: Number(count),
@@ -221,6 +229,61 @@ export function FindFillStudio({ onOpenGeneration }: { onOpenGeneration: (id: st
           .map(([name, binding]) => [name, boundValue(name, binding)])) },
       });
       setAdjustment(created);
+    } catch (failure) { setError(errorText(failure)); }
+    finally { setBusy(null); }
+  };
+
+  const buildFulfillment = async () => {
+    if (!preview) return;
+    setError(null); setBusy('fulfillment-create');
+    try {
+      const plan = await apiPost<Fulfillment>(`${BASE}/fulfillments`, { previewId: preview.id, adjustmentFlowId: fulfillmentFlowId });
+      setFulfillment(plan); setPlannedCandidates(plan.proposals.map((item) => item.candidateId));
+      setGenerateRemaining(true); void fulfillmentHistory.refetch();
+    } catch (failure) { setError(errorText(failure)); }
+    finally { setBusy(null); }
+  };
+
+  const reviewFulfillment = async () => {
+    if (!fulfillment) return;
+    setError(null); setBusy('fulfillment-review');
+    try {
+      const plan = await apiPost<Fulfillment>(`${BASE}/fulfillments/${fulfillment.id}/review`, {
+        selectedCandidateIds: plannedCandidates, generateRemaining,
+      });
+      setFulfillment(plan); void fulfillmentHistory.refetch();
+    } catch (failure) { setError(errorText(failure)); }
+    finally { setBusy(null); }
+  };
+
+  const advanceFulfillment = async () => {
+    if (!fulfillment) return;
+    setError(null); setBusy('fulfillment-advance');
+    try {
+      setFulfillment(await apiPost<Fulfillment>(`${BASE}/fulfillments/${fulfillment.id}/advance`, {}));
+      void fulfillmentHistory.refetch();
+    } catch (failure) { setError(errorText(failure)); }
+    finally { setBusy(null); }
+  };
+
+  const advanceFulfillmentRun = async (action: 'approve' | 'launch') => {
+    if (!fulfillment?.activeRunId) return;
+    setError(null); setBusy(`fulfillment-${action}`);
+    try {
+      await apiPost<FlowRun>(`/api/api-flows/runs/${fulfillment.activeRunId}/${action}`, {});
+      await fulfillmentRun.refetch();
+    } catch (failure) { setError(errorText(failure)); }
+    finally { setBusy(null); }
+  };
+
+  const openFulfillment = async (id: string) => {
+    setError(null); setBusy('fulfillment-open');
+    try {
+      const plan = await apiFetch<Fulfillment>(`${BASE}/fulfillments/${id}`);
+      setFulfillment(plan);
+      setPlannedCandidates(plan.status === 'DRAFT' ? plan.proposals.map((item) => item.candidateId) : plan.selectedCandidateIds);
+      setGenerateRemaining(plan.generateRemaining);
+      if (plan.currentPreviewId) setPreview(await apiFetch<Preview>(`${BASE}/${plan.currentPreviewId}`));
     } catch (failure) { setError(errorText(failure)); }
     finally { setBusy(null); }
   };
@@ -314,6 +377,30 @@ export function FindFillStudio({ onOpenGeneration }: { onOpenGeneration: (id: st
         <Result value={preview.alreadyReservedCount} label="Held by others" />
         <Result value={preview.shortfall} label="Still needed" />
       </SimpleGrid>
+      <Paper withBorder radius="md" p="md" mt="md">
+        <Group justify="space-between" align="flex-start"><div><Text fw={800}>Fulfill this QA request</Text><Text size="sm" c="dimmed">One reviewed plan finds current data, adjusts eligible near matches, generates only the gap that still exists, then reserves the complete result.</Text></div><Badge variant="light" color="teal">Live count before each step</Badge></Group>
+        {!fulfillment ? <>
+          {preview.shortfall > 0 ? <Select searchable clearable mt="sm" label="Approved adjustment flow (optional)" description="Choose a linked flow to propose exact near-match changes. Leave empty to generate the missing records." placeholder="Search published flows" data={linkedFlows.map((flow) => ({ value: flow.id, label: `${flow.name} · v${flow.version}` }))} value={fulfillmentFlowId} onChange={setFulfillmentFlowId} /> : null}
+          <Group justify="flex-end" mt="sm"><Button loading={busy === 'fulfillment-create'} onClick={() => void buildFulfillment()}>Build one fulfillment plan</Button></Group>
+        </> : <Stack gap="sm" mt="sm">
+          <Group gap="xs"><Badge color={fulfillment.status === 'COMPLETED' ? 'green' : ['NEEDS_ATTENTION', 'INCOMPLETE'].includes(fulfillment.status) ? 'red' : 'blue'}>{fulfillment.status.replaceAll('_', ' ')}</Badge><Text size="sm">{fulfillment.available} available · {fulfillment.remaining} still needed of {fulfillment.request.count}</Text></Group>
+          <Text size="sm">{fulfillment.message}</Text>
+          {fulfillment.status === 'DRAFT' ? <>
+            {fulfillment.proposals.length ? <Stack gap={5}><Text size="sm" fw={700}>Proposed application adjustments</Text>{fulfillment.proposals.map((proposal) => <Checkbox key={proposal.candidateId} checked={plannedCandidates.includes(proposal.candidateId)} onChange={(event) => setPlannedCandidates((current) => event.currentTarget.checked ? [...current, proposal.candidateId] : current.filter((id) => id !== proposal.candidateId))} label={`${Object.entries(proposal.rootKey).map(([key, value]) => `${key} ${value}`).join(' · ')} · ${proposal.reason} · ${Object.entries(proposal.inputs).map(([key, value]) => `${key}=${value}`).join(', ')}`} />)}</Stack> : <Text size="sm" c="dimmed">No unambiguous adjustment was proposed. You can still use the separate manual adjustment option below.</Text>}
+            {fulfillment.remaining > 0 ? <Checkbox label="Generate only the gap left after adjustments" checked={generateRemaining} onChange={(event) => setGenerateRemaining(event.currentTarget.checked)} /> : null}
+            <Group justify="flex-end"><Button loading={busy === 'fulfillment-review'} onClick={() => void reviewFulfillment()}>Accept reviewed plan</Button></Group>
+          </> : null}
+          {fulfillment.activeRunId ? <Paper withBorder p="sm"><Text size="sm" fw={700}>Application adjustment · {fulfillmentRun.data?.status || 'Checking run'}</Text><Group gap="xs" mt="xs">
+            {fulfillmentRun.data?.status === 'PENDING_APPROVAL' && can('provision.approve') ? <Button size="sm" loading={busy === 'fulfillment-approve'} onClick={() => void advanceFulfillmentRun('approve')}>Approve frozen run</Button> : null}
+            {fulfillmentRun.data?.status === 'APPROVED' ? <Button size="sm" loading={busy === 'fulfillment-launch'} onClick={() => void advanceFulfillmentRun('launch')}>Launch approved run</Button> : null}
+            <Button component="a" href={`/flow-studio?flowId=${encodeURIComponent(fulfillment.proposals.find((item) => item.candidateId === fulfillment.selectedCandidateIds[fulfillment.nextAdjustment])?.flowId || '')}`} size="sm" variant="subtle">Inspect flow and run</Button>
+          </Group></Paper> : null}
+          {fulfillment.generationId ? <Button size="sm" variant="light" onClick={() => onOpenGeneration(fulfillment.generationId!)}>Review generation design and run</Button> : null}
+          {fulfillment.status === 'COMPLETED' && fulfillment.finalPreviewId ? <Button component="a" href={`${BASE}/${fulfillment.finalPreviewId}/manifest.csv`} leftSection={<IconDownload size={15} />}>Download reserved record manifest</Button> : null}
+          {!['DRAFT', 'COMPLETED', 'NEEDS_ATTENTION', 'INCOMPLETE'].includes(fulfillment.status) ? <Group justify="flex-end"><Button variant="light" loading={busy === 'fulfillment-advance'} onClick={() => void advanceFulfillment()}>{fulfillment.activeRunId || fulfillment.generationId ? 'Check run and continue' : 'Continue fulfillment'}</Button></Group> : null}
+        </Stack>}
+      </Paper>
+      <details style={{ marginTop: 16 }}><summary style={{ cursor: 'pointer', fontWeight: 650 }}>Individual reserve, adjust, generate and golden-copy actions</summary>
       <Group mt="lg" gap="sm">
         {preview.status === 'PREVIEW' && preview.availableCount > 0 ? <Button leftSection={<IconLock size={16} />} loading={busy === 'reserve'} onClick={() => void act('reserve')}>Reserve {preview.availableCount} connected entities</Button> : null}
         {preview.status === 'RESERVED' ? <Button variant="light" color="gray" loading={busy === 'release'} onClick={() => void act('release')}>Release reservation #{preview.reservationId}</Button> : null}
@@ -370,8 +457,10 @@ export function FindFillStudio({ onOpenGeneration }: { onOpenGeneration: (id: st
         {['SUCCEEDED', 'COMMITTED'].includes(topUp.status) ? <Alert color="green" mt="md" title="QA rows created">Search again to verify and reserve the new records. The original result remains an audit record.</Alert> : null}
         {['PARTIAL', 'UNCERTAIN', 'FAILED', 'BLOCKED'].includes(topUp.status) ? <Alert color="yellow" mt="md" title="Inspect before retrying">Review the recorded lifecycle run status. This plan will not replay uncertain writes.</Alert> : null}
       </Paper> : null}
+      </details>
     </Paper> : null}
 
+    {fulfillmentHistory.data?.length ? <Paper withBorder radius="lg" p="md"><Text fw={800} mb="sm">Recent fulfillment requests</Text><Stack gap="xs">{fulfillmentHistory.data.slice(0, 5).map((item) => <Group key={item.id} justify="space-between"><Text size="sm">{item.request.scenario.slice(0, 70)} · {item.available}/{item.request.count} · {item.status.toLowerCase().replaceAll('_', ' ')}</Text><Button size="xs" variant="subtle" loading={busy === 'fulfillment-open'} onClick={() => void openFulfillment(item.id)}>Open plan</Button></Group>)}</Stack></Paper> : null}
     {history.data?.length ? <Paper withBorder radius="lg" p="md"><Text fw={800} mb="sm">Recent searches</Text><Stack gap="xs">{history.data.slice(0, 8).map((item) => <Group key={item.id} justify="space-between"><Text size="sm">{item.availableCount} available · {item.shortfall} short · {item.status.toLowerCase()}</Text><Button size="xs" variant="subtle" leftSection={<IconArrowRight size={14} />} onClick={() => void open(item.id)}>Open</Button></Group>)}</Stack></Paper> : null}
     {can('unstructured.run') ? <Paper withBorder radius="lg" p="lg">
       <Group justify="space-between" align="flex-start"><div><Text fw={800}>Need a masked file instead?</Text><Text size="sm" c="dimmed">Use an active, approved masking profile. The file is handled by the governed file masking worker.</Text></div><Badge variant="light">File delivery</Badge></Group>
@@ -384,7 +473,7 @@ export function FindFillStudio({ onOpenGeneration }: { onOpenGeneration: (id: st
       {maskJob.data ? <Group justify="space-between" mt="md"><Text size="sm">{maskJob.data.originalFilename} · {maskJob.data.status} · {maskJob.data.progress}% · {maskJob.data.findingsCount} findings</Text>{maskJob.data.status === 'COMPLETED' ? <Button component="a" href={`/api/unstructured/jobs/${maskJob.data.id}/download`} size="sm" leftSection={<IconDownload size={15} />}>Download masked file</Button> : null}</Group> : null}
       {maskJob.data?.errorMessage ? <Alert color="red" mt="xs">{maskJob.data.errorMessage}</Alert> : null}
     </Paper> : null}
-    {(architectures.error || environments.error || fields.error || history.error) ? <Alert color="red" title="Search options could not load" icon={<IconRefresh size={16} />}>{errorText(architectures.error || environments.error || fields.error || history.error)}</Alert> : null}
+    {(architectures.error || environments.error || fields.error || history.error || fulfillmentHistory.error) ? <Alert color="red" title="Search options could not load" icon={<IconRefresh size={16} />}>{errorText(architectures.error || environments.error || fields.error || history.error || fulfillmentHistory.error)}</Alert> : null}
   </Stack>;
 }
 

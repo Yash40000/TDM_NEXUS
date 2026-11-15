@@ -26,6 +26,8 @@ import java.util.stream.Collectors;
 /** A reviewed, request-scoped design. No model output is executable until metadata and catalog validation pass. */
 @Service
 public class SelfServiceArchitectureGenerationService {
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.beans.factory.ObjectProvider<SelfServiceQaFulfillmentService> fulfillmentGuard;
     public record PreviewRequest(String scenario, Long entityId, Integer rootCount,
                                  String providerId, String modelId,
                                  @com.fasterxml.jackson.annotation.JsonProperty(access = com.fasterxml.jackson.annotation.JsonProperty.Access.WRITE_ONLY)
@@ -322,6 +324,10 @@ public class SelfServiceArchitectureGenerationService {
         AccessPrincipal caller = require("provision.run");
         require("synthetic.run");
         Design design = get(id);
+        if (fulfillmentGuard != null) {
+            var guard = fulfillmentGuard.getIfAvailable();
+            if (guard != null) guard.validateGenerationLaunch(id, design);
+        }
         if ("AWAITING_APPROVAL".equals(design.status())) {
             if (design.planId() == null || !"APPROVED".equalsIgnoreCase(
                     String.valueOf(enterprise.executionPlan(design.planId()).get("status"))))
@@ -439,7 +445,10 @@ public class SelfServiceArchitectureGenerationService {
         String generator;
         String p1 = null, p2 = null, reason;
         boolean review = column.structured();
-        if (column.structured()) {
+        if (column.structured() && type.startsWith("TIMESTAMP")) {
+            generator = "TIMESTAMP_RECENT"; p1 = "1440";
+            reason = "Timestamp semantics and timezone need review"; review = true;
+        } else if (column.structured()) {
             generator = null; reason = "Structured or unsupported field needs an explicit compatible rule";
         } else if (name.equals("id") || name.endsWith("_id") || name.endsWith("_key")
                 || name.equals("scenario_code")

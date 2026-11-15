@@ -19,6 +19,8 @@ public class ArchitectureDemoBank {
     static final String READER = "demo_reader";
     // Public fixture credential, read-only and valid only inside this isolated embedded database.
     static final String READER_PASSWORD = "fictional-demo-read-only";
+    static final String WRITER = "demo_writer";
+    static final String WRITER_PASSWORD = "fictional-demo-reviewed-writes";
     private final boolean configured;
     private final String jdbcUrl;
     private final BankingDemoApi api;

@@ -172,6 +172,9 @@ public class AccessControlFilter extends OncePerRequestFilter {
         }
         if (path.startsWith("/api/self-service")) {
             if (path.startsWith("/api/self-service/find-fill")) {
+                if (path.startsWith("/api/self-service/find-fill/fulfillments"))
+                    return read ? "datascope.read" : path.equals("/api/self-service/find-fill/fulfillments")
+                            ? "datascope.read" : "provision.run";
                 if (path.endsWith("/interpret")) return "assistant.use";
                 if (path.endsWith("/refresh")) return "datascope.manage";
                 if (read || path.endsWith("/search")) return "datascope.read";

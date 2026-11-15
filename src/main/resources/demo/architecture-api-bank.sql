@@ -25,3 +25,6 @@ CREATE TABLE IF NOT EXISTS api_flow_demo_idempotency (
 );
 CREATE USER IF NOT EXISTS demo_reader PASSWORD 'fictional-demo-read-only';
 GRANT SELECT ON api_flow_demo_customer, api_flow_demo_account, api_flow_demo_card TO demo_reader;
+-- Used only by reviewed QA generation into this separate fictional database.
+CREATE USER IF NOT EXISTS demo_writer PASSWORD 'fictional-demo-reviewed-writes';
+GRANT SELECT, INSERT ON api_flow_demo_customer, api_flow_demo_account, api_flow_demo_card TO demo_writer;

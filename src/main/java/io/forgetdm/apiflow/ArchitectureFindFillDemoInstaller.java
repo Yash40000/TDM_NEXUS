@@ -88,20 +88,56 @@ public class ArchitectureFindFillDemoInstaller {
             throw ApiException.conflict("The fictional QA connection was changed. It was not overwritten.");
         }
 
+        String writerName = "Architecture API bank QA generation" + suffix;
+        DataSourceEntity writer = sources.list().stream().filter(ds -> writerName.equals(ds.getName()))
+                .findFirst().orElse(null);
+        if (writer == null) {
+            writer = new DataSourceEntity();
+            writer.setName(writerName);
+            writer.setKind("H2");
+            writer.setJdbcUrl(bank.jdbcUrl());
+            writer.setUsername(ArchitectureDemoBank.WRITER);
+            writer.setPassword(ArchitectureDemoBank.WRITER_PASSWORD);
+            writer.setRole("TARGET");
+            writer.setEnvironment("QA");
+            writer.setTags("fictional,find-fill,qa,generation,v1");
+            writer.setVisibility("PRIVATE");
+            writer = sources.create(writer);
+        } else if (!bank.jdbcUrl().equals(writer.getJdbcUrl())
+                || !ArchitectureDemoBank.WRITER.equals(writer.getUsername())
+                || !List.of("TARGET", "BOTH").contains(writer.getRole())) {
+            throw ApiException.conflict("The fictional QA generation connection was changed. It was not overwritten.");
+        }
+
         String environmentName = "Architecture API bank QA" + suffix;
         final Long targetId = target.getId();
+        final Long writerId = writer.getId();
         var environment = environments.list().stream().filter(item -> environmentName.equals(item.name()))
                 .findFirst().orElse(null);
         if (environment == null) {
             environment = environments.save(null, new SaveRequest(environmentName,
                     "Fictional QA records for architecture Find & fill and approved API adjustment.",
                     100, 7, null, true, null, List.of(),
-                    List.of(new Route("demo-bank", targetId, "public"))));
-        } else if (environment.connections().stream().noneMatch(route ->
-                "demo-bank".equals(route.applicationKey())
-                        && Objects.equals(route.dataSourceId(), targetId)
-                        && "public".equalsIgnoreCase(route.schemaName()))) {
-            throw ApiException.conflict("The fictional QA environment route was changed. It was not overwritten.");
+                    List.of(new Route("demo-bank", writerId, "public"))));
+        } else {
+            boolean original = environment.connections().size() == 1
+                    && environment.connections().stream().anyMatch(route ->
+                    "demo-bank".equals(route.applicationKey())
+                            && Objects.equals(route.dataSourceId(), targetId)
+                            && "public".equalsIgnoreCase(route.schemaName()));
+            boolean upgraded = environment.connections().stream().anyMatch(route ->
+                    "demo-bank".equals(route.applicationKey())
+                            && Objects.equals(route.dataSourceId(), writerId)
+                            && "public".equalsIgnoreCase(route.schemaName()));
+            if (original) {
+                environment = environments.save(environment.id(), new SaveRequest(environment.name(),
+                        environment.description(), environment.maxEntitiesPerTask(),
+                        environment.maxReservationDays(), environment.defaultPolicyId(),
+                        environment.active(), environment.revision(), environment.members(),
+                        List.of(new Route("demo-bank", writerId, "public"))));
+            } else if (!upgraded) {
+                throw ApiException.conflict("The fictional QA environment route was changed. It was not overwritten.");
+            }
         }
 
         String flowName = "Architecture API demo - adjust connected QA card" + suffix;
@@ -120,7 +156,7 @@ public class ArchitectureFindFillDemoInstaller {
         return Map.of("entityId", entityId, "environmentId", environment.id(),
                 "statusFieldMemberId", statusMemberId,
                 "suggestedCount", Math.min(100, bank.activeCardCount() + 1),
-                "targetDataSourceId", target.getId(), "adjustmentFlow", flow,
+                "targetDataSourceId", writer.getId(), "adjustmentFlow", flow,
                 "fixtureOnly", true);
     }
 

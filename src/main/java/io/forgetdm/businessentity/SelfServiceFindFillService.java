@@ -245,9 +245,22 @@ public class SelfServiceFindFillService {
     }
 
     public SearchPreview search(SearchRequest request) {
+        return search(request, false);
+    }
+
+    /** Re-read QA targets for a coordinated fulfillment; a stale index must not set its deficit. */
+    public SearchPreview searchLive(SearchRequest request) {
+        return search(request, true);
+    }
+
+    SearchRequest requestForPreview(String id) {
+        return readRequest(previewRow(id));
+    }
+
+    private SearchPreview search(SearchRequest request, boolean forceLive) {
         AccessPrincipal actor = principal("datascope.read");
         validate(request);
-        Inspected inspected = inspect(request);
+        Inspected inspected = forceLive ? inspectLive(request) : inspect(request);
         String id = UUID.randomUUID().toString();
         try {
             jdbc.update("INSERT INTO self_service_find_fill_previews "
