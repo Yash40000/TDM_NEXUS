@@ -231,6 +231,72 @@ class SelfServiceFindFillServiceTest {
         verify(flows, times(1)).requestRun(eq("flow-1"), any());
     }
 
+    @Test void nearMatchAdjustmentOnlyAcceptsAConnectedPhysicalAccountKey() {
+        var definition = new ObjectMapper().createObjectNode();
+        definition.putObject("inputs").put("environmentId", 0).put("id", 0)
+                .put("accountId", 0).put("status", "ACTIVE");
+        definition.putObject("candidateBindings").putObject("accountId")
+                .put("applicationId", "cards").put("table", "accounts").put("column", "id");
+        definition.putArray("steps").addObject().put("method", "PUT")
+                .put("path", "/environments/{{input.environmentId}}/customers/{{input.id}}/accounts/{{input.accountId}}")
+                .putObject("body").put("status", "{{input.status}}");
+        when(flows.get("flow-2")).thenReturn(Map.of("entityId", 1L, "kind", "GENERATE",
+                "status", "PUBLISHED", "version", 1, "publishedVersion", 1,
+                "definition", definition));
+        when(flows.requestRun(eq("flow-2"), any())).thenReturn(Map.of("id", "run-2",
+                "status", "PENDING_APPROVAL"));
+        AccessContext.callAs(user, null, () -> {
+            service.refreshIndex(1L, 5L);
+            var preview = service.search(request());
+            var candidate = preview.nearMatches().stream()
+                    .filter(item -> Objects.equals(item.rootKey().get("id"), 2)).findFirst().orElseThrow();
+            var details = service.candidateDetails(preview.id(), candidate.id());
+            assertTrue(details.records().stream().anyMatch(record ->
+                    record.memberId() == 11L && Objects.equals(record.key().get("id"), 12)
+                            && "ACTIVE".equals(record.reviewedValues().get("Account status"))));
+            var wrong = new ObjectMapper().createObjectNode()
+                    .put("environmentId", 5).put("id", 2).put("accountId", 13).put("status", "ACTIVE");
+            assertThrows(ApiException.class, () -> service.requestAdjustment(preview.id(),
+                    new SelfServiceFindFillService.AdjustmentRequest(candidate.id(), "flow-2", wrong)));
+            verify(flows, never()).requestRun(anyString(), any());
+            jdbc.update("UPDATE qa.accounts SET customer_id=3 WHERE id=12");
+            assertThrows(ApiException.class, () -> service.candidateDetails(preview.id(), candidate.id()));
+            jdbc.update("UPDATE qa.accounts SET customer_id=2 WHERE id=12");
+            var valid = new ObjectMapper().createObjectNode()
+                    .put("environmentId", 5).put("id", 2).put("accountId", 12).put("status", "ACTIVE");
+            assertEquals("PENDING_APPROVAL", service.requestAdjustment(preview.id(),
+                    new SelfServiceFindFillService.AdjustmentRequest(candidate.id(), "flow-2", valid)).status());
+            return null;
+        });
+        verify(flows, times(1)).requestRun(eq("flow-2"), any());
+    }
+
+    @Test void connectedBindingCannotUseOnlyPartOfACompositePhysicalKey() {
+        account.setKeyColumns("id,customer_id");
+        var definition = new ObjectMapper().createObjectNode();
+        definition.putObject("inputs").put("environmentId", 0).put("id", 0)
+                .put("accountId", 0).put("status", "ACTIVE");
+        definition.putObject("candidateBindings").putObject("accountId")
+                .put("applicationId", "cards").put("table", "accounts").put("column", "id");
+        definition.putArray("steps").addObject().put("method", "PUT")
+                .put("path", "/environments/{{input.environmentId}}/customers/{{input.id}}/accounts/{{input.accountId}}")
+                .putObject("body").put("status", "{{input.status}}");
+        when(flows.get("flow-composite")).thenReturn(Map.of("entityId", 1L, "kind", "GENERATE",
+                "status", "PUBLISHED", "version", 1, "publishedVersion", 1,
+                "definition", definition));
+        AccessContext.callAs(user, null, () -> {
+            var preview = service.search(request());
+            var candidate = preview.nearMatches().stream()
+                    .filter(item -> Objects.equals(item.rootKey().get("id"), 2)).findFirst().orElseThrow();
+            var inputs = new ObjectMapper().createObjectNode()
+                    .put("environmentId", 5).put("id", 2).put("accountId", 12).put("status", "ACTIVE");
+            assertThrows(ApiException.class, () -> service.requestAdjustment(preview.id(),
+                    new SelfServiceFindFillService.AdjustmentRequest(candidate.id(), "flow-composite", inputs)));
+            return null;
+        });
+        verify(flows, never()).requestRun(anyString(), any());
+    }
+
     @Test void changedTargetInvalidatesPreviewBeforeAnyReservation() {
         AccessContext.callAs(user, null, () -> {
             var preview = service.search(request());

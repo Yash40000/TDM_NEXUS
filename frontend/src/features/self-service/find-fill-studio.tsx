@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Alert, Badge, Button, Checkbox, FileInput, Group, NumberInput, Paper, Select, SimpleGrid, Stack, Text, Textarea, TextInput, Title } from '@mantine/core';
+import { Alert, Badge, Button, Checkbox, FileInput, Group, NumberInput, Paper, ScrollArea, Select, SimpleGrid, Stack, Text, Textarea, TextInput, Title } from '@mantine/core';
 import { IconArrowRight, IconDownload, IconLock, IconPlus, IconRefresh, IconSearch, IconSparkles, IconTrash } from '@tabler/icons-react';
 import { apiFetch, apiFormPost, apiPost } from '@/lib/api';
 import { usePermissions } from '@/lib/use-permissions';
@@ -13,9 +13,12 @@ type Field = { memberId: number; column: string; label: string };
 type Condition = { memberId: number; column: string; operator: 'EQ' | 'NE'; value: string };
 type Preview = { id: string; entityId: number; environmentId: number; requestedCount: number; availableCount: number; shortfall: number; matchingCount: number; alreadyReservedCount: number; status: string; coverage: string; reservationId: number | null; generationId: string | null; expiresAt?: string | null; nearMatches: NearMatch[] };
 type NearMatch = { id: string; rootKey: Record<string, string | number>; matchedConditions: number; totalConditions: number; unmetCriteria: string[] };
+type CandidateRecord = { memberId: number; applicationId: string; tableName: string; key: Record<string, string | number>; reviewedValues: Record<string, string> };
+type CandidateDetails = { candidateId: string; rootKey: Record<string, string | number>; records: CandidateRecord[] };
+type CandidateBinding = { applicationId: string; table: string; column: string };
 type IndexStatus = { snapshotId: string | null; entityId: number; environmentId: number; rootCount: number; rowCount: number; refreshedAt: string | null; current: boolean };
 type Adjustment = { id: string; previewId: string; candidateId: string; flowId: string; runId: string; status: string; count: number };
-type FlowDetail = LinkedFlow & { definition: { inputs: Record<string, string | number | boolean | null> } };
+type FlowDetail = LinkedFlow & { definition: { inputs: Record<string, string | number | boolean | null>; candidateBindings?: Record<string, CandidateBinding> } };
 type FlowRun = { id: string; status: string; message?: string; completedRecords?: number; outputAvailable?: boolean };
 type TopUp = { id: string; previewId: string; plannedEntities: number; status: string; message: string; steps: { capsuleId: number; versionNo: number; previewRunId: number; executionRunId: number | null; status: string; message: string }[] };
 type MaskProfile = { id: number; name: string; status: string; versionNo: number };
@@ -57,11 +60,13 @@ export function FindFillStudio({ onOpenGeneration }: { onOpenGeneration: (id: st
   const [adjustmentFlowId, setAdjustmentFlowId] = useState<string | null>(null);
   const [adjustmentCandidateId, setAdjustmentCandidateId] = useState<string | null>(null);
   const [adjustmentInputs, setAdjustmentInputs] = useState<Record<string, string | number | boolean | null>>({});
+  const [candidateSelections, setCandidateSelections] = useState<Record<string, string>>({});
   const [adjustment, setAdjustment] = useState<Adjustment | null>(null);
   const fields = useQuery({ queryKey: ['find-fill-fields', entityId], queryFn: () => apiFetch<Field[]>(`${BASE}/fields/${entityId}`), enabled: Boolean(entityId) });
   const qaIndex = useQuery({ queryKey: ['find-fill-index', entityId, environmentId], queryFn: () => apiFetch<IndexStatus>(`${BASE}/index/${entityId}/${environmentId}`), enabled: Boolean(entityId && environmentId) });
   const flows = useQuery({ queryKey: ['find-fill-linked-flows', preview?.entityId], queryFn: () => apiFetch<LinkedFlow[]>('/api/api-flows'), enabled: Boolean(preview && preview.shortfall > 0 && can('datascope.read')) });
   const flowDetail = useQuery({ queryKey: ['find-fill-flow', adjustmentFlowId], queryFn: () => apiFetch<FlowDetail>(`/api/api-flows/${adjustmentFlowId}`), enabled: Boolean(adjustmentFlowId) });
+  const candidateDetail = useQuery({ queryKey: ['find-fill-candidate', preview?.id, adjustmentCandidateId], queryFn: () => apiFetch<CandidateDetails>(`${BASE}/${preview?.id}/candidates/${adjustmentCandidateId}`), enabled: Boolean(preview?.id && adjustmentCandidateId) });
   const adjustmentRun = useQuery({ queryKey: ['find-fill-adjustment-run', adjustment?.runId], queryFn: () => apiFetch<FlowRun>(`/api/api-flows/runs/${adjustment?.runId}`), enabled: Boolean(adjustment?.runId), refetchInterval: (query) => ['RUNNING', 'APPROVED', 'PENDING_APPROVAL'].includes((query.state.data as FlowRun | undefined)?.status || '') ? 2000 : false });
   const maskProfiles = useQuery({ queryKey: ['find-fill-mask-profiles'], queryFn: () => apiFetch<MaskProfile[]>('/api/unstructured/profiles'), enabled: can('unstructured.read') });
   const maskJob = useQuery({ queryKey: ['find-fill-mask-job', maskJobId], queryFn: () => apiFetch<MaskJob>(`/api/unstructured/jobs/${maskJobId}`), enabled: Boolean(maskJobId), refetchInterval: (query) => ['QUEUED', 'RUNNING'].includes((query.state.data as MaskJob | undefined)?.status || '') ? 2000 : false });
@@ -70,6 +75,14 @@ export function FindFillStudio({ onOpenGeneration }: { onOpenGeneration: (id: st
   const linkedFlows = (flows.data || []).filter((flow) => flow.entityId === preview?.entityId && flow.kind === 'GENERATE' && flow.status === 'PUBLISHED' && flow.version === flow.publishedVersion);
   const selectedCandidate = (preview?.nearMatches || []).find((item) => item.id === adjustmentCandidateId);
   const declaredInputs = flowDetail.data?.definition?.inputs || {};
+  const candidateBindings = flowDetail.data?.definition?.candidateBindings || {};
+  const boundOptions = (binding: CandidateBinding) => Array.from(new Set((candidateDetail.data?.records || [])
+    .filter((record) => record.applicationId === binding.applicationId && record.tableName === binding.table)
+    .flatMap((record) => Object.entries(record.key).filter(([column]) => canonical(column) === canonical(binding.column)).map(([, value]) => String(value)))));
+  const boundValue = (name: string, binding: CandidateBinding) => {
+    const options = boundOptions(binding);
+    return options.includes(candidateSelections[name]) ? candidateSelections[name] : options.length === 1 ? options[0] : null;
+  };
   const bindingNames = new Set<string>();
   if ('environmentId' in declaredInputs) bindingNames.add('environmentId');
   if (selectedCandidate) for (const key of Object.keys(selectedCandidate.rootKey)) {
@@ -77,9 +90,12 @@ export function FindFillStudio({ onOpenGeneration }: { onOpenGeneration: (id: st
       || (Object.keys(selectedCandidate.rootKey).length === 1 && 'id' in declaredInputs ? 'id' : undefined);
     if (name) bindingNames.add(name);
   }
+  Object.keys(candidateBindings).forEach((name) => bindingNames.add(name));
+  const unboundIdInputs = Object.keys(declaredInputs).filter((name) => name.endsWith('Id') && !bindingNames.has(name));
   const flowCanBind = Boolean(selectedCandidate && 'environmentId' in declaredInputs
     && Object.keys(selectedCandidate.rootKey).every((key) => Object.keys(declaredInputs).some((input) => canonical(input) === canonical(key))
-      || (Object.keys(selectedCandidate.rootKey).length === 1 && 'id' in declaredInputs)));
+      || (Object.keys(selectedCandidate.rootKey).length === 1 && 'id' in declaredInputs))
+    && !unboundIdInputs.length && Object.entries(candidateBindings).every(([name, binding]) => name in declaredInputs && Boolean(boundValue(name, binding))));
 
   useEffect(() => {
     if (!flowDetail.data || !selectedCandidate || !preview) return;
@@ -92,6 +108,8 @@ export function FindFillStudio({ onOpenGeneration }: { onOpenGeneration: (id: st
     }
     setAdjustmentInputs(next);
   }, [flowDetail.data, selectedCandidate?.id, preview?.id]);
+
+  useEffect(() => { setCandidateSelections({}); }, [selectedCandidate?.id, adjustmentFlowId, preview?.id]);
 
   const interpret = async () => {
     setError(null); setBusy('interpret'); setSuggestion(null);
@@ -198,7 +216,9 @@ export function FindFillStudio({ onOpenGeneration }: { onOpenGeneration: (id: st
     setError(null); setBusy('adjustment');
     try {
       const created = await apiPost<Adjustment>(`${BASE}/${preview.id}/adjustment`, {
-        candidateId: adjustmentCandidateId, flowId: adjustmentFlowId, inputs: adjustmentInputs,
+        candidateId: adjustmentCandidateId, flowId: adjustmentFlowId,
+        inputs: { ...adjustmentInputs, ...Object.fromEntries(Object.entries(candidateBindings)
+          .map(([name, binding]) => [name, boundValue(name, binding)])) },
       });
       setAdjustment(created);
     } catch (failure) { setError(errorText(failure)); }
@@ -312,11 +332,20 @@ export function FindFillStudio({ onOpenGeneration }: { onOpenGeneration: (id: st
           <Select searchable clearable label="Published application flow" placeholder={linkedFlows.length ? 'Search linked flows' : 'No linked published generation flow'} data={linkedFlows.map((flow) => ({ value: flow.id, label: `${flow.name} · v${flow.version}` }))} value={linkedFlows.some((flow) => flow.id === adjustmentFlowId) ? adjustmentFlowId : null} onChange={setAdjustmentFlowId} disabled={Boolean(adjustment)} />
         </SimpleGrid> : <Text size="sm" c="dimmed">No eligible near match was found. Review generation or a masked golden-copy top-up.</Text>}
         {selectedCandidate ? <Text size="xs" c="dimmed" mt="xs">Needs: {selectedCandidate.unmetCriteria.join('; ')}</Text> : null}
-        {flowDetail.data && selectedCandidate && !flowCanBind ? <Alert color="yellow" mt="sm">This flow needs declared environmentId and matching root-key inputs before it can adjust this QA record.</Alert> : null}
+        {candidateDetail.isLoading ? <Text size="sm" c="dimmed" mt="sm">Checking connected QA record keys…</Text> : null}
+        {candidateDetail.isError ? <Alert color="red" mt="sm">{errorText(candidateDetail.error)}</Alert> : null}
+        {candidateDetail.data ? <Paper withBorder p="sm" mt="sm"><Text size="xs" fw={700}>Connected records to review</Text>
+          <ScrollArea h={Math.min(180, Math.max(40, candidateDetail.data.records.length * 24))}>{candidateDetail.data.records.map((record, index) => <Text key={`${record.memberId}-${index}`} size="xs" c="dimmed">{record.applicationId} / {record.tableName} · {Object.entries(record.key).map(([key, value]) => `${key}: ${value}`).join(', ')}{Object.entries(record.reviewedValues).length ? ` · ${Object.entries(record.reviewedValues).map(([key, value]) => `${key}: ${value}`).join(', ')}` : ''}</Text>)}</ScrollArea>
+        </Paper> : null}
+        {flowDetail.data && selectedCandidate && !flowCanBind ? <Alert color="yellow" mt="sm">This flow needs the QA environment, selected entity key and explicit connected-record bindings. Select a connected record if more than one is available.</Alert> : null}
+        {flowDetail.data && selectedCandidate && Object.entries(candidateBindings).map(([name, binding]) => {
+          const options = boundOptions(binding);
+          return <Select key={name} searchable mt="sm" label={`${name} · ${binding.table}.${binding.column}`} description="Choose one connected record from the reviewed QA entity" data={options.map((value) => ({ value, label: value }))} value={boundValue(name, binding)} onChange={(value) => setCandidateSelections((current) => ({ ...current, [name]: value || '' }))} disabled={Boolean(adjustment) || options.length < 2} />;
+        })}
         {flowDetail.data && selectedCandidate && flowCanBind && !adjustment ? <Stack gap="xs" mt="md">
-          {Object.entries(declaredInputs).map(([name, defaultValue]) => {
+          {Object.entries(declaredInputs).filter(([name]) => !candidateBindings[name]).map(([name, defaultValue]) => {
             const locked = bindingNames.has(name);
-            const value = adjustmentInputs[name] ?? defaultValue;
+            const value = candidateBindings[name] ? boundValue(name, candidateBindings[name]) : adjustmentInputs[name] ?? defaultValue;
             if (typeof defaultValue === 'boolean') return <Checkbox key={name} label={name} checked={Boolean(value)} disabled={locked} onChange={(event) => setAdjustmentInputs((current) => ({ ...current, [name]: event.currentTarget.checked }))} />;
             if (typeof defaultValue === 'number') return <NumberInput key={name} label={name} value={typeof value === 'number' || typeof value === 'string' ? value : ''} readOnly={locked} onChange={(next) => setAdjustmentInputs((current) => ({ ...current, [name]: Number(next) }))} />;
             return <TextInput key={name} label={name} value={value == null ? '' : String(value)} readOnly={locked} onChange={(event) => setAdjustmentInputs((current) => ({ ...current, [name]: event.currentTarget.value }))} />;

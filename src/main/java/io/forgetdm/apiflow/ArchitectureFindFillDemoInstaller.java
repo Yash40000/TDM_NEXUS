@@ -104,7 +104,7 @@ public class ArchitectureFindFillDemoInstaller {
             throw ApiException.conflict("The fictional QA environment route was changed. It was not overwritten.");
         }
 
-        String flowName = "Architecture API demo - adjust selected QA card" + suffix;
+        String flowName = "Architecture API demo - adjust connected QA card" + suffix;
         var ids = jdbc.query("SELECT id FROM api_flow_definition WHERE owner_user_id=? AND name=? ORDER BY created_at",
                 (rs, n) -> rs.getString(1), actor.userId(), flowName);
         Map<String, Object> flow;
@@ -130,6 +130,10 @@ public class ArchitectureFindFillDemoInstaller {
         flow.put("maxRecords", 1);
         flow.putObject("inputs").put("environmentId", 1).put("id", "DEMO-CUS-SEED-001")
                 .put("cardId", "DEMO-CARD-SEED-001").put("status", "ACTIVE");
+        flow.putObject("candidateBindings").putObject("cardId")
+                .put("applicationId", "demo-bank")
+                .put("table", "api_flow_demo_card")
+                .put("column", "id");
         flow.putObject("generators");
         var steps = flow.putArray("steps");
         var adjust = steps.addObject().put("key", "adjust").put("label", "Adjust selected QA card")

@@ -20,7 +20,7 @@ public class FlowDefinitionValidator {
     public void validate(String kind, JsonNode d) {
         d = FlowAttachments.resolve(d);
         if (kind == null || !Set.of("GENERATE", "MINE", "AGENT").contains(kind)) throw ApiException.bad("Choose GENERATE, MINE or AGENT");
-        keys(d, Set.of("connectionId", "inputs", "generators", "steps", "output", "maxRecords", "graph", "resources", "attachments"), "Definition");
+        keys(d, Set.of("connectionId", "inputs", "generators", "steps", "output", "maxRecords", "graph", "resources", "attachments", "candidateBindings"), "Definition");
         FlowAttachments.agents(d);
         FlowConnectionCatalog.Connection connection = requiresConnection(d) || d.hasNonNull("connectionId")
                 && !d.path("connectionId").asText().isBlank() ? connections.require(d.path("connectionId").asText()) : null;
@@ -39,6 +39,24 @@ public class FlowDefinitionValidator {
         if (kind.equals("AGENT") && !d.path("generators").isEmpty()) throw ApiException.bad("Agent conversations cannot generate record batches");
         Set<String> inputs = FlowBindings.names(d.path("inputs")), generators = FlowBindings.names(d.path("generators"));
         inputs.forEach(FlowDefinitionValidator::identifier);
+        if (d.has("candidateBindings")) {
+            JsonNode bindings = d.path("candidateBindings");
+            if (!bindings.isObject() || bindings.size() > 30)
+                throw ApiException.bad("candidateBindings must be an object with at most 30 inputs");
+            bindings.fields().forEachRemaining(entry -> {
+                identifier(entry.getKey());
+                if (!inputs.contains(entry.getKey()))
+                    throw ApiException.bad("A connected-record binding must name a declared input");
+                JsonNode location = entry.getValue();
+                keys(location, Set.of("applicationId", "table", "column"), "Connected-record binding");
+                for (String field : List.of("applicationId", "table", "column")) {
+                    String value = location.path(field).asText();
+                    if (!location.path(field).isTextual() || value.isBlank() || value.length() > 128
+                            || !value.matches("[A-Za-z0-9_\\-]+"))
+                        throw ApiException.bad("Connected-record binding requires safe application, table and column names");
+                }
+            });
+        }
         FlowGraphCompiler.Plan plan = FlowGraphCompiler.compile(d);
         if (kind.equals("AGENT") && (!plan.graph() || plan.steps().values().stream().noneMatch(step -> FlowGraphCompiler.type(step).equals("AI_AGENT"))))
             throw ApiException.bad("An agent conversation requires a graph containing an AI_AGENT node");

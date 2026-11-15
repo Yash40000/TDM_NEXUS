@@ -89,6 +89,12 @@ public class SelfServiceFindFillController {
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(service.adjustmentForPreview(id));
     }
 
+    @GetMapping("/{id}/candidates/{candidateId}")
+    public ResponseEntity<?> candidate(@PathVariable String id, @PathVariable String candidateId) {
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore())
+                .body(service.candidateDetails(id, candidateId));
+    }
+
     @PostMapping("/{id}/adjustment")
     public ResponseEntity<?> requestAdjustment(@PathVariable String id,
             @RequestBody SelfServiceFindFillService.AdjustmentRequest request) {

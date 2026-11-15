@@ -22,6 +22,8 @@ class ArchitectureFindFillDemoInstallerTest {
         assertTrue(path.contains("{{input.environmentId}}"));
         assertTrue(path.contains("{{input.id}}"));
         assertTrue(path.contains("{{input.cardId}}"));
+        assertEquals("demo-bank", definition.path("candidateBindings").path("cardId").path("applicationId").asText());
+        assertEquals("api_flow_demo_card", definition.path("candidateBindings").path("cardId").path("table").asText());
         assertEquals("PUT", definition.path("steps").get(0).path("method").asText());
         assertEquals("GET", definition.path("steps").get(1).path("method").asText());
     }

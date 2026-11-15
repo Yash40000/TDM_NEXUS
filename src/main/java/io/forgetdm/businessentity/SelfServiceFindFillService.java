@@ -59,6 +59,10 @@ public class SelfServiceFindFillService {
     public record NearMatch(String id, Map<String, Object> rootKey, int matchedConditions,
                             int totalConditions, List<String> unmetCriteria) {}
     public record AdjustmentRequest(String candidateId, String flowId, JsonNode inputs) {}
+    public record CandidateRecord(Long memberId, String applicationId, String tableName,
+                                  Map<String, Object> key, Map<String, String> reviewedValues) {}
+    public record CandidateDetails(String candidateId, Map<String, Object> rootKey,
+                                   List<CandidateRecord> records) {}
     public record AdjustmentPlan(String id, String previewId, String candidateId, String flowId,
                                  String runId, String status, int count) {}
     public record IndexStatus(String snapshotId, Long entityId, Long environmentId, int rootCount,
@@ -436,6 +440,31 @@ public class SelfServiceFindFillService {
     }
 
     /** An explicit, frozen request to adjust one unreserved near match through a linked published flow. */
+    public CandidateDetails candidateDetails(String previewId, String candidateId) {
+        var preview = previewRow(previewId);
+        var candidate = verifiedNearMatch(preview, candidateId);
+        var context = context(readRequest(preview));
+        List<CandidateRecord> records = new ArrayList<>();
+        for (var member : context.members()) {
+            for (var key : candidate.footprint().getOrDefault(member.getId(), List.of())) {
+                if (records.size() >= 100)
+                    throw ApiException.conflict("This connected QA record is too large to review here. Narrow the search");
+                var row = candidate.found().get(member.getId()).values().stream()
+                        .filter(item -> sameKey(item.key(), key)).findFirst().orElseThrow();
+                Map<String, String> reviewed = new LinkedHashMap<>();
+                for (var field : context.allowed()) if (field.memberId().equals(member.getId())
+                        && field.reviewedNonPii()) {
+                    Object value = value(row.values(), field.column());
+                    if (value != null) reviewed.put(field.label(), String.valueOf(value)
+                            .substring(0, Math.min(200, String.valueOf(value).length())));
+                }
+                records.add(new CandidateRecord(member.getId(), member.getApplicationId(),
+                        member.getTableName(), key, Map.copyOf(reviewed)));
+            }
+        }
+        return new CandidateDetails(candidateId, candidate.root().key(), List.copyOf(records));
+    }
+
     @Transactional
     public AdjustmentPlan requestAdjustment(String previewId, AdjustmentRequest request) {
         AccessPrincipal actor = principal("provision.run");
@@ -456,19 +485,15 @@ public class SelfServiceFindFillService {
         var candidate = readNearMatches(preview).stream()
                 .filter(item -> item.id().equals(request.candidateId())).findFirst()
                 .orElseThrow(() -> ApiException.bad("Choose a near match from this search preview"));
-        var fresh = preview.get("index_snapshot_id") == null
-                ? inspectLive(search) : inspectFrozenNearMatch(search, candidate);
-        if (fresh.version() != ((Number) preview.get("architecture_version")).intValue()
-                || fresh.nearMatches().stream().noneMatch(item -> item.id().equals(candidate.id())
-                        && item.rootKey().equals(candidate.rootKey())))
-            throw ApiException.conflict("Near-match data or reservations changed. Search again before adjustment");
+        var live = verifiedNearMatch(preview, candidate.id());
         var flow = flows.get(request.flowId());
         if (!Objects.equals(flow.get("entityId"), search.entityId())
                 || !"GENERATE".equals(flow.get("kind"))
                 || !"PUBLISHED".equals(flow.get("status"))
                 || !Objects.equals(flow.get("version"), flow.get("publishedVersion")))
             throw ApiException.bad("Choose a current published application flow linked to this architecture");
-        JsonNode declared = ((JsonNode) flow.get("definition")).path("inputs");
+        JsonNode definition = (JsonNode) flow.get("definition");
+        JsonNode declared = definition.path("inputs");
         requireBoundInput(declared, request.inputs(), "environmentId", search.environmentId());
         List<String> immutableBindings = new ArrayList<>(List.of("environmentId"));
         for (var key : candidate.rootKey().entrySet()) {
@@ -483,7 +508,50 @@ public class SelfServiceFindFillService {
             requireBoundInput(declared, request.inputs(), inputName, key.getValue());
             immutableBindings.add(inputName);
         }
-        if (!usesBoundWriteStep(((JsonNode) flow.get("definition")).path("steps"), immutableBindings))
+        JsonNode candidateBindings = definition.path("candidateBindings");
+        var context = context(search);
+        Map<Long, Map<String, String>> connectedKeys = new LinkedHashMap<>();
+        if (candidateBindings.isObject()) for (var binding = candidateBindings.fields(); binding.hasNext();) {
+            var entry = binding.next();
+            String inputName = entry.getKey();
+            if (immutableBindings.contains(inputName))
+                throw ApiException.bad("A connected-record binding cannot replace a root or environment binding");
+            JsonNode location = entry.getValue();
+            var matchingMembers = context.members().stream().filter(member ->
+                    Objects.equals(member.getApplicationId(), location.path("applicationId").asText())
+                    && Objects.equals(member.getTableName(), location.path("table").asText())).toList();
+            if (matchingMembers.size() != 1)
+                throw ApiException.bad("A connected-record binding must identify one architecture member");
+            var member = matchingMembers.get(0);
+            String column = location.path("column").asText();
+            if (member.getKeyColumns() == null || !Arrays.stream(member.getKeyColumns().split(","))
+                    .map(String::trim).anyMatch(key -> key.equalsIgnoreCase(column)))
+                throw ApiException.bad("Connected-record binding must use a reviewed physical key column");
+            if (!declared.has(inputName) || !request.inputs().hasNonNull(inputName))
+                throw ApiException.bad("Flow input " + inputName + " must identify a connected record of the selected QA entity");
+            connectedKeys.computeIfAbsent(member.getId(), ignored -> new LinkedHashMap<>())
+                    .put(canonical(column), normalizedValue(request.inputs().get(inputName).asText()));
+            immutableBindings.add(inputName);
+        }
+        for (var bound : connectedKeys.entrySet()) {
+            var member = context.members().stream().filter(item -> item.getId().equals(bound.getKey()))
+                    .findFirst().orElseThrow();
+            var columns = Arrays.stream(member.getKeyColumns().split(","))
+                    .map(String::trim).toList();
+            if (!bound.getValue().keySet().containsAll(columns.stream()
+                    .map(SelfServiceFindFillService::canonical).toList())
+                    || live.footprint().getOrDefault(member.getId(), List.of()).stream().noneMatch(key ->
+                    columns.stream().allMatch(column -> value(key, column) != null
+                            && normalizedValue(String.valueOf(value(key, column)))
+                            .equals(bound.getValue().get(canonical(column))))))
+                throw ApiException.bad("Connected-record inputs must identify one complete physical row key in the selected QA entity");
+        }
+        for (var name = declared.fieldNames(); name.hasNext();) {
+            String inputName = name.next();
+            if (inputName.endsWith("Id") && !immutableBindings.contains(inputName))
+                throw ApiException.bad("Flow input " + inputName + " needs an explicit connected-record binding");
+        }
+        if (!usesBoundWriteStep(definition.path("steps"), immutableBindings))
             throw ApiException.bad("The linked flow must use the QA environment and selected record key in a write step before it can adjust a near match");
         String clientId = "ffadj_" + UUID.randomUUID().toString().replace("-", "");
         var run = flows.requestRun(request.flowId(),
@@ -496,6 +564,33 @@ public class SelfServiceFindFillService {
                 "preview=" + previewId + " flow=" + request.flowId() + " run=" + run.get("id"));
         return new AdjustmentPlan(id, previewId, candidate.id(), request.flowId(),
                 String.valueOf(run.get("id")), String.valueOf(run.get("status")), 1);
+    }
+
+    private LiveCandidate verifiedNearMatch(Map<String, Object> preview, String candidateId) {
+        requireSamePublishedArchitecture(preview);
+        SearchRequest search = readRequest(preview);
+        requireCurrentSnapshot(preview, search);
+        var expected = readNearMatches(preview).stream()
+                .filter(item -> item.id().equals(candidateId)).findFirst()
+                .orElseThrow(() -> ApiException.bad("Choose a near match from this search preview"));
+        var context = context(search);
+        var live = liveCandidate(context, expected.rootKey());
+        if (live == null || matches(context.selection(), live.found())
+                || !reservations.available(search.entityId(), search.environmentId(),
+                        live.footprint(), context.routes()))
+            throw ApiException.conflict("Near-match record changed or became reserved. Refresh and search again");
+        var checked = nearMatch(live.root(), context.selection(), live.found());
+        if (!checked.id().equals(expected.id()) || !checked.rootKey().equals(expected.rootKey())
+                || !checked.unmetCriteria().equals(expected.unmetCriteria()))
+            throw ApiException.conflict("Near-match criteria changed. Refresh and search again");
+        if (preview.get("index_snapshot_id") != null) {
+            var indexed = jdbc.queryForList("SELECT footprint_json FROM self_service_qa_search_roots "
+                    + "WHERE snapshot_id=? AND root_id=?", preview.get("index_snapshot_id"), rootId(expected.rootKey()));
+            if (indexed.size() != 1 || !sameFootprint(live.footprint(), parse(indexed.get(0).get("footprint_json"),
+                    new com.fasterxml.jackson.core.type.TypeReference<Map<Long, List<Map<String, Object>>>>() {})))
+                throw ApiException.conflict("Connected QA record keys changed. Refresh the index and search again");
+        }
+        return live;
     }
 
     public AdjustmentPlan adjustmentForPreview(String previewId) {
