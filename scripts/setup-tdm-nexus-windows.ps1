@@ -2,7 +2,8 @@ param(
     [string]$DatabaseUrl = 'jdbc:postgresql://localhost:5433/forgetdm',
     [string]$DatabaseUser = 'forgetdm',
     [ValidateRange(1, 65535)][int]$Port = 8088,
-    [string]$Profile = ''
+    [string]$Profile = '',
+    [switch]$ArchitectureApiDemo
 )
 
 $ErrorActionPreference = 'Stop'
@@ -28,7 +29,8 @@ if ($maskingSecret.Length -lt 32 -or $capsuleSecret.Length -lt 32) {
     Write-Warning 'An existing short secret was accepted to preserve data compatibility. Use 32+ character secrets for fresh installations.'
 }
 
-$settings = [ordered]@{ databaseUrl = $DatabaseUrl; databaseUser = $DatabaseUser; port = $Port; profile = $Profile }
+$settings = [ordered]@{ databaseUrl = $DatabaseUrl; databaseUser = $DatabaseUser; port = $Port;
+    profile = $Profile; architectureApiDemoEnabled = [bool]$ArchitectureApiDemo }
 $settings | ConvertTo-Json | Set-Content -LiteralPath $settingsPath -Encoding UTF8
 @{
     dbPassword = ConvertFrom-SecureString $dbPassword

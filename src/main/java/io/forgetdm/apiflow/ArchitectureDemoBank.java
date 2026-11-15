@@ -48,6 +48,11 @@ public class ArchitectureDemoBank {
         if (!api.enabled()) throw ApiException.bad("Enable FORGETDM_ARCHITECTURE_API_DEMO_ENABLED=true and restart the backend to install the isolated architecture/API demo.");
     }
     public boolean enabled() { return api.enabled(); }
+    int activeCardCount() {
+        requireEnabled();
+        return new JdbcTemplate(database).queryForObject(
+                "SELECT COUNT(*) FROM api_flow_demo_card WHERE status='ACTIVE'", Integer.class);
+    }
     String jdbcUrl() { return jdbcUrl; }
     BankingDemoApi api() { return api; }
     @PreDestroy public void stop() { api.stop(); }

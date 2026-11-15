@@ -27,6 +27,7 @@ import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.*;
+import java.util.stream.Collectors;
 
 /** Searches a registered test environment, then freezes only verified, connected record keys for review. */
 @Service
@@ -926,14 +927,21 @@ public class SelfServiceFindFillService {
                           Map<Long, Set<String>> columns, Map<Long, String> filters, List<Edge> edges,
                           Map<Long, LinkedHashMap<String, Row>> found) {
         int total = 1;
+        Map<Long, BusinessEntityMemberEntity> memberById = members.stream()
+                .collect(Collectors.toMap(BusinessEntityMemberEntity::getId, member -> member));
+        // Cyclic relationships are valid. Each directed edge needs each discovered source row once;
+        // re-querying all earlier rows on every pass makes multi-table graphs unnecessarily slow.
+        Map<Edge, Set<String>> visited = new HashMap<>();
         boolean changed;
         do {
             changed = false;
             for (var edge : edges) {
                 var sourceRows = new ArrayList<>(found.get(edge.fromId()).values());
                 var targetRows = found.get(edge.toId());
-                var target = members.stream().filter(m -> Objects.equals(m.getId(), edge.toId())).findFirst().orElseThrow();
+                var target = memberById.get(edge.toId());
+                Set<String> processed = visited.computeIfAbsent(edge, ignored -> new HashSet<>());
                 for (var sourceRow : sourceRows) {
+                    if (!processed.add(keyText(sourceRow.key()))) continue;
                     Object value = value(sourceRow.values(), edge.fromColumn());
                     if (value == null) continue;
                     for (var row : readRows(target, routes.get(target.getId()), targets.get(target.getId()),

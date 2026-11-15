@@ -161,6 +161,22 @@ public class BankingDemoApi {
                 }
                 if (payload == null || !payload.isObject()) throw problem(400, "A JSON object is required");
                 response = create(path.substring(PREFIX.length()), keys.get(0), payload);
+            } else if ("PUT".equals(method) && path.matches(java.util.regex.Pattern.quote(PREFIX)
+                    + "/environments/[0-9]{1,12}/customers/DEMO-CUS-[A-Za-z0-9-]{1,48}/cards/DEMO-CARD-[A-Za-z0-9-]{1,48}")) {
+                if (uri.getRawQuery() != null) throw problem(400, "Card adjustment does not accept query parameters");
+                List<String> keys = exchange.getRequestHeaders().get("Idempotency-Key");
+                if (keys == null || keys.size() != 1 || !keys.get(0).matches("[A-Za-z0-9_.:/-]{1,200}"))
+                    throw problem(400, "Idempotency-Key is required");
+                String contentType = exchange.getRequestHeaders().getFirst("Content-Type");
+                if (contentType == null || !contentType.toLowerCase(Locale.ROOT).split(";", 2)[0].trim().equals("application/json"))
+                    throw problem(415, "Content-Type must be application/json");
+                byte[] body = exchange.getRequestBody().readNBytes(MAX_BODY_BYTES + 1);
+                if (body.length > MAX_BODY_BYTES) throw problem(413, "Request body is too large");
+                JsonNode payload;
+                try { payload = json.reader().with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(body); }
+                catch (JsonProcessingException invalid) { throw problem(400, "A valid JSON object is required"); }
+                if (payload == null || !payload.isObject()) throw problem(400, "A JSON object is required");
+                response = adjustCard(path.substring(PREFIX.length()), keys.get(0), payload);
             } else if ("GET".equals(method) && (PREFIX + "/cards").equals(path)) {
                 response = listCards(query(uri.getRawQuery()));
             } else if ("GET".equals(method) && path.startsWith(PREFIX + "/cards/")) {
@@ -249,6 +265,45 @@ public class BankingDemoApi {
             jdbc.update("INSERT INTO api_flow_demo_idempotency(endpoint, key_hash, request_hash, response_status, response_body, created_at) VALUES (?, ?, ?, ?, ?, ?)",
                     endpoint, keyHash, requestHash, created.status, created.body, Timestamp.from(now));
             return created;
+        });
+    }
+
+    /** Fictional QA-only status adjustment, scoped to the exact customer and card. */
+    private synchronized Response adjustCard(String path, String key, JsonNode payload) {
+        String[] parts = path.split("/");
+        if (parts.length != 7) throw problem(404, "Demo card not found");
+        long environmentId;
+        try { environmentId = Long.parseLong(parts[2]); }
+        catch (NumberFormatException invalid) { throw problem(400, "Invalid QA environment"); }
+        if (environmentId < 1 || environmentId > 1_000_000) throw problem(400, "Invalid QA environment");
+        String customerId = parts[4], cardId = parts[6];
+        Map<String, String> fields = new TreeMap<>();
+        payload.fields().forEachRemaining(field -> {
+            if (!field.getValue().isTextual()) throw problem(400, "Card status must be text");
+            fields.put(field.getKey(), field.getValue().textValue());
+        });
+        requireFields(fields, Set.of("status"));
+        String selectedStatus = status(required(fields, "status", 10));
+        String keyHash = hash(key);
+        String requestHash = hash(path + ":" + selectedStatus);
+        return transactions.execute(transaction -> {
+            String endpoint = "/cards/adjust";
+            List<Map<String, Object>> prior = jdbc.query("SELECT request_hash,response_status,response_body FROM api_flow_demo_idempotency WHERE endpoint=? AND key_hash=?",
+                    (rs, n) -> Map.of("hash", rs.getString(1), "status", rs.getInt(2), "body", rs.getString(3)), endpoint, keyHash);
+            if (!prior.isEmpty()) {
+                if (!requestHash.equals(prior.get(0).get("hash"))) throw problem(409, "Idempotency-Key was already used for a different request");
+                return new Response((Integer) prior.get(0).get("status"), (String) prior.get(0).get("body"), true);
+            }
+            int changed = jdbc.update("UPDATE api_flow_demo_card SET status=? WHERE id=? AND customer_id=?",
+                    selectedStatus, cardId, customerId);
+            if (changed != 1) throw problem(404, "Card does not belong to the selected demo customer");
+            Map<String, Object> card = jdbc.query("SELECT * FROM api_flow_demo_card WHERE id=?", this::card, cardId).get(0);
+            Map<String, Object> result = new LinkedHashMap<>(card);
+            result.put("environmentId", environmentId);
+            Response updated = response(200, result);
+            jdbc.update("INSERT INTO api_flow_demo_idempotency(endpoint,key_hash,request_hash,response_status,response_body,created_at) VALUES (?,?,?,?,?,?)",
+                    endpoint, keyHash, requestHash, updated.status, updated.body, Timestamp.from(Instant.now()));
+            return updated;
         });
     }
 
@@ -392,6 +447,20 @@ public class BankingDemoApi {
         paths.put("/cards/{id}", Map.of("get", Map.of("operationId", "getCard", "parameters", List.of(
                 Map.of("name", "id", "in", "path", "required", true, "schema", Map.of("type", "string"))),
                 "responses", Map.of("200", Map.of("description", "Card with id, externalRef, accountId, customerId, status, createdAt")))));
+        paths.put("/environments/{environmentId}/customers/{customerId}/cards/{cardId}", Map.of("put", Map.of(
+                "operationId", "adjustCardStatusInFictionalQa",
+                "description", "Update one fictional QA card after a governed, environment and customer bound flow review",
+                "parameters", List.of(
+                        Map.of("name", "environmentId", "in", "path", "required", true, "schema", Map.of("type", "integer")),
+                        Map.of("name", "customerId", "in", "path", "required", true, "schema", Map.of("type", "string")),
+                        Map.of("name", "cardId", "in", "path", "required", true, "schema", Map.of("type", "string")),
+                        Map.of("name", "Idempotency-Key", "in", "header", "required", true, "schema", Map.of("type", "string"))),
+                "requestBody", Map.of("required", true, "content", Map.of("application/json", Map.of("schema", Map.of(
+                        "type", "object", "required", List.of("status"), "additionalProperties", false,
+                        "properties", Map.of("status", Map.of("type", "string", "enum", List.of("ACTIVE", "FAILED"))))))),
+                "responses", Map.of("200", Map.of("description", "Updated fictional card"),
+                        "404", Map.of("description", "Card is outside the selected customer"),
+                        "409", Map.of("description", "Idempotency key collision")))));
         return Map.of("openapi", "3.0.3", "info", Map.of("title", "Fictional Banking Demo API", "version", "1.0.0"),
                 "servers", List.of(Map.of("url", baseUri().toString())), "paths", paths,
                 "security", List.of(Map.of("bearerAuth", List.of())),

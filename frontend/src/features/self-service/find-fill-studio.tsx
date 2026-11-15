@@ -27,7 +27,7 @@ const BASE = '/api/self-service/find-fill';
 const errorText = (error: unknown) => error instanceof Error ? error.message : 'The request could not be completed.';
 
 export function FindFillStudio({ onOpenGeneration }: { onOpenGeneration: (id: string) => void }) {
-  const { can } = usePermissions();
+  const { can, isAdmin } = usePermissions();
   const architectures = useQuery({ queryKey: ['find-fill-architectures'], queryFn: () => apiFetch<Architecture[]>('/api/self-service/architecture-generation/architectures') });
   const environments = useQuery({ queryKey: ['find-fill-environments'], queryFn: () => apiFetch<Environment[]>('/api/environments') });
   const history = useQuery({ queryKey: ['find-fill-history'], queryFn: () => apiFetch<Preview[]>(BASE) });
@@ -140,6 +140,22 @@ export function FindFillStudio({ onOpenGeneration }: { onOpenGeneration: (id: st
     finally { setBusy(null); }
   };
 
+  const installDemo = async () => {
+    setError(null); setBusy('install-demo');
+    try {
+      const demo = await apiPost<{ entityId: number; environmentId: number; statusFieldMemberId: number; suggestedCount: number }>(
+        '/api/api-flows/demo/architecture/find-fill', {});
+      await Promise.all([architectures.refetch(), environments.refetch()]);
+      setEntityId(String(demo.entityId));
+      setEnvironmentId(String(demo.environmentId));
+      setScenario(`Find ${demo.suggestedCount} active cards in the fictional banking QA environment`);
+      setCount(demo.suggestedCount);
+      setConditions([{ memberId: demo.statusFieldMemberId, column: 'status', operator: 'EQ', value: 'ACTIVE' }]);
+      setPreview(null);
+    } catch (failure) { setError(errorText(failure)); }
+    finally { setBusy(null); }
+  };
+
   const act = async (action: 'reserve' | 'release' | 'extend' | 'generation') => {
     if (!preview) return;
     setError(null); setBusy(action);
@@ -230,7 +246,9 @@ export function FindFillStudio({ onOpenGeneration }: { onOpenGeneration: (id: st
     <Paper withBorder radius="lg" p="lg">
       <Group justify="space-between" align="flex-start" mb="md">
         <div><Title order={2}>Find data already in QA</Title><Text size="sm" c="dimmed">Search a registered test environment by reviewed business fields. Review the connected records before holding them.</Text></div>
-        <Badge variant="light" color="teal">Find → reserve → fill shortfall</Badge>
+        <Group gap="xs"><Badge variant="light" color="teal">Find → reserve → fill shortfall</Badge>
+          {isAdmin ? <Button size="xs" variant="light" loading={busy === 'install-demo'} onClick={() => void installDemo()}>Install fictional QA demo</Button> : null}
+        </Group>
       </Group>
       <SimpleGrid cols={{ base: 1, md: 2 }}>
         <Select searchable label="Entity Architecture" placeholder="Search published architectures" data={(architectures.data || []).map((item) => ({ value: String(item.entityId), label: `${item.name} · ${item.applicationCount} apps` }))} value={entityId} onChange={(value) => { setEntityId(value); setConditions([]); setMinimum({}); setUnresolved([]); setUnresolvedAcknowledged(false); setPreview(null); }} />

@@ -55,6 +55,18 @@ public class EntityArchitectureController {
         return service.edit(entityId);
     }
 
+    @GetMapping("/{entityId}/member-keys/repair-preview")
+    public EntityArchitectureService.MemberKeyRepairPreview previewMemberKeys(@PathVariable Long entityId) {
+        return service.previewMemberKeyRepair(entityId);
+    }
+
+    public record RepairRequest(int expectedVersion) {}
+    @PostMapping("/{entityId}/member-keys/repair")
+    public EntityArchitectureService.WorkspaceResponse repairMemberKeys(
+            @PathVariable Long entityId, @RequestBody RepairRequest request) {
+        return service.applyMemberKeyRepair(entityId, request.expectedVersion());
+    }
+
     @GetMapping("/{entityId}/versions")
     public List<EntityArchitectureService.VersionSummary> versions(@PathVariable Long entityId) {
         return service.listVersions(entityId);

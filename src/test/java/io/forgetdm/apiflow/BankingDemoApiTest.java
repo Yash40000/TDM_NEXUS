@@ -105,6 +105,25 @@ class BankingDemoApiTest {
     }
 
     @Test
+    void adjustsOnlyTheBoundFictionalCardAndReplaysOneApprovedWrite() throws Exception {
+        String path = "/environments/5/customers/DEMO-CUS-SEED-001/cards/DEMO-CARD-SEED-001";
+        assertEquals("FAILED", body(get("/cards/DEMO-CARD-SEED-001")).path("status").asText());
+        HttpResponse<String> changed = put(path, "adjust-seed-001", "ACTIVE");
+        assertEquals(200, changed.statusCode());
+        assertEquals(5, body(changed).path("environmentId").asInt());
+        assertEquals("ACTIVE", body(get("/cards/DEMO-CARD-SEED-001")).path("status").asText());
+        HttpResponse<String> replay = put(path, "adjust-seed-001", "ACTIVE");
+        assertEquals(changed.body(), replay.body());
+        assertEquals("true", replay.headers().firstValue("Idempotency-Replayed").orElseThrow());
+        assertEquals(409, put(path, "adjust-seed-001", "FAILED").statusCode());
+        assertEquals(404, put("/environments/5/customers/DEMO-CUS-SEED-002/cards/DEMO-CARD-SEED-001",
+                "adjust-wrong-customer", "FAILED").statusCode());
+        assertEquals(400, put(path, "adjust-invalid", "UNKNOWN").statusCode());
+        assertEquals("ACTIVE", body(get("/cards/DEMO-CARD-SEED-001")).path("status").asText());
+        assertEquals(1, count("api_flow_demo_idempotency"));
+    }
+
+    @Test
     void filtersAndPaginatesSixtyFailedFixturesStablyAcrossThreeHttpPages() throws Exception {
         String since = URLEncoder.encode(Instant.now().minus(7, ChronoUnit.DAYS).toString(), StandardCharsets.UTF_8);
         String cursor = "0";
@@ -272,6 +291,14 @@ class BankingDemoApiTest {
 
     private HttpResponse<String> post(String path, String key, Map<String, String> payload) throws Exception {
         return rawPost(path, key, json.writeValueAsString(payload), api.token());
+    }
+
+    private HttpResponse<String> put(String path, String key, String status) throws Exception {
+        return client.send(HttpRequest.newBuilder(URI.create(api.baseUri() + path))
+                .timeout(Duration.ofSeconds(10)).header("Content-Type", "application/json")
+                .header("Authorization", "Bearer " + api.token()).header("Idempotency-Key", key)
+                .PUT(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(Map.of("status", status)))).build(),
+                HttpResponse.BodyHandlers.ofString());
     }
 
     private HttpResponse<String> rawPost(String path, String key, String payload, String token) throws Exception {

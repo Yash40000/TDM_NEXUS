@@ -27,6 +27,8 @@ class EntityArchitectureServiceTest {
     private BusinessEntityArchitectureVersionRepository versions;
     private BusinessEntityService businessEntities;
     private BusinessEntityFilterValidator validator;
+    private BusinessEntityMemberRepository memberRepository;
+    private BusinessEntityReservationRepository reservationRepository;
     private AuditService audit;
     private ObjectMapper mapper;
     private EntityArchitectureService service;
@@ -37,9 +39,12 @@ class EntityArchitectureServiceTest {
         versions = mock(BusinessEntityArchitectureVersionRepository.class);
         businessEntities = mock(BusinessEntityService.class);
         validator = mock(BusinessEntityFilterValidator.class);
+        memberRepository = mock(BusinessEntityMemberRepository.class);
+        reservationRepository = mock(BusinessEntityReservationRepository.class);
         audit = mock(AuditService.class);
         mapper = new ObjectMapper();
-        service = new EntityArchitectureService(definitions, versions, businessEntities, validator, mapper, audit);
+        service = new EntityArchitectureService(definitions, versions, businessEntities, validator,
+                memberRepository, reservationRepository, mapper, audit);
 
         DataSourceEntity source = new DataSourceEntity();
         source.setId(10L);
@@ -126,6 +131,48 @@ class EntityArchitectureServiceTest {
         verify(businessEntities).compileArchitectureDataScopes(42L);
         verify(versions).save(argThat(version -> version.getVersionNo() == 2
                 && "PUBLISHED".equals(version.getLifecycleStatus())));
+    }
+
+    @Test
+    void repairsLegacyRelationshipKeysInPlaceWithAReviewableVersion() throws Exception {
+        var request = workspace();
+        var entity = draftEntity(request);
+        entity.setStatus("PUBLISHED"); entity.setCurrentVersionNo(4); entity.setPublishedVersionNo(4);
+        when(businessEntities.get(42L)).thenReturn(entity);
+        var core = new BusinessEntityMemberEntity();
+        core.setId(101L); core.setEntityId(42L); core.setApplicationId("core");
+        core.setDataSourceId(10L); core.setSchemaName("CORE"); core.setTableName("CUSTOMER");
+        core.setKeyColumns("customer_id");
+        var cards = new BusinessEntityMemberEntity();
+        cards.setId(102L); cards.setEntityId(42L); cards.setApplicationId("cards");
+        cards.setDataSourceId(10L); cards.setSchemaName("CARDS"); cards.setTableName("CUSTOMER");
+        cards.setKeyColumns("customer_id");
+        when(memberRepository.findByEntityIdOrderByOrdinalNoAscIdAsc(42L))
+                .thenReturn(List.of(core, cards));
+        when(validator.inspectTable(any(), eq("CORE"), eq("CUSTOMER"))).thenReturn(
+                new BusinessEntityFilterValidator.TableMetadata(Set.of("customer_id", "display_name"),
+                        Map.of("customer_id", Types.BIGINT, "display_name", Types.VARCHAR), List.of("customer_id")));
+        when(validator.inspectTable(any(), eq("CARDS"), eq("CUSTOMER"))).thenReturn(
+                new BusinessEntityFilterValidator.TableMetadata(Set.of("card_row_id", "customer_id", "display_name"),
+                        Map.of("card_row_id", Types.BIGINT, "customer_id", Types.BIGINT,
+                                "display_name", Types.VARCHAR), List.of("card_row_id")));
+
+        AccessContext.callAs(principal(7, false), null, () -> {
+            var preview = service.previewMemberKeyRepair(42L);
+            assertTrue(preview.ready());
+            assertFalse(preview.members().get(0).changed());
+            assertTrue(preview.members().get(1).changed());
+            assertThrows(ApiException.class, () -> service.applyMemberKeyRepair(42L, 3));
+            var result = service.applyMemberKeyRepair(42L, 4);
+            assertEquals("PUBLISHED", result.status());
+            assertEquals(6, result.currentVersionNo());
+            return null;
+        });
+        assertEquals(101L, core.getId());
+        assertEquals(102L, cards.getId());
+        assertEquals("card_row_id", cards.getKeyColumns());
+        verify(memberRepository).saveAllAndFlush(anyList());
+        verify(businessEntities, never()).replaceMembers(eq(42L), anyList());
     }
 
     @Test

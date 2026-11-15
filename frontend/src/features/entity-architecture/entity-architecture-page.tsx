@@ -10,6 +10,7 @@ import Link from 'next/link';
 
 import { useConfirm } from '@/components/confirm';
 import { apiFetch, apiPost, apiPut } from '@/lib/api';
+import { usePermissions } from '@/lib/use-permissions';
 import { keys } from '@/lib/keys';
 import type { DiscoveryGraph } from '@/features/pii-discovery/types';
 import { ApplicationDrawer } from './application-drawer';
@@ -52,6 +53,11 @@ const PLAN_MODE_STORAGE_KEY = 'forgetdm.entity-architecture.plan-mode';
 const DIRTY_STORAGE_KEY = 'forgetdm.entity-architecture.dirty';
 const HISTORY_SELECTION_KEY = 'forgetdmEntityArchitectureSelection';
 
+type MemberKeyRepairPreview = { entityId: number; version: number; ready: boolean; members: Array<{
+  memberId: number; applicationId: string; schema: string; table: string;
+  currentKey: string | null; physicalPrimaryKey: string | null; changed: boolean;
+}> };
+
 const PUBLISH_AUDIENCES: Array<{
   value: EntityArchitectureVisibility;
   label: string;
@@ -65,6 +71,7 @@ const PUBLISH_AUDIENCES: Array<{
 
 export function EntityArchitecturePage() {
   const queryClient = useQueryClient();
+  const { can } = usePermissions();
   const [applications, setApplications] = useLocalStorage<ApplicationSlice[]>({ key: STORAGE_KEY, defaultValue: [] });
   const [crossLinks, setCrossLinks] = useLocalStorage<CrossDatabaseLink[]>({ key: CROSS_LINK_STORAGE_KEY, defaultValue: [] });
   const [fieldRules, setFieldRules] = useLocalStorage<ArchitectureFieldRule[]>({ key: FIELD_RULE_STORAGE_KEY, defaultValue: [] });
@@ -91,6 +98,7 @@ export function EntityArchitecturePage() {
   const [tablePlanOpened, tablePlanWorkspace] = useDisclosure(false);
   const [operationOpened, operationWorkspace] = useDisclosure(false);
   const [versionsOpened, versionsModal] = useDisclosure(false);
+  const [keyRepairOpened, keyRepairModal] = useDisclosure(false);
   const [entityPickerOpened, entityPicker] = useDisclosure(false);
   const [publishAudienceOpened, publishAudienceModal] = useDisclosure(false);
   const [publishVisibility, setPublishVisibility] = useState<EntityArchitectureVisibility>('GROUP');
@@ -242,6 +250,11 @@ export function EntityArchitecturePage() {
     queryKey: ['entity-architectures', entityId, 'versions'],
     enabled: Boolean(entityId && versionsOpened),
     queryFn: () => apiFetch<EntityArchitectureVersionSummary[]>(`/api/entity-architectures/${entityId}/versions`)
+  });
+  const keyRepairQuery = useQuery({
+    queryKey: ['entity-architectures', entityId, 'key-repair'],
+    queryFn: () => apiFetch<MemberKeyRepairPreview>(`/api/entity-architectures/${entityId}/member-keys/repair-preview`),
+    enabled: keyRepairOpened && Boolean(entityId)
   });
 
   useEffect(() => {
@@ -425,6 +438,26 @@ export function EntityArchitecturePage() {
       notifications.show({ color: 'blue', title: 'Edit draft opened', message: 'Changes will create a new governed version when published.' });
     },
     onError: (error) => notifications.show({ color: 'red', title: 'Could not open edit mode', message: error instanceof Error ? error.message : 'Unexpected error' })
+  });
+
+  const repairMemberKeys = useMutation({
+    mutationFn: async () => {
+      if (!entityId || !keyRepairQuery.data) throw new Error('Review the row-key proposal first.');
+      return apiPost<EntityArchitectureWorkspace>(
+        `/api/entity-architectures/${entityId}/member-keys/repair`,
+        { expectedVersion: keyRepairQuery.data.version }
+      );
+    },
+    onSuccess: (repaired) => {
+      queryClient.setQueryData(['entity-architectures', repaired.entityId || entityId], repaired);
+      void queryClient.invalidateQueries({ queryKey: ['entity-architectures', repaired.entityId || entityId, 'versions'] });
+      void queryClient.invalidateQueries({ queryKey: ['entity-architectures', 'summaries'] });
+      void queryClient.invalidateQueries({ queryKey: ['entity-architectures', repaired.entityId || entityId, 'key-repair'] });
+      applyWorkspace(repaired, anchors);
+      keyRepairModal.close();
+      notifications.show({ color: 'green', title: 'Row keys repaired', message: 'Physical primary keys were published in a new version. Table and relationship identities were preserved.' });
+    },
+    onError: (error) => notifications.show({ color: 'red', title: 'Row-key repair stopped', message: error instanceof Error ? error.message : 'Review the source metadata and active reservations.' })
   });
 
   const saveApplication = (slice: ApplicationSlice) => {
@@ -1029,6 +1062,11 @@ export function EntityArchitecturePage() {
         </Stack>
       </Modal>
       <Modal opened={versionsOpened} onClose={versionsModal.close} title="Entity architecture versions" size="lg" centered>
+        {can('datascope.manage') && workspaceQuery.data?.status === 'PUBLISHED' ? <Group justify="flex-end" mb="sm">
+          <Button variant="light" size="sm" onClick={() => { versionsModal.close(); keyRepairModal.open(); }}>
+            Review physical row keys
+          </Button>
+        </Group> : null}
         {versionsQuery.isPending ? <Text size="sm" c="dimmed">Loading retained versions...</Text> : versionsQuery.isError ? <Alert color="red">Could not load architecture version history.</Alert> : (
           <Stack gap="xs">
             {(versionsQuery.data || []).map((version) => <div className="entity-architecture-version-row" key={version.versionNo}>
@@ -1038,6 +1076,28 @@ export function EntityArchitecturePage() {
             {!versionsQuery.data?.length ? <Text size="sm" c="dimmed">No retained versions are available.</Text> : null}
           </Stack>
         )}
+      </Modal>
+      <Modal opened={keyRepairOpened} onClose={repairMemberKeys.isPending ? () => undefined : keyRepairModal.close}
+        title="Review physical row keys" size="xl" centered>
+        {keyRepairQuery.isPending ? <Group><Loader size="sm" /><Text size="sm">Inspecting selected source tables...</Text></Group>
+          : keyRepairQuery.isError ? <Alert color="red" title="Could not inspect row keys">{keyRepairQuery.error instanceof Error ? keyRepairQuery.error.message : 'Source metadata is unavailable.'}</Alert>
+          : keyRepairQuery.data ? <Stack gap="sm">
+            <Text size="sm" c="dimmed">Relationship columns connect tables; physical primary keys identify individual rows. This repair preserves member IDs and publishes a new architecture version. Active reservations block the change.</Text>
+            <ScrollArea h={350} type="auto" offsetScrollbars>
+              <Stack gap="xs">
+                {keyRepairQuery.data.members.map((member) => <Group key={member.memberId} justify="space-between" wrap="nowrap" p="xs" style={{ border: '1px solid var(--mantine-color-default-border)', borderRadius: 8 }}>
+                  <div><Text fw={700} size="sm">{member.applicationId} / {member.table}</Text><Text size="xs" c="dimmed">{member.schema} · Member #{member.memberId}</Text></div>
+                  <div><Text size="xs">Saved: {member.currentKey || 'None'}</Text><Text size="xs" fw={700}>Physical PK: {member.physicalPrimaryKey || 'Not visible'}</Text></div>
+                  <Badge color={member.physicalPrimaryKey ? member.changed ? 'orange' : 'green' : 'red'} variant="light">{member.physicalPrimaryKey ? member.changed ? 'Update' : 'Already correct' : 'Blocked'}</Badge>
+                </Group>)}
+              </Stack>
+            </ScrollArea>
+            {!keyRepairQuery.data.ready ? <Alert color="red">Every selected table needs a visible physical primary key before row identities can be repaired.</Alert> : null}
+            <Group justify="flex-end"><Button variant="default" onClick={keyRepairModal.close}>Cancel</Button>
+              <Button color="teal" disabled={!keyRepairQuery.data.ready || !keyRepairQuery.data.members.some((member) => member.changed)}
+                loading={repairMemberKeys.isPending} onClick={() => repairMemberKeys.mutate()}>Publish repaired row keys</Button>
+            </Group>
+          </Stack> : null}
       </Modal>
     </main>
   );

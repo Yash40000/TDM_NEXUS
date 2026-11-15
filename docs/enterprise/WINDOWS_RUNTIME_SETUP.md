@@ -10,6 +10,7 @@ Use this when starting the packaged backend on this PC or installing it on anoth
    ```
 
    This changes execution policy for that process only. If an organization enforces signed scripts, use its approved signing process. The setup asks for the database password and the existing masking and capsule secrets without echoing them. Leave `-Profile` unset for PostgreSQL; the `demo` profile uses an in-memory H2 control database and is refused by this startup script.
+   For the optional, fictional architecture/API QA demo, add `-ArchitectureApiDemo`. This sets only a local runtime toggle; it is off by default. After startup, an administrator can install the demo from **Self-Service → Find & fill QA data**. The demo uses a separate H2 file and localhost HTTP API, not a production database.
 3. Start the backend in a separate terminal:
 
    ```powershell

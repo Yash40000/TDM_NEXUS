@@ -30,6 +30,7 @@ $env:FORGETDM_DB_USER = [string]$settings.databaseUser
 $env:FORGETDM_DB_PASS = Reveal-LocalSecret $secrets.dbPassword
 $env:FORGETDM_MASKING_SECRET = Reveal-LocalSecret $secrets.maskingSecret
 $env:FORGETDM_CAPSULE_SECRET = Reveal-LocalSecret $secrets.capsuleSecret
+$env:FORGETDM_ARCHITECTURE_API_DEMO_ENABLED = if ($settings.architectureApiDemoEnabled -eq $true) { 'true' } else { 'false' }
 
 $jarPath = Join-Path $root $Jar
 if (!(Test-Path -LiteralPath $jarPath)) { throw "Backend package missing: $jarPath" }

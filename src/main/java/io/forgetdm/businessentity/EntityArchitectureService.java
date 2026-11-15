@@ -37,6 +37,8 @@ public class EntityArchitectureService {
     private final BusinessEntityArchitectureVersionRepository versions;
     private final BusinessEntityService businessEntities;
     private final BusinessEntityFilterValidator filterValidator;
+    private final BusinessEntityMemberRepository memberRepository;
+    private final BusinessEntityReservationRepository reservationRepository;
     private final ObjectMapper mapper;
     private final AuditService audit;
 
@@ -44,12 +46,16 @@ public class EntityArchitectureService {
                                      BusinessEntityArchitectureVersionRepository versions,
                                      BusinessEntityService businessEntities,
                                      BusinessEntityFilterValidator filterValidator,
+                                     BusinessEntityMemberRepository memberRepository,
+                                     BusinessEntityReservationRepository reservationRepository,
                                      ObjectMapper mapper,
                                      AuditService audit) {
         this.definitions = definitions;
         this.versions = versions;
         this.businessEntities = businessEntities;
         this.filterValidator = filterValidator;
+        this.memberRepository = memberRepository;
+        this.reservationRepository = reservationRepository;
         this.mapper = mapper;
         this.audit = audit;
     }
@@ -219,6 +225,79 @@ public class EntityArchitectureService {
         audit.log(actor(), "ENTITY_ARCHITECTURE_EDIT",
                 "entity=" + entityId + " version=" + entity.getCurrentVersionNo());
         return response(entity, request);
+    }
+
+    public record MemberKeyProposal(Long memberId, String applicationId, String schema, String table,
+                                    String currentKey, String physicalPrimaryKey, boolean changed) {}
+    public record MemberKeyRepairPreview(Long entityId, int version, boolean ready,
+                                         List<MemberKeyProposal> members) {}
+
+    /** Review a legacy design's row identity without changing joins, data, or member IDs. */
+    public MemberKeyRepairPreview previewMemberKeyRepair(Long entityId) {
+        requireManage();
+        BusinessEntityDefinitionEntity entity = requireArchitecture(entityId);
+        requireStatus(entity, "PUBLISHED", "Repair row keys on a published architecture");
+        List<MemberKeyProposal> proposals = new ArrayList<>();
+        boolean ready = true;
+        for (BusinessEntityMemberEntity member : memberRepository.findByEntityIdOrderByOrdinalNoAscIdAsc(entityId)) {
+            DataSourceEntity source = businessEntities.requireAuthorizedDataSource(member.getDataSourceId());
+            List<String> physical = filterValidator.inspectTable(source, member.getSchemaName(),
+                    member.getTableName()).primaryKeyColumns();
+            String key = physical.isEmpty() ? null : String.join(",", physical);
+            if (key == null) ready = false;
+            proposals.add(new MemberKeyProposal(member.getId(), member.getApplicationId(),
+                    member.getSchemaName(), member.getTableName(), member.getKeyColumns(), key,
+                    key != null && !sameKeyColumns(member.getKeyColumns(), key)));
+        }
+        if (proposals.isEmpty()) ready = false;
+        return new MemberKeyRepairPreview(entityId, entity.getCurrentVersionNo(), ready, List.copyOf(proposals));
+    }
+
+    /** The previewed version is repaired atomically; historical member IDs and relationship definitions survive. */
+    @Transactional
+    public WorkspaceResponse applyMemberKeyRepair(Long entityId, int expectedVersion) {
+        requireManage();
+        requireArchitecture(entityId);
+        reservationRepository.lockEntity(entityId);
+        MemberKeyRepairPreview preview = previewMemberKeyRepair(entityId);
+        if (preview.version() != expectedVersion)
+            throw ApiException.conflict("Entity Architecture changed since the row-key preview");
+        if (!preview.ready())
+            throw ApiException.conflict("Every selected table needs a visible physical primary key before repair");
+        if (preview.members().stream().noneMatch(MemberKeyProposal::changed))
+            throw ApiException.conflict("All member row keys already match the physical primary keys");
+        if (reservationRepository.findByEntityIdAndStatus(entityId, "ACTIVE").stream()
+                .anyMatch(hold -> hold.getExpiresAt() != null && hold.getExpiresAt().isAfter(Instant.now())))
+            throw ApiException.conflict("Release active entity reservations before changing row identity");
+        Map<Long, String> proposed = preview.members().stream().collect(Collectors.toMap(
+                MemberKeyProposal::memberId, MemberKeyProposal::physicalPrimaryKey));
+        List<BusinessEntityMemberEntity> members = memberRepository.findByEntityIdOrderByOrdinalNoAscIdAsc(entityId);
+        if (members.size() != proposed.size())
+            throw ApiException.conflict("Entity members changed during row-key review");
+        for (BusinessEntityMemberEntity member : members) {
+            String key = proposed.get(member.getId());
+            if (key == null) throw ApiException.conflict("Entity members changed during row-key review");
+            member.setKeyColumns(key);
+        }
+        edit(entityId);
+        memberRepository.saveAllAndFlush(members);
+        WorkspaceResponse published = publish(entityId);
+        audit.log(actor(), "ENTITY_ARCHITECTURE_ROW_KEYS_REPAIRED",
+                "entity=" + entityId + " fromVersion=" + expectedVersion
+                        + " toVersion=" + published.currentVersionNo());
+        return published;
+    }
+
+    private static boolean sameKeyColumns(String a, String b) {
+        if (a == null) return false;
+        return Arrays.stream(a.split(",")).map(String::trim).map(String::toLowerCase).toList()
+                .equals(Arrays.stream(b.split(",")).map(String::trim).map(String::toLowerCase).toList());
+    }
+
+    private static void requireManage() {
+        if (AccessContext.current().isEmpty() ||
+                !AccessContext.current().orElseThrow().hasPermission("datascope.manage"))
+            throw ApiException.forbidden("Entity Architecture row-key repair requires manage permission");
     }
 
     public List<VersionSummary> listVersions(Long entityId) {
