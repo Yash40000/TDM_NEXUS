@@ -3,6 +3,8 @@ package io.forgetdm.selfservicedata;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.springframework.http.CacheControl;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.*;
 
 @RestController
@@ -14,6 +16,22 @@ public class ScenarioDataController {
     public record Confirmation(boolean confirmed) {}
     @GetMapping("/setup-flows") public ResponseEntity<?> setupFlows() { return noStore(setup.options()); }
     @GetMapping("/{id}/runs/{runId}") public ResponseEntity<?> receipt(@PathVariable String id, @PathVariable String runId) { return noStore(service.receipt(id, runId)); }
+    @GetMapping("/{id}/runs/{runId}/download")
+    public ResponseEntity<byte[]> download(@PathVariable String id, @PathVariable String runId,
+                                           @RequestParam(defaultValue = "json") String format) {
+        String selected = format.toLowerCase(java.util.Locale.ROOT);
+        if (!java.util.Set.of("json", "csv", "xlsx").contains(selected))
+            throw io.forgetdm.common.ApiException.bad("Choose JSON, CSV or XLSX");
+        byte[] body = ScenarioDataExport.render(service.receipt(id, runId), selected);
+        MediaType type = switch (selected) {
+            case "csv" -> new MediaType("text", "csv");
+            case "xlsx" -> MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+            default -> MediaType.APPLICATION_JSON;
+        };
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).contentType(type)
+                .header(HttpHeaders.CONTENT_DISPOSITION, "attachment; filename=\"generated-" + runId + "." + selected + "\"")
+                .header("X-Content-Type-Options", "nosniff").body(body);
+    }
     @PostMapping("/{id}/runs/{runId}/setup") public ResponseEntity<?> setup(@PathVariable String id, @PathVariable String runId, @RequestBody Confirmation request) { return noStore(setup.prepare(id, runId, request.confirmed())); }
     @GetMapping("/{id}/runs/{runId}/setup") public ResponseEntity<?> setupStatus(@PathVariable String id, @PathVariable String runId) { return noStore(setup.status(id, runId)); }
     @PostMapping("/{id}/runs/{runId}/setup/launch") public ResponseEntity<?> launchSetup(@PathVariable String id, @PathVariable String runId, @RequestBody Confirmation request) { return noStore(setup.launch(id, runId, request.confirmed())); }

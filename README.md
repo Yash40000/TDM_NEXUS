@@ -55,6 +55,8 @@ The updated backend and Flyway migration V111 are required.
 
 ## Architecture-optional test data
 
+**Self Service → Get test data** now compiles one reviewed request for generation, indexed existing data, captured-entity clone, or environment snapshot clone. Each run has a common durable receipt and one-use preview. Generated data supports JSON/CSV/XLSX download and optional approved API-flow, Kafka, HTTP, or Artemis JMS delivery. Only server-configured destinations are offered. See [data recipe and delivery design](docs/enterprise/DATA_RECIPE_AND_DELIVERY_DESIGN.md) for configuration and limits.
+
 **Self Service → Data from test cases** supports reviewed case decomposition,
 JSON Schema/OpenAPI import, reusable generation specifications and JSON downloads
 without a source database or manually drawn Entity Architecture. Database metadata

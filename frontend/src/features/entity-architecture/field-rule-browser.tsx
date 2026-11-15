@@ -1,13 +1,15 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, Badge, Button, Checkbox, Group, Loader, Modal, Text, TextInput } from '@mantine/core';
+import { Alert, Badge, Button, Checkbox, Group, Loader, Modal, Select, Text, TextInput } from '@mantine/core';
 import { IconAlertCircle, IconCheck, IconSearch } from '@tabler/icons-react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 
 import { apiFetch, apiPost } from '@/lib/api';
 import { findSpec, GeneratorParamFields, paramErrors, paramFields, summarizeParams } from '@/features/synthetic/components/generator-params';
 import type { GeneratorSpec } from '@/features/synthetic/types';
+import type { CatalogEntry } from '@/features/synthetic/types';
+import { catalogName } from '@/features/synthetic/utils';
 import './field-rule-browser.css';
 
 /** Generators that read other fields of a generated row. Entity Architecture runs stop at preflight for them. */
@@ -45,10 +47,11 @@ type Props = {
   disabled?: boolean;
   /** Synthetic generator registry with typed settings, so GENERATE uses the same inputs as Synthetic data. */
   generatorSpecs?: GeneratorSpec[];
+  availableColumns?: string[];
   onApply: (selection: { name: string | null; param1: string | null; param2: string | null }) => void;
 };
 
-export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2, fallbackItems, registryPending, registryError, restrictedTo, contextNote, disabled, generatorSpecs, onApply }: Props) {
+export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2, fallbackItems, registryPending, registryError, restrictedTo, contextNote, disabled, generatorSpecs, availableColumns = [], onApply }: Props) {
   const label = kind === 'MASK' ? 'Masking function' : 'Generator';
   const title = `Choose ${label.toLowerCase()} for ${column}`;
   const [opened, setOpened] = useState(false);
@@ -57,6 +60,7 @@ export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2
   const [compatibleOnly, setCompatibleOnly] = useState(true);
   const [candidate, setCandidate] = useState<string | null>(null);
   const [parameters, setParameters] = useState({ param1: '', param2: '' });
+  const [reference, setReference] = useState(emptyReference());
   const detailRef = useRef<HTMLElement>(null);
   const samplesRef = useRef<HTMLDivElement>(null);
   const preview = useMutation({
@@ -77,6 +81,27 @@ export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2
       if (!result || !Array.isArray(result.items)) throw new Error('Rule metadata is unavailable.');
       return result.items;
     }
+  });
+  const referenceMode = kind === 'GENERATE' && candidate === 'REFERENCE_TABLE';
+  const sourceQuery = useQuery({
+    queryKey: ['entity-reference-sources'],
+    enabled: opened && referenceMode,
+    queryFn: () => apiFetch<Array<{ id: number; name: string; kind?: string; role?: string }>>('/api/datasources')
+  });
+  const schemaQuery = useQuery({
+    queryKey: ['entity-reference-schemas', reference.sourceId],
+    enabled: opened && referenceMode && Boolean(reference.sourceId),
+    queryFn: () => apiFetch<CatalogEntry[]>(`/api/datasources/${reference.sourceId}/schemas`)
+  });
+  const tableQuery = useQuery({
+    queryKey: ['entity-reference-tables', reference.sourceId, reference.schema],
+    enabled: opened && referenceMode && Boolean(reference.sourceId && reference.schema),
+    queryFn: () => apiFetch<CatalogEntry[]>(`/api/datasources/${reference.sourceId}/tables?schema=${encodeURIComponent(reference.schema)}`)
+  });
+  const columnQuery = useQuery({
+    queryKey: ['entity-reference-columns', reference.sourceId, reference.schema, reference.table],
+    enabled: opened && referenceMode && Boolean(reference.sourceId && reference.schema && reference.table),
+    queryFn: () => apiFetch<CatalogEntry[]>(`/api/datasources/${reference.sourceId}/tables/${encodeURIComponent(reference.table)}/columns?schema=${encodeURIComponent(reference.schema)}`)
   });
   const items = useMemo(() => {
     const unique = new Map<string, FieldRuleCatalogItem>();
@@ -99,9 +124,13 @@ export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2
   const typedSpec = kind === 'GENERATE' && selected ? findSpec(generatorSpecs || [], selected.name) : null;
   const typedFields = typedSpec && Array.isArray(typedSpec.params) ? paramFields(typedSpec) : null;
   const storedSpec = kind === 'GENERATE' && value ? findSpec(generatorSpecs || [], value) : null;
-  const storedSummary = storedSpec && Array.isArray(storedSpec.params) ? summarizeParams(paramFields(storedSpec), param1, param2).text : null;
+  const storedSummary = value === 'REFERENCE_TABLE'
+    ? (() => { const binding = parseReferenceBinding(param1); return binding.column ? `${binding.schema}.${binding.table}.${binding.column} · ${param2 || 'CYCLE'}${binding.inputField ? ` by ${binding.inputField}` : ''}` : 'Choose a reference table and column'; })()
+    : storedSpec && Array.isArray(storedSpec.params) ? summarizeParams(paramFields(storedSpec), param1, param2).text : null;
   const rowDerived = kind === 'GENERATE' && Boolean(selected && ROW_DERIVED_GENERATORS.has(selected.name.toUpperCase()));
-  const missingRequired = typedFields
+  const missingRequired = referenceMode ? !reference.sourceId || !reference.schema || !reference.table || !reference.column
+    || ((parameters.param2 || 'CYCLE').startsWith('MATCH_') && (!reference.matchColumn || !reference.inputField))
+    : typedFields
     ? Object.keys(paramErrors(typedFields, parameters.param1, parameters.param2)).length > 0
     : selected?.parameters.some((parameter) => parameter.required && !String(parameters[parameter.key as keyof typeof parameters] || '').trim());
   const unsupportedRequired = selected?.parameters.filter((parameter) => parameter.required && parameter.key !== 'param1' && parameter.key !== 'param2') || [];
@@ -119,6 +148,12 @@ export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2
     preview.reset();
     setCandidate(name);
     setParameters(name === value ? { param1: param1 || '', param2: param2 || '' } : { param1: '', param2: '' });
+    setReference(name === value && name === 'REFERENCE_TABLE' ? parseReferenceBinding(param1) : emptyReference());
+  }
+
+  function changeReference(next: ReturnType<typeof emptyReference>, mode = parameters.param2 || 'CYCLE') {
+    setReference(next);
+    setParameters({ param1: referenceBinding(next, mode), param2: mode });
   }
 
   return <div className="field-rule-choice">
@@ -136,6 +171,7 @@ export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2
         setCompatibleOnly(true);
         setCandidate(value);
         setParameters({ param1: param1 || '', param2: param2 || '' });
+        setReference(value === 'REFERENCE_TABLE' ? parseReferenceBinding(param1) : emptyReference());
         preview.reset();
         setOpened(true);
       }}
@@ -183,7 +219,21 @@ export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2
               {selected.dependencies?.length ? <div><Text size="xs" fw={700}>Dependencies</Text>{selected.dependencies.map((dependency) => <Text key={dependency} size="sm">{dependency}</Text>)}</div> : null}
               {selected.example ? <div className="field-rule-browser-example"><Text size="xs" c="dimmed">Illustrative example · not a preview</Text><Text size="sm">{selected.example}</Text></div> : null}
               <div className="field-rule-browser-parameters"><Text fw={700} size="sm">Parameters</Text>
-                {rowDerived ? <Text size="sm" c="dimmed">Configured in a Synthetic data design, where the other fields of the row exist.</Text> : typedFields ? <GeneratorParamFields fields={typedFields} param1={parameters.param1} param2={parameters.param2}
+                {referenceMode ? <>
+                  <Text size="sm" c="dimmed">Choose the separate table that owns the original value. The run reads up to 10,000 non-null rows and does not save their values in the plan.</Text>
+                  {[sourceQuery, schemaQuery, tableQuery, columnQuery].some((query) => query.isError)
+                    ? <Alert color="red" py="xs">Reference metadata could not be loaded. Check access to the source connection and retry opening this rule.</Alert> : null}
+                  <Select label="Reference data source" searchable data={(sourceQuery.data || []).filter((source) => ['SOURCE', 'BOTH'].includes(String(source.role || '').toUpperCase())).map((source) => ({ value: String(source.id), label: source.name }))} value={reference.sourceId || null} onChange={(sourceId) => changeReference({ ...emptyReference(), sourceId: sourceId || '' })} />
+                  <Select label="Schema" searchable data={(schemaQuery.data || []).map((item) => catalogName(item, 'schema')).filter(Boolean)} value={reference.schema || null} onChange={(schema) => changeReference({ ...reference, schema: schema || '', table: '', column: '', matchColumn: '' })} disabled={!reference.sourceId} />
+                  <Select label="Lookup table" searchable data={(tableQuery.data || []).map((item) => catalogName(item, 'table')).filter(Boolean)} value={reference.table || null} onChange={(table) => changeReference({ ...reference, table: table || '', column: '', matchColumn: '' })} disabled={!reference.schema} />
+                  <Select label="Original value column" searchable data={(columnQuery.data || []).map((item) => catalogName(item, 'column')).filter(Boolean)} value={reference.column || null} onChange={(column) => changeReference({ ...reference, column: column || '' })} disabled={!reference.table} />
+                  <Select label="Selection or lookup mode" data={[{ value: 'CYCLE', label: 'Read once · cycle through values' }, { value: 'FIRST', label: 'Read once · first value' }, ...(availableColumns.length ? [{ value: 'MATCH_BEFORE', label: 'Read once · match each generated row' }, { value: 'MATCH_EACH', label: 'Query source for each generated row (up to 1,000)' }] : [])]} value={parameters.param2 || 'CYCLE'} allowDeselect={false} onChange={(mode) => changeReference(reference, mode || 'CYCLE')} />
+                  {(parameters.param2 || 'CYCLE').startsWith('MATCH_') && <>
+                    <Select label="Source match column" searchable data={(columnQuery.data || []).map((item) => catalogName(item, 'column')).filter(Boolean)} value={reference.matchColumn || null} onChange={(matchColumn) => changeReference({ ...reference, matchColumn: matchColumn || '' })} disabled={!reference.table} />
+                    <Select label="Generated match field" description="This field is generated first; its value finds the matching source row." searchable data={availableColumns.filter((name) => name !== column)} value={reference.inputField || null} onChange={(inputField) => changeReference({ ...reference, inputField: inputField || '' })} />
+                  </>}
+                  <Text size="xs" c="dimmed">If this field is a foreign key, the referenced records must also exist in the destination database. A unique target column cannot repeat an original value.</Text>
+                </> : rowDerived ? <Text size="sm" c="dimmed">Configured in a Synthetic data design, where the other fields of the row exist.</Text> : typedFields ? <GeneratorParamFields fields={typedFields} param1={parameters.param1} param2={parameters.param2}
                   onChange={(patch) => setParameters((current) => ({ ...current, ...patch }))} /> : <>
                   {supportedParameters.map((parameter) => <TextInput key={parameter.key} label={parameter.label} required={parameter.required} description={parameter.required ? 'Required' : 'Optional'} placeholder={parameter.placeholder || ''} value={parameters[parameter.key as keyof typeof parameters]} onChange={(event) => { const next = event.currentTarget.value; setParameters((current) => ({ ...current, [parameter.key]: next })); }} />)}
                   {!supportedParameters.length ? <Text size="sm" c="dimmed">No configurable parameters are listed for this rule.</Text> : null}
@@ -192,7 +242,7 @@ export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2
                 {unsupportedRequired.length ? <Text size="xs" c="red">This rule requires configuration not supported in this field editor: {unsupportedRequired.map((parameter) => parameter.label).join(', ')}. Configure it through its governed design instead.</Text> : null}
               </div>
               <div ref={samplesRef} className="field-rule-browser-samples">
-                <Group justify="space-between"><Text fw={700} size="sm">Test the rule</Text><Button size="xs" variant="light" disabled={selected.compatibility === 'INCOMPATIBLE' || rowDerived || Boolean(missingRequired)} loading={preview.isPending && previewCurrent} onClick={() => preview.mutate({ kind, name: selected.name, ...parameters, dataType, count: 3 })}>Try with sample data</Button></Group>
+                <Group justify="space-between"><Text fw={700} size="sm">Test the rule</Text><Button size="xs" variant="light" disabled={selected.compatibility === 'INCOMPATIBLE' || rowDerived || referenceMode || Boolean(missingRequired)} loading={preview.isPending && previewCurrent} onClick={() => preview.mutate({ kind, name: selected.name, ...parameters, dataType, count: 3 })}>Try with sample data</Button></Group>
                 <Text size="xs" c="dimmed">Uses fabricated values only. No source database reads, hosted AI, or saved data changes.</Text>
                 {previewCurrent && preview.isError ? <Alert color="yellow" py="xs">Preview is unavailable. Your mapping has not changed. {preview.error instanceof Error ? preview.error.message : 'Try again later.'}</Alert> : null}
                 {previewCurrent && preview.data ? <div aria-live="polite">
@@ -215,4 +265,20 @@ export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2
       </div>
     </Modal>
   </div>;
+}
+
+function parseReferenceBinding(binding?: string | null) {
+  const parts = (binding || '').split('|');
+  return parts.length === 4 || parts.length === 6
+    ? { sourceId: parts[0], schema: parts[1], table: parts[2], column: parts[3], matchColumn: parts[4] || '', inputField: parts[5] || '' }
+    : emptyReference();
+}
+
+function emptyReference() { return { sourceId: '', schema: '', table: '', column: '', matchColumn: '', inputField: '' }; }
+
+function referenceBinding(reference: ReturnType<typeof emptyReference>, mode: string) {
+  if (!reference.sourceId || !reference.schema || !reference.table || !reference.column) return '';
+  const base = [reference.sourceId, reference.schema, reference.table, reference.column];
+  return mode.startsWith('MATCH_') && reference.matchColumn && reference.inputField
+    ? [...base, reference.matchColumn, reference.inputField].join('|') : base.join('|');
 }

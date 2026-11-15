@@ -2801,6 +2801,14 @@ public class BusinessEntityEnterpriseService {
             Map<String, Object> selected = compatibleGeneratorRule(generated);
             String generator = required(mapText(selected, "generator"), "Generator for "
                     + mapText(selected, "table") + "." + mapText(selected, "column"));
+            if ("REFERENCE_TABLE".equalsIgnoreCase(generator) && generated.stream().anyMatch(rule -> {
+                String status = upperDefault(mapText(rule, "piiStatus"), "");
+                return Set.of("APPROVED", "ACCEPTED", "CONFIRMED", "MANUAL").contains(status)
+                        || (status.isEmpty() && blank(mapText(rule, "piiType")) != null);
+            })) {
+                throw ApiException.bad("Original reference values cannot be used for a field classified as PII: "
+                        + mapText(selected, "table") + "." + mapText(selected, "column"));
+            }
             String logicalColumnRoot = entry.getKey();
             String tableRoot = logicalTableByColumnRoot.get(logicalColumnRoot);
             String[] foreignKey = foreignKeyByLogicalColumn.get(logicalColumnRoot);
@@ -4068,7 +4076,12 @@ public class BusinessEntityEnterpriseService {
         // Row-derived generators read other fields of a generated row; an entity copy has no such row, so
         // they would write NULL. Say so before the run instead of after it.
         List<String> rowDerived = "SYNTHETIC".equals(canonicalOperation(operation)) ? List.of()
-                : rowDerivedGeneratorFields(resolveFieldActions(architecture.fieldRules(), operation), false);
+                : resolveFieldActions(architecture.fieldRules(), operation).stream()
+                .filter(rule -> "GENERATE".equalsIgnoreCase(mapText(rule, "executionAction")))
+                .filter(rule -> "REFERENCE_TABLE".equalsIgnoreCase(mapText(rule, "generator"))
+                        || !hasCopySafeSyntheticGenerator(rule))
+                .map(rule -> mapText(rule, "table") + "." + mapText(rule, "column"))
+                .toList();
         checks.add(rowDerived.isEmpty()
                 ? preflight("FIELD_ACTION_MODE", "PASSED",
                         "Provisioning will use explicit " + mode + " actions; unconfigured fields resolve to PASSTHROUGH.")
@@ -4170,7 +4183,7 @@ public class BusinessEntityEnterpriseService {
     }
 
     static final String ROW_DERIVED_MESSAGE = "Row-derived generators (TEMPLATE, COPY, CASE, DATE_AFTER, LOOKUP, API) "
-            + "are not run by Entity Architecture operations yet; choose a standalone generator for: ";
+            + "and REFERENCE_TABLE are unavailable in source-copy operations; use synthetic generation for: ";
 
     /** GENERATE rules whose generator reads other row fields (and, when asked, ones with no generator at all). */
     private static List<String> rowDerivedGeneratorFields(List<Map<String, Object>> rules, boolean includeMissing) {
@@ -5131,7 +5144,8 @@ public class BusinessEntityEnterpriseService {
             if (!approvedPii) continue;
             String action = upperDefault(rule.get("executionAction") == null ? null
                     : String.valueOf(rule.get("executionAction")), "PASSTHROUGH");
-            if ("PASSTHROUGH".equals(action)) return false;
+            if ("PASSTHROUGH".equals(action) || "GENERATE".equals(action)
+                    && "REFERENCE_TABLE".equalsIgnoreCase(String.valueOf(rule.get("generator")))) return false;
         }
         return true;
     }

@@ -612,14 +612,17 @@ public class BusinessEntityReleasePreviewService {
                     for (Map<String, Object> rule : columnRules) {
                         String action = ruleAction(rule);
                         actions.add(action);
-                        protectedValue |= SAFE_SENSITIVE_ACTIONS.contains(action);
+                        boolean safeAction = SAFE_SENSITIVE_ACTIONS.contains(action)
+                                && !("GENERATE".equals(action)
+                                && "REFERENCE_TABLE".equalsIgnoreCase(text(rule.get("generator"))));
+                        protectedValue |= safeAction;
                         String piiType = text(rule.get("piiType"));
                         String piiStatus = upper(text(rule.get("piiStatus")), "");
                         boolean sensitive = !REJECTED_PII.contains(piiStatus)
                                 && (piiType != null || APPROVED_PII.contains(piiStatus)
                                 || Boolean.TRUE.equals(rule.get("pii")));
                         pii |= sensitive;
-                        if (sensitive && !SAFE_SENSITIVE_ACTIONS.contains(action)) redact = true;
+                        if (sensitive && !safeAction) redact = true;
                         if (piiType != null) piiTypes.add(piiType);
                         String dependencyGroup = text(rule.get("dependencyGroup"));
                         if (dependencyGroup != null) domains.add("dep:" + fold(dependencyGroup));

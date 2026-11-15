@@ -23,6 +23,7 @@ import { ScenarioDataStudio } from './scenario-data-studio';
 import { LinkedBankingStudio } from './linked-banking-studio';
 import { ArchitectureGenerationStudio } from './architecture-generation-studio';
 import { FindFillStudio } from './find-fill-studio';
+import { DataRecipeWorkspace } from './data-recipe-workspace';
 import { RequirementLibrary } from './requirement-library';
 import { useRequirementList } from './requirement-hooks';
 
@@ -250,8 +251,9 @@ export function SelfServicePage() {
         {canRead && !canUseRequirementStudio ? <MetricsStrip metrics={metricsQuery.data} /> : null}
         {canRead ? <QueryErrorBanner errors={[catalogQuery.error, ordersQuery.error, metricsQuery.error]} onRetry={() => Promise.all([catalogQuery.refetch(), ordersQuery.refetch(), metricsQuery.refetch()])} title="Self-service workspace could not be loaded" /> : null}
 
-        <Tabs value={activeTab || (canUseRequirementStudio ? 'requirements' : canRead ? 'catalog' : 'manage')} onChange={setActiveTab} className="selfx-tabs">
+        <Tabs value={activeTab || (canRead ? 'data-request' : canUseRequirementStudio ? 'requirements' : 'manage')} onChange={setActiveTab} className="selfx-tabs">
           <Tabs.List>
+            {canRead ? <Tabs.Tab value="data-request" leftSection={<IconDatabase size={15} />}>Get test data</Tabs.Tab> : null}
             {canUseRequirementStudio ? <Tabs.Tab value="find-fill" leftSection={<IconSearch size={15} />}>Find &amp; fill QA data</Tabs.Tab> : null}
             {canUseRequirementStudio ? <Tabs.Tab value="architecture-generation" leftSection={<IconSparkles size={15} />}>Generate from request</Tabs.Tab> : null}
             {canRead ? <Tabs.Tab value="test-data" leftSection={<IconCode size={15} />}>Data from test cases</Tabs.Tab> : null}
@@ -263,6 +265,7 @@ export function SelfServicePage() {
             {canManage ? <Tabs.Tab value="manage" leftSection={<IconAdjustments size={15} />}>Catalog management</Tabs.Tab> : null}
           </Tabs.List>
 
+          {canRead ? <Tabs.Panel value="data-request" pt="md"><DataRecipeWorkspace onOpenAdvanced={setActiveTab} /></Tabs.Panel> : null}
           {canUseRequirementStudio ? <Tabs.Panel value="find-fill" pt="md"><FindFillStudio onOpenGeneration={(id) => { setGenerationDesignId(id); setActiveTab('architecture-generation'); }} /></Tabs.Panel> : null}
           {canUseRequirementStudio ? <Tabs.Panel value="architecture-generation" pt="md"><ArchitectureGenerationStudio initialDesignId={generationDesignId} /></Tabs.Panel> : null}
           {canRead ? <Tabs.Panel value="test-data" pt="md">{activeTab === 'test-data' ? <ScenarioDataStudio /> : null}</Tabs.Panel> : null}

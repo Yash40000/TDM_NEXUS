@@ -87,6 +87,7 @@ public final class GeneratorConfiguration {
                     if (choice.isBlank()) throw bad(fn + " must not contain empty choices");
             }
             case "COPY", "LOOKUP" -> required(p1, fn + " requires a referenced column");
+            case "REFERENCE_TABLE" -> ReferenceTableSpec.parse(p1, p2);
             case "DATE_AFTER" -> {
                 required(p1, "DATE_AFTER requires a referenced date column");
                 if (p2 != null && !p2.trim().matches("(?i)\\d{1,9}\\s*[mhd]?"))

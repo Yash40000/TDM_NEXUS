@@ -42,7 +42,7 @@ public class EntityRuleCatalogService {
     private static final Set<String> DECIMAL_GENERATORS = words("LATITUDE LONGITUDE CURRENCY_USD RISK_SCORE DECIMAL_RANGE PERCENT NORMAL_DECIMAL");
     private static final Set<String> DATE_GENERATORS = words("DOB_ADULT DATE_OF_BIRTH DATE_RECENT DATE_BETWEEN DATE_FUTURE DATE_AFTER");
     private static final Set<String> CONTEXT_GENERATORS = words("API TEMPLATE COPY LOOKUP CASE DATE_AFTER");
-    private static final Set<String> REQUIRED_GENERATOR_PARAM1 = words("API TEMPLATE COPY LOOKUP CASE DATE_AFTER PATTERN");
+    private static final Set<String> REQUIRED_GENERATOR_PARAM1 = words("API TEMPLATE COPY LOOKUP CASE DATE_AFTER PATTERN REFERENCE_TABLE");
 
     public Response catalog(String kind, String query, String dataType, boolean compatibleOnly) {
         String selectedKind = normalizeKind(kind, true);
@@ -227,7 +227,7 @@ public class EntityRuleCatalogService {
                     case "BOOLEAN", "BOOLEAN_WEIGHTED" -> "BOOLEAN,TEXT";
                     case "JSON_OBJECT" -> "JSON,TEXT";
                     case "NULL" -> "ANY";
-                    case "LITERAL", "ENUM", "WEIGHTED", "SEQUENCE", "PADDED_SEQUENCE", "API", "COPY", "CASE", "LOOKUP", "TEMPLATE" -> "CONFIGURED";
+                    case "LITERAL", "ENUM", "WEIGHTED", "SEQUENCE", "PADDED_SEQUENCE", "API", "COPY", "CASE", "LOOKUP", "TEMPLATE", "REFERENCE_TABLE" -> "CONFIGURED";
                     default -> "";
                 };
         if (GeneratorPacks.contains(name)) {
@@ -244,6 +244,7 @@ public class EntityRuleCatalogService {
         Metadata meta = m(spec.category(), spec.description(), types, spec.example(), parameters.toArray(Parameter[]::new));
         if (name.equals("API")) return meta.context("Requires an approved endpoint, network access and runtime response handling. The catalogue never makes external calls.", "Approved HTTP endpoint", "Network policy", "Response field mapping");
         if (name.equals("LOOKUP")) return meta.context("Requires a governed parent relationship and the referenced parent-row column.", "Parent relationship", "Parent-row column");
+        if (name.equals("REFERENCE_TABLE")) return meta.context("Requires access to the chosen source table. The run reads bounded original values without saving them in its plan; verify that reusing them is allowed and that target constraints can accept them.", "Readable source table", "Original value column", "Privacy and target constraint review");
         if (CONTEXT_GENERATORS.contains(name)) return meta.context("Requires referenced columns and dependency ordering in an executable generation design.", "Referenced columns", "Generation dependency order");
         if (types.isEmpty()) return meta.review("Registered generator; type and parameter capabilities still need review.");
         if (name.equals("IBAN_LIKE")) return meta.review("Shape-only fixture. It does not guarantee an IBAN checksum, a real account or unique values. Use IBAN when checksum validity is required.");

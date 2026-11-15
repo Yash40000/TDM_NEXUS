@@ -171,6 +171,8 @@ public class AccessControlFilter extends OncePerRequestFilter {
             return "scenario.manage";
         }
         if (path.startsWith("/api/self-service")) {
+            if (path.startsWith("/api/self-service/data-recipes/"))
+                return path.startsWith("/api/self-service/data-recipes/kafka/") && !read ? "provision.run" : "provision.read";
             if (path.startsWith("/api/self-service/find-fill")) {
                 if (path.startsWith("/api/self-service/find-fill/fulfillments"))
                     return read ? "datascope.read" : path.equals("/api/self-service/find-fill/fulfillments")

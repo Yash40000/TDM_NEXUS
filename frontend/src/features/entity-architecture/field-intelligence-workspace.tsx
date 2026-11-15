@@ -820,6 +820,7 @@ export function FieldIntelligenceWorkspace({
                             dataType={field.dataType}
                             fallbackItems={generatorCatalog}
                             generatorSpecs={generatorsQuery.data}
+                            availableColumns={fieldViews.map((candidate) => candidate.column)}
                             registryPending={generatorsQuery.isPending}
                             registryError={generatorsQuery.isError}
                             contextNote={field.rule.dependencyGroup ? `This is a linked key. Applying a generator propagates a governed mapping across ${linkedEndpoints} connected fields.` : undefined}

@@ -27,6 +27,9 @@
     <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-web</artifactId></dependency>
     <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-data-jpa</artifactId></dependency>
     <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-validation</artifactId></dependency>
+    <!-- Optional governed message delivery; no producer is created unless a broker is configured. -->
+    <dependency><groupId>org.springframework.kafka</groupId><artifactId>spring-kafka</artifactId></dependency>
+    <dependency><groupId>org.apache.activemq</groupId><artifactId>artemis-jakarta-client</artifactId></dependency>
     <!-- Connector HTTP uses an explicit pinned DNS resolver; JDK HttpClient cannot bind an
          allowlist decision to the address actually used for the TLS connection. -->
     <dependency><groupId>org.apache.httpcomponents.client5</groupId><artifactId>httpclient5</artifactId></dependency>
@@ -58,6 +61,8 @@
     <!-- LuaJ: pure-Java Lua 5.2 runtime for user-defined masking scripts (sandboxed, no os/io/files) -->
     <dependency><groupId>org.luaj</groupId><artifactId>luaj-jse</artifactId><version>3.0.1</version></dependency>
     <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-test</artifactId><scope>test</scope></dependency>
+    <dependency><groupId>org.springframework.kafka</groupId><artifactId>spring-kafka-test</artifactId><scope>test</scope></dependency>
+    <dependency><groupId>org.apache.activemq</groupId><artifactId>artemis-server</artifactId><scope>test</scope></dependency>
   </dependencies>
   <build><directory>${forge.build.directory}</directory><plugins>
     <plugin><groupId>org.springframework.boot</groupId><artifactId>spring-boot-maven-plugin</artifactId></plugin>

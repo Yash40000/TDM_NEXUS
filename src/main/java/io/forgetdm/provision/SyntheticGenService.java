@@ -7,6 +7,7 @@ import io.forgetdm.businessentity.BusinessEntityExecutionOutputService;
 import io.forgetdm.businessentity.BusinessEntityExecutionLogService;
 import io.forgetdm.common.ApiException;
 import io.forgetdm.core.synth.Generators;
+import io.forgetdm.core.synth.ReferenceTableSpec;
 import io.forgetdm.datasource.ConnectionFactory;
 import io.forgetdm.datasource.DataSourceEntity;
 import io.forgetdm.datasource.DataSourceService;
@@ -86,6 +87,7 @@ public class SyntheticGenService {
     private BusinessEntityExecutionOutputService executionOutputs;
     private static final long STREAMING_DB_ROW_THRESHOLD = 500_000L;
     private static final int MAX_STREAMING_FK_POOL_VALUES = 200_000;
+    private static final int MAX_REFERENCE_ROWS = 10_000;
     private static final int API_GENERATOR_MAX_CONCURRENCY = 8;
     private static final int API_GENERATOR_RETRIES = 2;
     private static final int MIN_SAVED_JOB_NAME_LENGTH = 8;
@@ -96,6 +98,10 @@ public class SyntheticGenService {
     private final ConcurrentMap<String, SyntheticJob> syntheticJobs = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, Future<?>> partitionFutures = new ConcurrentHashMap<>();
     private final ConcurrentMap<String, ExecutionCorrelation> executionCorrelations = new ConcurrentHashMap<>();
+    // Original source values exist only for the active run. They never enter plan_json, lineage or audit.
+    private final ThreadLocal<Map<String, List<String>>> referenceSnapshot = new ThreadLocal<>();
+    private final ThreadLocal<Map<String, Map<String, String>>> referenceMatches = new ThreadLocal<>();
+    private final ThreadLocal<Map<String, DataSourceEntity>> referenceEachSources = new ThreadLocal<>();
     private final Set<String> nonExecutionJobs = ConcurrentHashMap.newKeySet();
     private final Set<String> executionLogTransitions = ConcurrentHashMap.newKeySet();
     private final String workerInstanceId = "forgetdm-" + UUID.randomUUID();
@@ -420,6 +426,9 @@ public class SyntheticGenService {
             // The target leases are already held, so MAX + range materialization cannot race another
             // ForgeTDM generation using the same physical target route.
             effectivePlan = materializeFreshIdentityRanges(plan);
+            referenceSnapshot.set(loadReferenceSnapshot(effectivePlan));
+            referenceMatches.set(loadReferenceMatches(effectivePlan));
+            referenceEachSources.set(loadReferenceEachSources(effectivePlan));
             planHash = sha256Hex(safePlanJson(effectivePlan));
             auditDirectGeneration(effectivePlan, actor, planHash, "STARTED", "SUCCESS", null);
             if (diagnostics != null) diagnostics.emit("GENERATION", diagnosticId, diagnosticOwner, "RUN_STARTED", "INFO", "RUNNING", Map.of("plannedRows", requestedRows(effectivePlan)), null);
@@ -432,6 +441,9 @@ public class SyntheticGenService {
             if (diagnostics != null) diagnostics.emit("GENERATION", diagnosticId, diagnosticOwner, "RUN_EXCEPTION", "ERROR", "FAILED", Map.of(), e);
             throw e;
         } finally {
+            referenceSnapshot.remove();
+            referenceMatches.remove();
+            referenceEachSources.remove();
             releaseTargetLocks(locks);
         }
     }
@@ -792,6 +804,9 @@ public class SyntheticGenService {
         try {
         if (executionCorrelation != null) executionCorrelations.put(job.id, executionCorrelation);
         final GenPlan effectivePlan = materializeFreshIdentityRanges(plan);
+        final Map<String, List<String>> originalReferenceValues = loadReferenceSnapshot(effectivePlan);
+        final Map<String, Map<String, String>> originalReferenceMatches = loadReferenceMatches(effectivePlan);
+        final Map<String, DataSourceEntity> originalReferenceEachSources = loadReferenceEachSources(effectivePlan);
         ConstraintCapture constraints = captureConstraintRules(effectivePlan);
         Map<String, Object> summarySnapshot = safePlanSummary(effectivePlan);
         job.dataset = effectivePlan.dataset() == null || effectivePlan.dataset().isBlank() ? "synthetic" : effectivePlan.dataset();
@@ -830,6 +845,9 @@ public class SyntheticGenService {
                     toJson(Map.of("receiver", job.receiver, "plannedRows", job.plannedRows,
                             "planHash", job.planHash == null ? "" : job.planHash)));
             try {
+                referenceSnapshot.set(originalReferenceValues);
+                referenceMatches.set(originalReferenceMatches);
+                referenceEachSources.set(originalReferenceEachSources);
                 if(environmentGuard!=null)AccessContext.callAs(
                         job.ownerUserId==null?null:accessControl.principal(job.ownerUserId),null,()->{
                             environmentGuard.generation(effectivePlan,environmentId);return null;
@@ -886,6 +904,9 @@ public class SyntheticGenService {
                     executionLogSyntheticTerminal(job);
                 }
             } finally {
+                referenceSnapshot.remove();
+                referenceMatches.remove();
+                referenceEachSources.remove();
                 job.activeStatement = null;
                 job.activeStatements.clear();
                 job.finishedAt = Instant.now();
@@ -3538,7 +3559,8 @@ public class SyntheticGenService {
         Map<String, BiFunction<Long, Random, String>> gens = new HashMap<>();
         for (GenColumn c : cols)
             if (!notBlank(c.fkTable()) && !isApi(c) && !isDerived(c))
-                gens.put(c.name(), Generators.of(blankOr(c.generator(), "SEQUENCE"), blankNull(c.param1()), blankNull(c.param2()),
+                gens.put(c.name(), isReferenceTable(c) ? referenceGenerator(c)
+                        : Generators.of(blankOr(c.generator(), "SEQUENCE"), blankNull(c.param1()), blankNull(c.param2()),
                         generatorSeed, t.name() + "." + c.name(), c.sequenceOffset()));
 
         List<GenColumn> derived = cols.stream().filter(SyntheticGenService::isDerived).toList();
@@ -3568,7 +3590,10 @@ public class SyntheticGenService {
                 } else {
                     BiFunction<Long, Random, String> g = gens.get(c.name());
                     val = g.apply(i, rng);
-                    if (mustBeUnique(c, uniqueCols) && !isInherentlyUnique(c))
+                    if (mustBeUnique(c, uniqueCols) && isReferenceTable(c)) {
+                        if (!uniqueSets.get(c.name()).add(val)) throw ApiException.bad("Reference table value would repeat in unique column "
+                                + t.name() + "." + c.name() + "; choose more original values or fewer rows.");
+                    } else if (mustBeUnique(c, uniqueCols) && !isInherentlyUnique(c))
                         val = ensureUnique(uniqueSets.get(c.name()), val, g, i, rng);
                 }
                 row.put(c.name(), val);
@@ -3582,10 +3607,21 @@ public class SyntheticGenService {
             }
             // 2) derived columns reference already-generated columns (two passes so they can chain)
             for (int pass = 0; pass < 2 && !derived.isEmpty(); pass++)
-                for (GenColumn c : derived) row.put(c.name(), derivedValue(c, row, rng, cols, rowIndex, i));
+                for (GenColumn c : derived) {
+                    if (pass > 0 && isReferenceTable(c) && row.get(c.name()) != null) continue;
+                    row.put(c.name(), derivedValue(c, row, rng, cols, rowIndex, i));
+                }
+            for (GenColumn c : derived)
+                if (isReferenceTable(c) && row.get(c.name()) == null)
+                    throw ApiException.bad("Matched reference value is unavailable for " + t.name() + "." + c.name());
             // 2b) enforce single-column UNIQUE on derived columns too (e.g. an email built from a non-unique name)
             for (GenColumn c : derived)
-                if (mustBeUnique(c, uniqueCols)) row.put(c.name(), ensureUniqueValue(uniqueSets.get(c.name()), row.get(c.name()), i));
+                if (mustBeUnique(c, uniqueCols)) {
+                    if (isReferenceTable(c)) {
+                        if (!uniqueSets.get(c.name()).add(row.get(c.name())))
+                            throw ApiException.bad("Reference table value would repeat in unique column " + t.name() + "." + c.name());
+                    } else row.put(c.name(), ensureUniqueValue(uniqueSets.get(c.name()), row.get(c.name()), i));
+                }
             SyntheticConstraintRules.apply(row, constraintRules, i);
             // 3) capture referenced values into FK pools, and index the whole row by its key for cross-table LOOKUP
             for (GenColumn c : cols) {
@@ -3615,7 +3651,191 @@ public class SyntheticGenService {
 
     private static boolean isDerived(GenColumn c) {
         String g = c.generator() == null ? "" : c.generator().trim().toUpperCase(Locale.ROOT);
-        return g.equals("TEMPLATE") || g.equals("COPY") || g.equals("CASE") || g.equals("DATE_AFTER") || g.equals("LOOKUP");
+        return g.equals("TEMPLATE") || g.equals("COPY") || g.equals("CASE") || g.equals("DATE_AFTER") || g.equals("LOOKUP")
+                || (g.equals("REFERENCE_TABLE") && ReferenceTableSpec.parse(c.param1(), c.param2()).matched());
+    }
+
+    private static boolean isReferenceTable(GenColumn column) {
+        return "REFERENCE_TABLE".equalsIgnoreCase(blankOr(column.generator(), ""));
+    }
+
+    private Map<String, List<String>> loadReferenceSnapshot(GenPlan plan) {
+        Map<String, List<String>> values = new HashMap<>();
+        for (GenTable table : safe(plan.tables())) {
+            for (GenColumn column : safe(table.columns())) {
+                if (!isReferenceTable(column)) continue;
+                if (notBlank(column.fkTable()) || notBlank(column.fkColumn()))
+                    throw ApiException.bad("Reference table generator cannot replace a generated relationship key: "
+                            + table.name() + "." + column.name());
+                ReferenceTableSpec spec = ReferenceTableSpec.parse(column.param1(), column.param2());
+                if (spec.matched()) continue;
+                values.computeIfAbsent(spec.binding(), ignored -> readReferenceValues(spec));
+                int availableUniqueValues = "FIRST".equals(spec.selection()) ? 1 : values.get(spec.binding()).size();
+                if (Boolean.TRUE.equals(column.primaryKey())
+                        && rowCount(table, 100_000_000L) > availableUniqueValues)
+                    throw ApiException.bad("Reference table has too few distinct values for primary key "
+                            + table.name() + "." + column.name());
+            }
+        }
+        if (!values.isEmpty() && !"SINGLE".equals(SyntheticPartitioning.mode(plan.executionMode())))
+            throw ApiException.bad("Reference table generation currently requires Single worker execution so every row uses one bounded source snapshot.");
+        return Map.copyOf(values);
+    }
+
+    private Map<String, Map<String, String>> loadReferenceMatches(GenPlan plan) {
+        Map<String, Map<String, String>> matches = new HashMap<>();
+        boolean hasMatchedRule = false;
+        for (GenTable table : safe(plan.tables())) for (GenColumn column : safe(table.columns())) {
+            if (!isReferenceTable(column)) continue;
+            ReferenceTableSpec spec = ReferenceTableSpec.parse(column.param1(), column.param2());
+            if (!spec.matched()) continue;
+            hasMatchedRule = true;
+            if (notBlank(column.fkTable()) || notBlank(column.fkColumn()))
+                throw ApiException.bad("Matched reference rule cannot replace a generated relationship key: " + table.name() + "." + column.name());
+            GenColumn input = safe(table.columns()).stream()
+                    .filter(candidate -> candidate.name().equalsIgnoreCase(spec.inputField())).findFirst()
+                    .orElseThrow(() -> ApiException.bad("Generated match field is missing from " + table.name() + ": " + spec.inputField()));
+            if (input.name().equalsIgnoreCase(column.name()) || isDerived(input))
+                throw ApiException.bad("Generate the match field independently before looking up " + table.name() + "." + column.name());
+            if (rowCount(table, 100_000_000L) > 1_000 && "MATCH_EACH".equals(spec.selection()))
+                throw ApiException.bad("Query-each reference lookup is limited to 1,000 generated rows per table; use read-once matching for larger runs.");
+            if ("MATCH_BEFORE".equals(spec.selection()))
+                matches.computeIfAbsent(spec.binding(), ignored -> readReferenceMatches(spec));
+            else validateReferenceMatchSource(spec);
+        }
+        if (hasMatchedRule && !"SINGLE".equals(SyntheticPartitioning.mode(plan.executionMode())))
+            throw ApiException.bad("Matched reference generation requires Single worker execution.");
+        return Map.copyOf(matches);
+    }
+
+    private Map<String, DataSourceEntity> loadReferenceEachSources(GenPlan plan) {
+        Map<String, DataSourceEntity> sources = new HashMap<>();
+        for (GenTable table : safe(plan.tables())) for (GenColumn column : safe(table.columns())) {
+            if (!isReferenceTable(column)) continue;
+            ReferenceTableSpec spec = ReferenceTableSpec.parse(column.param1(), column.param2());
+            if ("MATCH_EACH".equals(spec.selection()))
+                sources.computeIfAbsent(spec.binding(), ignored -> authorizedReferenceSource(spec));
+        }
+        return Map.copyOf(sources);
+    }
+
+    private Map<String, String> readReferenceMatches(ReferenceTableSpec spec) {
+        DataSourceEntity source = authorizedReferenceSource(spec);
+        try (Connection connection = connections.open(source)) {
+            String qualified = referenceTable(connection, spec);
+            String valueColumn = quotedReference(referenceQuote(connection), spec.column());
+            String matchColumn = quotedReference(referenceQuote(connection), spec.matchColumn());
+            Map<String, String> matches = new TreeMap<>();
+            try (Statement statement = connection.createStatement()) {
+                statement.setQueryTimeout(30);
+                statement.setMaxRows(MAX_REFERENCE_ROWS + 1);
+                try (ResultSet rows = statement.executeQuery("SELECT " + matchColumn + ", " + valueColumn + " FROM " + qualified
+                        + " WHERE " + matchColumn + " IS NOT NULL AND " + valueColumn + " IS NOT NULL")) {
+                    int inspected = 0;
+                    int characters = 0;
+                    while (rows.next()) {
+                        if (++inspected > MAX_REFERENCE_ROWS)
+                            throw ApiException.bad("Matched reference query exceeds " + MAX_REFERENCE_ROWS + " eligible rows; narrow the source table or use query-each.");
+                        String key = rows.getString(1), value = rows.getString(2);
+                        if (key.length() > 2048 || value.length() > 2048 || (characters += key.length() + value.length()) > 2_000_000)
+                            throw ApiException.bad("Matched reference values exceed the bounded scalar size.");
+                        String previous = matches.putIfAbsent(key, value);
+                        if (previous != null && !previous.equals(value))
+                            throw ApiException.bad("Reference match column has conflicting values for the same key; choose a unique source key.");
+                    }
+                }
+            }
+            if (matches.isEmpty()) throw ApiException.bad("Matched reference table has no eligible rows.");
+            return Map.copyOf(matches);
+        } catch (ApiException e) { throw e; }
+        catch (SQLException e) { throw ApiException.bad("Could not read the matched reference table. Check source access and schema."); }
+    }
+
+    private void validateReferenceMatchSource(ReferenceTableSpec spec) {
+        DataSourceEntity source = authorizedReferenceSource(spec);
+        try (Connection connection = connections.open(source); Statement statement = connection.createStatement()) {
+            statement.setQueryTimeout(10);
+            String quote = referenceQuote(connection);
+            statement.executeQuery("SELECT " + quotedReference(quote, spec.matchColumn()) + ", "
+                    + quotedReference(quote, spec.column()) + " FROM " + referenceTable(connection, spec) + " WHERE 1=0").close();
+        } catch (SQLException e) { throw ApiException.bad("Could not inspect the matched reference table. Check source access and schema."); }
+    }
+
+    private List<String> readReferenceValues(ReferenceTableSpec spec) {
+        DataSourceEntity source = authorizedReferenceSource(spec);
+        try (Connection connection = connections.open(source)) {
+            String quote = referenceQuote(connection);
+            String table = referenceTable(connection, spec);
+            String column = quotedReference(quote, spec.column());
+            TreeSet<String> distinct = new TreeSet<>();
+            try (Statement statement = connection.createStatement()) {
+                statement.setQueryTimeout(30);
+                statement.setMaxRows(MAX_REFERENCE_ROWS + 1);
+                try (ResultSet rows = statement.executeQuery("SELECT " + column + " FROM " + table
+                        + " WHERE " + column + " IS NOT NULL")) {
+                    int inspected = 0;
+                    int characters = 0;
+                    while (rows.next()) {
+                        if (++inspected > MAX_REFERENCE_ROWS)
+                            throw ApiException.bad("Reference table contains more than " + MAX_REFERENCE_ROWS
+                                    + " eligible rows. Narrow the source table before binding it.");
+                        String value = rows.getString(1);
+                        if (value != null && distinct.add(value)) {
+                            characters += value.length();
+                            if (value.length() > 2048 || characters > 2_000_000)
+                                throw ApiException.bad("Reference values exceed the bounded scalar size. Choose a shorter source column.");
+                        }
+                    }
+                }
+            }
+            if (distinct.isEmpty()) throw ApiException.bad("Reference table has no non-null values in the selected column.");
+            return List.copyOf(distinct);
+        } catch (ApiException e) {
+            throw e;
+        } catch (SQLException e) {
+            throw ApiException.bad("Could not read the selected reference table and column. Check source access and the current schema.");
+        }
+    }
+
+    private DataSourceEntity authorizedReferenceSource(ReferenceTableSpec spec) {
+        DataSourceEntity source = dataSources.getSourceCapable(spec.dataSourceId());
+        String environment = blankOr(source.getEnvironment(), "").trim().toUpperCase(Locale.ROOT);
+        if (Set.of("PROD", "PRODUCTION").contains(environment))
+            throw ApiException.bad("Original reference values cannot be copied directly from a production data source. Use an approved protected reference instead.");
+        for (String column : spec.matched() ? List.of(spec.column(), spec.matchColumn()) : List.of(spec.column())) {
+            Integer sensitive = jdbc.queryForObject("SELECT COUNT(*) FROM classifications WHERE data_source_id = ? "
+                            + "AND LOWER(schema_name) = LOWER(?) AND LOWER(table_name) = LOWER(?) "
+                            + "AND LOWER(column_name) = LOWER(?) AND status = 'APPROVED'", Integer.class,
+                    spec.dataSourceId(), spec.schema(), spec.table(), column);
+            if (sensitive != null && sensitive > 0)
+                throw ApiException.bad("Approved PII cannot be copied or queried unchanged from the reference table.");
+        }
+        return source;
+    }
+
+    private static String referenceQuote(Connection connection) throws SQLException {
+        String quote = connection.getMetaData().getIdentifierQuoteString();
+        return quote == null || quote.isBlank() ? "\"" : quote;
+    }
+
+    private static String referenceTable(Connection connection, ReferenceTableSpec spec) throws SQLException {
+        return quotedReference(referenceQuote(connection), DataSourceService.normalizeSchema(connection, spec.schema()))
+                + "." + quotedReference(referenceQuote(connection), spec.table());
+    }
+
+    private static String quotedReference(String quote, String identifier) {
+        if (identifier == null || !identifier.matches("[A-Za-z_][A-Za-z0-9_$]*"))
+            throw ApiException.bad("Invalid reference table identifier");
+        return quote + identifier + quote;
+    }
+
+    private BiFunction<Long, Random, String> referenceGenerator(GenColumn column) {
+        ReferenceTableSpec spec = ReferenceTableSpec.parse(column.param1(), column.param2());
+        Map<String, List<String>> snapshot = referenceSnapshot.get();
+        List<String> values = snapshot == null ? readReferenceValues(spec) : snapshot.get(spec.binding());
+        if (values == null || values.isEmpty()) throw ApiException.bad("Reference table values are unavailable for this run");
+        return (row, random) -> values.get("FIRST".equals(spec.selection()) ? 0
+                : (int) Math.floorMod(row - 1L, values.size()));
     }
 
     /** A foreign key with a children-per-parent range set (cardinality control). */
@@ -3623,7 +3843,7 @@ public class SyntheticGenService {
         return (c.fkMin() != null && c.fkMin() > 0) || (c.fkMax() != null && c.fkMax() > 0);
     }
 
-    private static String derivedValue(GenColumn c, LinkedHashMap<String, String> row, Random rng,
+    private String derivedValue(GenColumn c, LinkedHashMap<String, String> row, Random rng,
                                        List<GenColumn> cols, Map<String, Map<String, LinkedHashMap<String, String>>> rowIndex,
                                        long rowNumber) {
         String g = c.generator().trim().toUpperCase(Locale.ROOT);
@@ -3634,8 +3854,45 @@ public class SyntheticGenService {
             case "CASE":     return mapCase(p1 == null ? null : row.get(matchKey(row, p1)), p2);
             case "DATE_AFTER": return dateAfter(p1 == null ? null : row.get(matchKey(row, p1)), p2, rng);
             case "LOOKUP":   return lookupValue(c, row, cols, rowIndex);
+            case "REFERENCE_TABLE": return matchedReferenceValue(c, row);
             default:         return null;
         }
+    }
+
+    private String matchedReferenceValue(GenColumn column, LinkedHashMap<String, String> row) {
+        ReferenceTableSpec spec = ReferenceTableSpec.parse(column.param1(), column.param2());
+        String matchValue = row.get(matchKey(row, spec.inputField()));
+        if (matchValue == null) return null; // A preceding derived field may become available on the second pass.
+        String value;
+        if ("MATCH_BEFORE".equals(spec.selection())) {
+            Map<String, Map<String, String>> snapshots = referenceMatches.get();
+            Map<String, String> matches = snapshots == null ? readReferenceMatches(spec) : snapshots.get(spec.binding());
+            if (matches == null) throw ApiException.bad("Matched reference snapshot is unavailable for this run.");
+            value = matches.get(matchValue);
+        } else {
+            Map<String, DataSourceEntity> sources = referenceEachSources.get();
+            DataSourceEntity source = sources == null ? authorizedReferenceSource(spec) : sources.get(spec.binding());
+            if (source == null) throw ApiException.bad("Matched reference source is unavailable for this run.");
+            try (Connection connection = connections.open(source);
+                 PreparedStatement statement = connection.prepareStatement("SELECT DISTINCT "
+                         + quotedReference(referenceQuote(connection), spec.column()) + " FROM "
+                         + referenceTable(connection, spec) + " WHERE "
+                         + quotedReference(referenceQuote(connection), spec.matchColumn()) + " = ? AND "
+                         + quotedReference(referenceQuote(connection), spec.column()) + " IS NOT NULL")) {
+                statement.setQueryTimeout(5);
+                statement.setMaxRows(2);
+                statement.setString(1, matchValue);
+                try (ResultSet results = statement.executeQuery()) {
+                    value = results.next() ? results.getString(1) : null;
+                    if (results.next() && !Objects.equals(value, results.getString(1)))
+                        throw ApiException.bad("Reference match key returned conflicting values; choose a unique source key.");
+                }
+            } catch (ApiException e) { throw e; }
+            catch (SQLException e) { throw ApiException.bad("Matched reference query failed. Check source access and indexed match column."); }
+        }
+        if (value == null) throw ApiException.bad("No original reference value matches the generated field " + spec.inputField());
+        if (value.length() > 2048) throw ApiException.bad("Matched reference value exceeds the bounded scalar size.");
+        return value;
     }
 
     /**
@@ -6165,8 +6422,9 @@ public class SyntheticGenService {
     private Map<String, BiFunction<Long, Random, String>> compiledGenerators(String tableName, List<GenColumn> cols, long seed) {
         Map<String, BiFunction<Long, Random, String>> gens = new HashMap<>();
         for (GenColumn c : cols)
-            if (!notBlank(c.fkTable()) && !isApi(c))
-                gens.put(c.name(), Generators.of(blankOr(c.generator(), "SEQUENCE"), blankNull(c.param1()), blankNull(c.param2()),
+            if (!notBlank(c.fkTable()) && !isApi(c) && !isDerived(c))
+                gens.put(c.name(), isReferenceTable(c) ? referenceGenerator(c)
+                        : Generators.of(blankOr(c.generator(), "SEQUENCE"), blankNull(c.param1()), blankNull(c.param2()),
                         seed, tableName + "." + c.name(), c.sequenceOffset()));
         return gens;
     }
@@ -6195,7 +6453,10 @@ public class SyntheticGenService {
             } else {
                 BiFunction<Long, Random, String> g = gens.get(c.name());
                 val = g.apply(globalRow, rng);
-                if (mustBeUnique(c, ctx.curUniqueCols) && !isInherentlyUnique(c)) {
+                if (mustBeUnique(c, ctx.curUniqueCols) && isReferenceTable(c)) {
+                    if (!ctx.uniqueSets.get(c.name()).add(val)) throw ApiException.bad("Reference table value would repeat in unique column "
+                            + t.name() + "." + c.name() + "; choose more original values or fewer rows.");
+                } else if (mustBeUnique(c, ctx.curUniqueCols) && !isInherentlyUnique(c)) {
                     val = ctx.partitioned ? globallyUniqueValue(c, val, globalRow)
                             : ensureUnique(ctx.uniqueSets.get(c.name()), val, g, rowNum, rng);
                 }
@@ -6212,12 +6473,22 @@ public class SyntheticGenService {
         if (anyDerived) {
             Map<String, Map<String, LinkedHashMap<String, String>>> idxView = ctx.rowIndexView();
             for (int pass = 0; pass < 2; pass++)
-                for (GenColumn c : cols) if (isDerived(c)) row.put(c.name(), derivedValue(c, row, rng, cols, idxView, globalRow));
+                for (GenColumn c : cols) if (isDerived(c)) {
+                    if (pass > 0 && isReferenceTable(c) && row.get(c.name()) != null) continue;
+                    row.put(c.name(), derivedValue(c, row, rng, cols, idxView, globalRow));
+                }
+            for (GenColumn c : cols)
+                if (isDerived(c) && isReferenceTable(c) && row.get(c.name()) == null)
+                    throw ApiException.bad("Matched reference value is unavailable for " + t.name() + "." + c.name());
             // enforce single-column UNIQUE on derived columns too (before capture, so FK pools hold the final value)
             for (GenColumn c : cols)
-                if (isDerived(c) && mustBeUnique(c, ctx.curUniqueCols))
-                    row.put(c.name(), ctx.partitioned ? globallyUniqueValue(c, row.get(c.name()), globalRow)
+                if (isDerived(c) && mustBeUnique(c, ctx.curUniqueCols)) {
+                    if (isReferenceTable(c)) {
+                        if (!ctx.uniqueSets.get(c.name()).add(row.get(c.name())))
+                            throw ApiException.bad("Reference table value would repeat in unique column " + t.name() + "." + c.name());
+                    } else row.put(c.name(), ctx.partitioned ? globallyUniqueValue(c, row.get(c.name()), globalRow)
                             : ensureUniqueValue(ctx.uniqueSets.get(c.name()), row.get(c.name()), rowNum));
+                }
         }
         SyntheticConstraintRules.apply(row, ctx.curConstraintRules, globalRow);
         // 3) capture referenced values into FK pools (+ whole rows for LOOKUP targets)

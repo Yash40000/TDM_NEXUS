@@ -6057,8 +6057,8 @@ public class ProvisioningService {
                 }
                 if ("GENERATE".equals(action)) {
                     String generator = requiredText(rule, "generator", "generator for " + table + "." + column);
-                    if ("API".equalsIgnoreCase(generator)) {
-                        throw ApiException.bad("API generators are not allowed inside an entity copy run; use a governed lookup or a saved synthetic job.");
+                    if ("API".equalsIgnoreCase(generator) || "REFERENCE_TABLE".equalsIgnoreCase(generator)) {
+                        throw ApiException.bad(generator + " generators require a synthetic generation run and cannot be used in an entity copy run.");
                     }
                     if (path != null && maskFunctionForGenerator(generator) == null) {
                         throw ApiException.bad("Structured subfield generation currently requires a deterministic mask-compatible generator; '"

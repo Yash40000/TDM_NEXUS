@@ -126,6 +126,7 @@ public final class Generators {
             spec("TEMPLATE", "Derived", "Text built from other fields of the same row, e.g. ${first_name} ${last_name}. Add fixed text anywhere and change a field with functions: upper, lower, title, left(n), right(n), substr(start,len), pad(n), replace(a,b), digits, mask(n), date(pattern), age. ${row} is the row number, ${domain} a test email domain, ${rand:A|B|C} a random pick.", "${first_name | lower}.${last_name | lower}@${domain}", "", "andrew.chen@qa-mail.test"),
             spec("COPY", "Derived", "Copy another column's value from the same row.", "first_name", "", "Maya"),
             spec("LOOKUP", "Derived", "Copy a field from the parent row reached through a foreign key (optionally first/last word, lower/upper case ...).", "full_name:first", "customer_id", "Andrew"),
+            spec("REFERENCE_TABLE", "Reference data", "Use an unchanged value from a separate, readable database table. Cycle through eligible values or reuse the first; source values are never saved in the plan.", "dataSourceId|schema|table|column", "CYCLE", "Existing reference value"),
             spec("CASE", "Derived", "Map another column's value, e.g. CANCELLED=Y|*=N.", "status", "CANCELLED=Y|*=N", "N"),
             spec("DATE_AFTER", "Derived", "A date on/after another date column in the row (max days).", "open_date", "365", "2024-08-12")
     );
@@ -319,6 +320,7 @@ public final class Generators {
             case "CASE":
             case "DATE_AFTER":
             case "LOOKUP": return (i, r) -> null;
+            case "REFERENCE_TABLE": throw new IllegalArgumentException("REFERENCE_TABLE requires the governed synthetic reference reader");
             default: throw new IllegalArgumentException("Generator has no runtime implementation: " + name);
         }
     }
