@@ -355,7 +355,7 @@ public class EntityArchitectureService {
                     plan.subsetWhereClause(), criteriaJson);
             compiledFilters.put(key, result.compiledFilterExpr());
         }
-        return new ValidationState(compiledFilters);
+        return new ValidationState(compiledFilters, tables);
     }
 
     private static void validateRuleConfiguration(FieldRule rule) {
@@ -405,7 +405,8 @@ public class EntityArchitectureService {
                 member.setSchemaName(application.schema());
                 member.setLogicalRole(roles.get(key));
                 member.setTableName(table);
-                member.setKeyColumns(keyColumns(request.root(), application.id(), table, incoming));
+                member.setKeyColumns(keyColumns(request.root(), application.id(), table, incoming,
+                        validation.tables().get(key)));
                 if (!incoming.isEmpty()) {
                     Relationship first = incoming.get(0);
                     member.setJoinToRole(roles.get(tableKey(first.parentSliceId(), first.parentTable())));
@@ -589,7 +590,12 @@ public class EntityArchitectureService {
         return requested.stream().map(EntityArchitectureService::norm).toList();
     }
 
-    private static String keyColumns(RootAnchor root, String sliceId, String table, List<Relationship> incoming) {
+    private static String keyColumns(RootAnchor root, String sliceId, String table, List<Relationship> incoming,
+                                     BusinessEntityFilterValidator.TableMetadata metadata) {
+        // Relationship columns identify a join, not necessarily one physical row. Prefer the live PK
+        // so one-to-many children remain distinct in reservations and connected QA searches.
+        if (metadata != null && !metadata.primaryKeyColumns().isEmpty())
+            return String.join(",", metadata.primaryKeyColumns());
         if (root != null && Objects.equals(norm(root.sliceId()), norm(sliceId))
                 && Objects.equals(norm(root.table()), norm(table))) return root.column();
         LinkedHashSet<String> columns = incoming.stream().flatMap(rel -> splitColumns(rel.childColumn()).stream())
@@ -695,5 +701,6 @@ public class EntityArchitectureService {
         return AccessContext.current().map(principal -> principal.username()).orElse("system");
     }
     private static <T> List<T> safe(List<T> values) { return values == null ? List.of() : values; }
-    private record ValidationState(Map<String, String> compiledFilters) {}
+    private record ValidationState(Map<String, String> compiledFilters,
+                                   Map<String, BusinessEntityFilterValidator.TableMetadata> tables) {}
 }

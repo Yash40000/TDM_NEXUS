@@ -80,7 +80,15 @@ class BusinessEntityReservationServiceTest {
     }
 
     @Test void duplicateAndPartialOverlapBlockedButDisjointAllowed(){reserve(1,1,2);assertThrows(ApiException.class,()->reserve(1,2));assertThrows(ApiException.class,()->reserve(1,2,3));reserve(1,3);assertEquals(2,count());}
-    @Test void sameOwnerCannotBypassAndReleaseAllowsReuse(){var first=reserve(1,1);assertThrows(ApiException.class,()->reserve(1,1));tx.execute(s->service.release(first.reservation().getId()));reserve(1,1);assertEquals(2,count());}
+    @Test void sameOwnerCannotBypassAndReleaseAllowsReuse(){var first=reserve(1,1);assertThrows(ApiException.class,()->reserve(1,1));io.forgetdm.security.AccessContext.callAs(new io.forgetdm.security.AccessPrincipal(1L,"administrator","Administrator",Set.of(),Set.of("admin.all")),null,()->tx.execute(s->service.release(first.reservation().getId())));reserve(1,1);assertEquals(2,count());}
+    @Test void anotherUserCannotReleaseReservation(){var first=reserve(1,1);assertThrows(ApiException.class,()->io.forgetdm.security.AccessContext.callAs(new io.forgetdm.security.AccessPrincipal(2L,"other","Other",Set.of(),Set.of("reservation.manage")),null,()->service.release(first.reservation().getId())));}
+    @Test void onlyOwnerOrAdminCanExtendAnActiveHold(){var first=reserve(1,1);long id=first.reservation().getId();
+        assertThrows(ApiException.class,()->io.forgetdm.security.AccessContext.callAs(new io.forgetdm.security.AccessPrincipal(2L,"other","Other",Set.of(),Set.of("reservation.manage")),null,()->service.extend(id,48)));
+        io.forgetdm.security.AccessContext.callAs(new io.forgetdm.security.AccessPrincipal(1L,"administrator","Administrator",Set.of(),Set.of("admin.all")),null,()->{
+            var extended=service.extend(id,48);assertTrue(extended.reservation().getExpiresAt().isAfter(Instant.now().plusSeconds(47*3600)));
+            service.release(id);assertThrows(ApiException.class,()->service.extend(id,48));return null;
+        });
+    }
     @Test void expiredReservationAllowsReuseWithoutWaitingForScheduler(){var first=reserve(1,1).reservation();first.setExpiresAt(Instant.now().minusSeconds(1));repo.save(first);reserve(1,1);assertEquals(2,count());}
     @Test void memberOverlapBlockedEvenWithDifferentRootKeys(){design(1,List.of(root,member(3,"accounts")));reserve(1,1);assertThrows(ApiException.class,()->reserve(1,2));assertEquals(1,count());}
     @Test void sameTableRecordsCannotBeReservedThroughAnotherEntity(){reserve(1,1);assertThrows(ApiException.class,()->reserve(2,1));assertEquals(1,count());}
@@ -89,6 +97,19 @@ class BusinessEntityReservationServiceTest {
     @Test void duplicateIncompleteAndExtraKeysAreRejected(){for(var keys:List.of(List.<Map<String,Object>>of(Map.of("id",1),Map.of("ID",1)),List.<Map<String,Object>>of(Map.of("other",1)),List.<Map<String,Object>>of(Map.of("id",1,"extra",2))))assertThrows(ApiException.class,()->tx.execute(s->service.reserve(1L,request(keys))));assertEquals(0,count());}
     @Test void unreadableActiveEvidenceFailsClosed(){var first=reserve(1,1).reservation();first.setBusinessKeyValuesJson("broken");repo.save(first);assertThrows(ApiException.class,()->reserve(1,2));assertEquals(1,count());}
     @Test void failedMemberReadDoesNotCreateAPartialReservation(){design(1,List.of(root,member(3,"missing_table")));assertThrows(ApiException.class,()->reserve(1,1));assertEquals(0,count());}
+    @Test void publishedMemberWithoutConfiguredKeyUsesItsPhysicalPrimaryKey(){
+        var account=member(3,"accounts");account.setKeyColumns(null);design(1,List.of(root,account));
+        var result=reserve(1,1);
+        var captured=result.members().stream().filter(row->"accounts".equals(row.getTableName())).findFirst().orElseThrow();
+        assertEquals("id",captured.getKeyColumns().toLowerCase(Locale.ROOT));
+        assertEquals(List.of(Map.of("id",10)),read(captured.getRowKeysJson(),List.class));
+    }
+    @Test void reservationDefaultsToSavedRootSelectionCriteria(){
+        root.setCompiledFilterExpr("id = 2");
+        var request=new BusinessEntityReservationService.ReservationRequest("Selected",null,null,null,null,"QA",null,1,24,"BLOCK",null,Map.of(),false,null);
+        var result=tx.execute(s->service.reserve(1L,request));
+        assertEquals(List.of(Map.of("id",2)),read(result.reservation().getBusinessKeyValuesJson(),List.class));
+    }
     @Test void concurrentInstancesCannotDoubleReserveAcrossEntities() throws Exception {
         var second=newService();var start=new CountDownLatch(1);var pool=Executors.newFixedThreadPool(2);
         try{var tasks=new ArrayList<Future<Boolean>>();for(long id:List.of(1L,2L)){tasks.add(pool.submit(()->{start.await();try{tx.execute(s->(id==1?service:second).reserve(id,request(List.of(Map.of("id",1)))));return true;}catch(ApiException conflict){assertEquals(409,conflict.getStatus().value());return false;}}));}start.countDown();int winners=0;for(var task:tasks)if(task.get(10,TimeUnit.SECONDS))winners++;assertEquals(1,winners);assertEquals(1,count());}finally{pool.shutdownNow();}

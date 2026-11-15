@@ -1,0 +1,13 @@
+{
+  "name": "Failed accounts",
+  "scenario": "Two synthetic failed accounts for BDD testing",
+  "count": 2,
+  "asOfDate": "2026-11-15",
+  "fields": [
+    { "path": "account_id", "type": "string", "generator": "UUID", "param1": "", "param2": "", "reference": "", "unique": true },
+    { "path": "status", "type": "string", "generator": "LITERAL", "param1": "FAILED", "param2": "", "reference": "", "unique": false }
+  ],
+  "checks": [],
+  "questions": [],
+  "assumptions": []
+}

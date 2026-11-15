@@ -32,6 +32,7 @@ import {
 
 import { QueryErrorBanner } from '@/components/query-error-banner';
 import { useConfirm } from '@/components/confirm';
+import { ApiTokensPanel } from './api-tokens-panel';
 import { GroupDrawer, RolesReference, UserDrawer } from './components';
 import { useSecurityMutations, useSecuritySummary } from './hooks';
 import type { GroupRequest, SecurityGroup, SecurityUser, UserRequest } from './types';
@@ -166,6 +167,9 @@ export function AccessControlPage() {
               </Tabs.Tab>
               <Tabs.Tab value="roles" leftSection={<IconShieldLock size={15} />}>
                 Roles
+              </Tabs.Tab>
+              <Tabs.Tab value="tokens" leftSection={<IconShieldLock size={15} />}>
+                API tokens
               </Tabs.Tab>
             </Tabs.List>
 
@@ -328,6 +332,9 @@ export function AccessControlPage() {
                 Roles are predefined and carry a fixed set of permissions. Assign them to users or groups on the other tabs.
               </Text>
               <RolesReference roles={roles} />
+            </Tabs.Panel>
+            <Tabs.Panel value="tokens" pt="md" keepMounted={false}>
+              <ApiTokensPanel />
             </Tabs.Panel>
           </Tabs>
         )}

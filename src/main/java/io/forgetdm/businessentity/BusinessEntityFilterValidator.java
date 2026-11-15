@@ -103,7 +103,7 @@ public class BusinessEntityFilterValidator {
         }
     }
 
-    private static List<String> primaryKeyColumns(Connection connection, String schema, String table)
+    static List<String> primaryKeyColumns(Connection connection, String schema, String table)
             throws SQLException {
         record Key(short sequence, String column) {}
         List<String> schemas = new ArrayList<>();
@@ -112,7 +112,7 @@ public class BusinessEntityFilterValidator {
             schemas.add(schema.toUpperCase(Locale.ROOT));
             schemas.add(schema.toLowerCase(Locale.ROOT));
         }
-        schemas.add(null);
+        else schemas.add(null);
         List<String> tables = List.of(table, table.toUpperCase(Locale.ROOT), table.toLowerCase(Locale.ROOT));
         for (String schemaName : new LinkedHashSet<>(schemas)) {
             for (String tableName : new LinkedHashSet<>(tables)) {

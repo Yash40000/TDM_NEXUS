@@ -1,0 +1,28 @@
+{
+  "scenarioId": "FAILED-ACCOUNTS",
+  "title": "Two failed accounts for a BDD test",
+  "domain": "Account",
+  "industry": "Banking",
+  "reviewRequired": false,
+  "issues": [],
+  "cases": [
+    {
+      "caseId": "FAILED-01",
+      "title": "Inspect failed accounts",
+      "expectedOutcome": "FAILED",
+      "entities": [
+        {
+          "name": "Account",
+          "count": 2,
+          "fields": [
+            { "name": "account_id", "dataType": "string", "source": "generator", "generatorName": "UUID", "unique": true },
+            { "name": "status", "dataType": "string", "source": "fixed", "value": "FAILED" }
+          ],
+          "checks": [
+            { "type": "equals", "field": "status", "value": "FAILED" }
+          ]
+        }
+      ]
+    }
+  ]
+}

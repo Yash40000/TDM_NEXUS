@@ -140,6 +140,11 @@ public class EntityParameterIndexService {
         var config=fields(entityId); var members=entities.getDetail(entityId).members();
         for(var f:config) checkNonPii(members.stream().filter(m->Objects.equals(m.getId(),f.memberId())).findFirst().orElseThrow(),f.column());
     }
+    /** Recheck classification at use time, including fields previously configured as non-PII. */
+    public List<Field> reviewedFields(Long entityId) {
+        validateFields(entityId);
+        return fields(entityId);
+    }
     private static final String ELIGIBLE = " FROM be_parameter_values v JOIN be_entity_instances i ON i.id=v.instance_id AND i.current_version=v.version_no JOIN be_parameter_fields f ON f.entity_id=v.entity_id AND f.member_id=v.member_id AND f.column_name=v.column_name WHERE v.entity_id=? AND i.status='ACTIVE' AND NOT EXISTS (SELECT 1 FROM be_entity_watermarks w WHERE w.instance_id=i.id AND w.status IN ('STALE','FAILED','DRIFTED'))";
     private List<Match> accessible(List<Map<String,Object>> candidates) {
         List<Match> allowed=new ArrayList<>();

@@ -56,6 +56,11 @@ class EntityArchitectureServiceTest {
 
     @Test
     void persistsDuplicateLabelsAndSameDatasourceAcrossSchemasAsDistinctApplications() {
+        when(validator.inspectTable(any(), eq("CARDS"), eq("CUSTOMER"))).thenReturn(
+                new BusinessEntityFilterValidator.TableMetadata(
+                        Set.of("card_row_id", "customer_id", "display_name"),
+                        Map.of("card_row_id", Types.BIGINT, "customer_id", Types.BIGINT,
+                                "display_name", Types.VARCHAR), List.of("card_row_id")));
         BusinessEntityDefinitionEntity entity = new BusinessEntityDefinitionEntity();
         entity.setId(42L);
         entity.setName("Customer ecosystem");
@@ -74,6 +79,8 @@ class EntityArchitectureServiceTest {
         assertEquals("MIXED", result.planMode());
         assertEquals(List.of("core", "cards"), captured.stream().map(BusinessEntityMemberEntity::getApplicationId).toList());
         assertEquals(List.of("CORE", "CARDS"), captured.stream().map(BusinessEntityMemberEntity::getSchemaName).toList());
+        assertEquals("card_row_id", captured.get(1).getKeyColumns(),
+                "The child row key must be its PK, even when the relationship joins on customer_id");
         assertTrue(entity.getArchitectureJson().contains("\"executionAction\":\"MASK\""));
         assertTrue(entity.getArchitectureGraphJson().contains("cross-customer"));
         verify(versions).save(argThat(version -> version.getVersionNo() == 1

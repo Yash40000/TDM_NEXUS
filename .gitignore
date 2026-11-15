@@ -1,5 +1,7 @@
 config/native-loaders.local.ps1
 config/local.env.ps1
+config/runtime.local.json
+config/runtime.secrets.clixml
 *.local.ps1
 .vscode/
 New Text Document.txt
@@ -16,6 +18,7 @@ target-java21/
 target-java25/
 frontend/.next/
 frontend/.next-self-service-e2e/
+frontend/.next-findfill-demo/
 frontend/next-*-build/
 frontend/node_modules/
 frontend/out/
@@ -66,6 +69,8 @@ docs/enterprise/qib-*
 
 # Generated caches and local runtime output.
 /data/architecture-api-demo/
+/data/guidewire-acceptance/
+/data/guidewire-demo/
 /target-demo-evidence/
 /target-architecture-demo/
 /target-runtime/
@@ -95,3 +100,7 @@ scenara-root-ca.crt
 
 # Private runtime release output (images and archives must not be committed).
 /dist-linux/
+/_sync/
+/integrations/tdm-nexus-mcp/.venv/
+/integrations/tdm-nexus-mcp/js-client/node_modules/
+**/*.egg-info/

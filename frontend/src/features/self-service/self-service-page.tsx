@@ -21,6 +21,8 @@ import { usePermissions } from '@/lib/use-permissions';
 import { RequirementStudio } from './requirement-studio';
 import { ScenarioDataStudio } from './scenario-data-studio';
 import { LinkedBankingStudio } from './linked-banking-studio';
+import { ArchitectureGenerationStudio } from './architecture-generation-studio';
+import { FindFillStudio } from './find-fill-studio';
 import { RequirementLibrary } from './requirement-library';
 import { useRequirementList } from './requirement-hooks';
 
@@ -72,6 +74,7 @@ export function SelfServicePage() {
   const canUseRequirementStudio = can('assistant.use');
   const requirementListQuery = useRequirementList(ready && canUseRequirementStudio);
   const [activeTab, setActiveTab] = useState<string | null>(null);
+  const [generationDesignId, setGenerationDesignId] = useState<string | null>(null);
   const [requirementNavigation, setRequirementNavigation] = useState<{ id: number; stage: number; key: number } | null>(null);
   const meQuery = useQuery({ queryKey: keys.auth.me, queryFn: () => apiFetch<AuthMe>('/api/auth/me') });
   const catalogQuery = useQuery({ queryKey: keys.selfService.enterpriseCatalog, queryFn: () => apiFetch<Product[]>('/api/self-service/v2/catalog'), enabled: canRead });
@@ -249,6 +252,8 @@ export function SelfServicePage() {
 
         <Tabs value={activeTab || (canUseRequirementStudio ? 'requirements' : canRead ? 'catalog' : 'manage')} onChange={setActiveTab} className="selfx-tabs">
           <Tabs.List>
+            {canUseRequirementStudio ? <Tabs.Tab value="find-fill" leftSection={<IconSearch size={15} />}>Find &amp; fill QA data</Tabs.Tab> : null}
+            {canUseRequirementStudio ? <Tabs.Tab value="architecture-generation" leftSection={<IconSparkles size={15} />}>Generate from request</Tabs.Tab> : null}
             {canRead ? <Tabs.Tab value="test-data" leftSection={<IconCode size={15} />}>Data from test cases</Tabs.Tab> : null}
             {canRead ? <Tabs.Tab value="linked-banking" leftSection={<IconCode size={15} />}>Linked banking data</Tabs.Tab> : null}
             {canUseRequirementStudio ? <Tabs.Tab value="requirements" leftSection={<IconSparkles size={15} />}>Start from requirement</Tabs.Tab> : null}
@@ -258,6 +263,8 @@ export function SelfServicePage() {
             {canManage ? <Tabs.Tab value="manage" leftSection={<IconAdjustments size={15} />}>Catalog management</Tabs.Tab> : null}
           </Tabs.List>
 
+          {canUseRequirementStudio ? <Tabs.Panel value="find-fill" pt="md"><FindFillStudio onOpenGeneration={(id) => { setGenerationDesignId(id); setActiveTab('architecture-generation'); }} /></Tabs.Panel> : null}
+          {canUseRequirementStudio ? <Tabs.Panel value="architecture-generation" pt="md"><ArchitectureGenerationStudio initialDesignId={generationDesignId} /></Tabs.Panel> : null}
           {canRead ? <Tabs.Panel value="test-data" pt="md">{activeTab === 'test-data' ? <ScenarioDataStudio /> : null}</Tabs.Panel> : null}
           {canRead ? <Tabs.Panel value="linked-banking" pt="md">{activeTab === 'linked-banking' ? <LinkedBankingStudio /> : null}</Tabs.Panel> : null}
           {canUseRequirementStudio ? <Tabs.Panel value="requirements" pt="md"><RequirementStudio key={requirementNavigation?.key || 0} initialRequirementId={requirementNavigation?.id} initialStage={requirementNavigation?.stage} /></Tabs.Panel> : null}

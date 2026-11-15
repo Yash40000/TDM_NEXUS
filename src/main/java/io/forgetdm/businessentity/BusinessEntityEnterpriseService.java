@@ -297,6 +297,12 @@ public class BusinessEntityEnterpriseService {
                     lookalikeProfileId, capsuleInstanceId, List.of(), null, null, null);
         }
     }
+    /** Internal request-specific design. It is never accepted by the public execution-plan controller. */
+    public record ReviewedGenerationDesign(int architectureVersion,
+                                           List<EntityArchitectureService.FieldRule> fieldRules,
+                                           Map<String, Long> rowsByTable,
+                                           List<EntityArchitectureService.Relationship> identityLinks,
+                                           String requestId, String requirement) {}
     public record OperationalPackageRequest(String name, Long executionPlanId, String packageType,
                                             String targetEnvironment) {}
     public record PackageVersionRequest(String retentionPolicy, Integer retentionDays, String changeNote) {}
@@ -569,6 +575,19 @@ public class BusinessEntityEnterpriseService {
     }
 
     public Map<String, Object> createExecutionPlan(Long entityId, ExecutionPlanRequest request) {
+        return createExecutionPlan(entityId, request, null);
+    }
+
+    public Map<String, Object> createReviewedGenerationPlan(Long entityId, ExecutionPlanRequest request,
+                                                              ReviewedGenerationDesign design) {
+        if (design == null || !"SYNTHETIC".equals(canonicalOperation(request == null ? null : request.operationType()))) {
+            throw ApiException.bad("A reviewed synthetic generation design is required");
+        }
+        return createExecutionPlan(entityId, request, design);
+    }
+
+    private Map<String, Object> createExecutionPlan(Long entityId, ExecutionPlanRequest request,
+                                                     ReviewedGenerationDesign design) {
         BusinessEntityService.BusinessEntityDetail detail = entities.getDetail(entityId);
         String operation = canonicalOperation(request == null ? null : request.operationType());
         String planMode = upperDefault(request == null ? null : request.mode(), "PLAN_ONLY");
@@ -593,6 +612,7 @@ public class BusinessEntityEnterpriseService {
             throw ApiException.conflict("Publish the Entity Architecture before creating an execution plan. "
                     + "Draft architectures remain editable and cannot provision data.");
         }
+        if (design != null) architecture = reviewedGenerationContext(architecture, design);
         String name = required(request == null ? null : request.name(), operation + " " + detail.entity().getName());
         GenerationDatasetContext generationDataset = "SYNTHETIC".equals(operation)
                 ? generationDatasetContext(detail.entity().getId(), architecture, maxRows, request)
@@ -613,6 +633,12 @@ public class BusinessEntityEnterpriseService {
         plan.put("relationships", architecture.relationships());
         List<Map<String, Object>> resolvedFieldRules = resolveFieldActions(architecture.fieldRules(), operation);
         plan.put("fieldRules", resolvedFieldRules);
+        if (design != null) {
+            plan.put("generationTableRows", design.rowsByTable());
+            plan.put("reviewedGenerationRequestId", design.requestId());
+            plan.put("reviewedGenerationRequirement", design.requirement());
+            plan.put("reviewedGenerationOutput", "XLSX");
+        }
         plan.put("tablePlans", architecture.tablePlans());
         plan.put("mode", planMode);
         plan.put("template", template);
@@ -639,10 +665,23 @@ public class BusinessEntityEnterpriseService {
             plan.put("reuseGenerationRunId", generationDataset.sourceRunId());
             plan.put("generationContractHash", generationDataset.contractHash());
         }
-        plan.put("members", detail.members().stream().map(this::memberPlan).toList());
+        plan.put("members", detail.members().stream().map(member -> {
+            Map<String, Object> entry = memberPlan(member);
+            if (design != null) entry.put("includeInSynthetic", design.rowsByTable().containsKey(
+                    generationTableKey(member.getApplicationId(), member.getTableName())));
+            return entry;
+        }).toList());
         List<Map<String, Object>> applicationSlices = isDataScopeOperation(operation)
                 ? applicationSlicePlans(detail, request == null ? List.of() : request.applicationTargets(), operation)
                 : List.of();
+        if (design != null) {
+            Set<Long> selectedMemberIds = detail.members().stream().filter(member -> design.rowsByTable().containsKey(
+                    generationTableKey(member.getApplicationId(), member.getTableName())))
+                    .map(BusinessEntityMemberEntity::getId).collect(Collectors.toSet());
+            applicationSlices = applicationSlices.stream().filter(slice ->
+                    asMapList(slice.get("members")).stream().anyMatch(member ->
+                            selectedMemberIds.contains(num(member.get("memberId"))))).toList();
+        }
         validateInPlaceFieldActions(detail, applicationSlices, resolvedFieldRules);
         plan.put("applicationSlices", applicationSlices);
         plan.put("executionOrder", architecture.executionOrder().isEmpty()
@@ -654,7 +693,14 @@ public class BusinessEntityEnterpriseService {
         validation.put("adminApprovalBypass", adminBypass);
         validation.put("executionEligible", !template);
         List<Map<String, Object>> preflightChecks = planPreflightChecks(
-                detail, operation, applicationSlices, architecture, maxRows);
+                detail, operation, applicationSlices, architecture, maxRows, design != null);
+        if (design != null) {
+            preflightChecks = new ArrayList<>(preflightChecks);
+            preflightChecks.removeIf(check -> "EXACT_GENERATION_VOLUME".equals(check.get("name")));
+            preflightChecks.add(preflight("REVIEWED_GENERATION_VOLUME", "PASSED",
+                    "Exactly " + maxRows + " root record(s) and reviewed counts for "
+                            + design.rowsByTable().size() + " physical table(s) are frozen into this plan."));
+        }
         validation.put("preflightChecks", preflightChecks);
         validation.put("ready", preflightChecks.stream().noneMatch(check -> "FAILED".equals(check.get("status"))));
         validation.put("errors", preflightChecks.stream()
@@ -2407,23 +2453,24 @@ public class BusinessEntityEnterpriseService {
                 engineDatasetMode = "RETRY_SAME";
             }
         }
+        if ("XLSX".equals(mapText(frozenPlan, "reviewedGenerationOutput"))) {
+            manifest = withReviewedGenerationWorkbooks(manifest,
+                    required(mapText(frozenPlan, "reviewedGenerationRequestId"), "Reviewed generation request"));
+        }
         String requestedExecutionMode = upperDefault(request == null ? null : request.executionMode(), "SINGLE");
         if (!"SINGLE".equals(requestedExecutionMode)) {
             throw ApiException.bad("Exact Entity Architecture generation requires SINGLE execution mode so every "
                     + "application target receives the same governed logical rows. Build a separate synthetic job "
                     + "for partitioned execution.");
         }
-        long logicalRows = Math.multiplyExact(manifest.rowsPerTable(), manifest.tables().size());
+        long logicalRows = manifest.tables().stream().mapToLong(SyntheticGenService.GenTable::rowCount).sum();
         if (manifest.targets().size() > 1
                 && logicalRows > ARCHITECTURE_SHARED_GENERATION_MAX_LOGICAL_ROWS) {
-            long maxRowsPerTable = ARCHITECTURE_SHARED_GENERATION_MAX_LOGICAL_ROWS
-                    / Math.max(1, manifest.tables().size());
             throw ApiException.bad("Exact multi-target Entity Architecture generation is limited to "
                     + ARCHITECTURE_SHARED_GENERATION_MAX_LOGICAL_ROWS
                     + " logical rows while shared application identities use the in-memory projection path. "
                     + "This plan requests " + logicalRows + " logical rows across " + manifest.tables().size()
-                    + " logical table(s). Use at most " + maxRowsPerTable
-                    + " rows per table, or run a single-target synthetic plan.");
+                    + " logical table(s). Reduce the reviewed table counts or run a single-target synthetic plan.");
         }
 
         SyntheticGenService.GenPlan generationPlan = new SyntheticGenService.GenPlan(
@@ -2455,8 +2502,11 @@ public class BusinessEntityEnterpriseService {
             result.put("reusedFromRunId", frozenPlan.get("reuseGenerationRunId"));
         }
         result.put("sourceIndependent", true);
-        result.put("message", "Submitted exact architecture generation for " + manifest.rowsPerTable()
-                + " row(s) per table across " + manifest.targets().size() + " application target(s).");
+        long databaseTargets = manifest.targets().stream().filter(target ->
+                "DATABASE".equalsIgnoreCase(blankToDefault(target.targetType(), "DATABASE"))).count();
+        result.put("message", "Submitted architecture generation for " + manifest.rowsPerTable()
+                + " root record(s) and " + logicalRows + " logical rows across "
+                + databaseTargets + " application target(s).");
         recordExecutionRun(detail.entity().getId(), num(plan.get("id")), "SYNTHETIC",
                 runId.isBlank() ? null : runId, String.valueOf(started.getOrDefault("status", "PENDING")),
                 request, result, Map.of(
@@ -2582,6 +2632,15 @@ public class BusinessEntityEnterpriseService {
     private ArchitectureSyntheticManifest compileArchitectureSyntheticManifest(Map<String, Object> frozenPlan,
                                                                                  long rowsPerTable) {
         if (rowsPerTable < 1) throw ApiException.bad("Synthetic rows per table must be at least 1.");
+        Map<String, Long> requestedRows = new LinkedHashMap<>();
+        if (frozenPlan.get("generationTableRows") instanceof Map<?, ?> rawCounts) {
+            rawCounts.forEach((key, value) -> {
+                Long count = num(value);
+                if (count == null || count < 1 || count > 50_000)
+                    throw ApiException.bad("Invalid reviewed generation count for " + key);
+                requestedRows.put(String.valueOf(key).toLowerCase(Locale.ROOT), count);
+            });
+        }
         List<Map<String, Object>> members = asMapList(frozenPlan.get("members")).stream()
                 .filter(member -> !Boolean.FALSE.equals(member.get("includeInSynthetic")))
                 .toList();
@@ -2618,6 +2677,16 @@ public class BusinessEntityEnterpriseService {
             if ("SAME_AS".equals(upperDefault(mapText(relationship, "kind"), "PARENT_CHILD"))) {
                 tableSets.union(parentTable, childTable);
             }
+        }
+        Map<String, Long> logicalRows = new LinkedHashMap<>();
+        for (Map.Entry<String, Map<String, Object>> entry : memberByTable.entrySet()) {
+            Map<String, Object> member = entry.getValue();
+            String key = generationTableKey(mapText(member, "applicationId"), mapText(member, "table"));
+            long count = requestedRows.getOrDefault(key, rowsPerTable);
+            String logicalRoot = tableSets.root(entry.getKey());
+            Long prior = logicalRows.putIfAbsent(logicalRoot, count);
+            if (prior != null && prior != count)
+                throw ApiException.bad("SAME_AS tables must use the same reviewed row count: " + key);
         }
 
         Map<String, List<Map<String, Object>>> rulesByPhysicalColumn = new LinkedHashMap<>();
@@ -2731,11 +2800,31 @@ public class BusinessEntityEnterpriseService {
             boolean primary = rulesByPhysicalColumn.entrySet().stream()
                     .filter(candidate -> columnSets.root(candidate.getKey()).equals(logicalColumnRoot))
                     .anyMatch(candidate -> parentPhysicalColumns.contains(candidate.getKey()));
+            long childRows = logicalRows.getOrDefault(tableRoot, rowsPerTable);
+            long parentRows = foreignKey == null ? 0 : logicalRows.getOrDefault(foreignKey[0], rowsPerTable);
+            int fkMin = foreignKey == null || childRows < parentRows ? 0 : 1;
+            int fkMax = foreignKey == null ? 0 : (int) Math.min(Integer.MAX_VALUE,
+                    Math.max(1L, (childRows + parentRows - 1) / Math.max(1L, parentRows)));
+            String param1 = blank(mapText(selected, "generatorParam1"));
+            String param2 = blank(mapText(selected, "generatorParam2"));
+            if ("LOOKUP".equalsIgnoreCase(generator)) {
+                if (foreignKey != null) throw ApiException.bad("LOOKUP output cannot also be a relationship key");
+                String childTable = architectureTableKey(mapText(selected, "sliceId"), mapText(selected, "table"));
+                String fkPhysical = architectureColumnKey(childTable, required(param2, "LOOKUP key column"));
+                String[] lookupParent = foreignKeyByLogicalColumn.get(columnSets.root(fkPhysical));
+                if (lookupParent == null) throw ApiException.bad("LOOKUP requires a reviewed parent relationship for "
+                        + mapText(selected, "table") + "." + mapText(selected, "column"));
+                String parentPhysical = architectureColumnKey(lookupParent[0], required(param1, "LOOKUP parent column"));
+                if (!rulesByPhysicalColumn.containsKey(parentPhysical))
+                    throw ApiException.bad("LOOKUP parent column is not mapped: " + param1);
+                param1 = logicalColumnNames.get(columnSets.root(parentPhysical));
+                param2 = logicalColumnNames.get(columnSets.root(fkPhysical));
+            }
             SyntheticGenService.GenColumn column = new SyntheticGenService.GenColumn(
                     logicalColumnNames.get(logicalColumnRoot), generator,
-                    blank(mapText(selected, "generatorParam1")), blank(mapText(selected, "generatorParam2")),
+                    param1, param2,
                     primary, foreignTable, foreignColumn, blankToDefault(mapText(selected, "dataType"), "VARCHAR"),
-                    foreignKey == null ? null : 1, foreignKey == null ? null : 1);
+                    foreignKey == null ? null : fkMin, foreignKey == null ? null : fkMax);
             columnsByLogicalTable.computeIfAbsent(tableRoot, ignored -> new ArrayList<>()).add(column);
         }
 
@@ -2743,7 +2832,8 @@ public class BusinessEntityEnterpriseService {
                 .map(entry -> {
                     List<SyntheticGenService.GenColumn> columns = columnsByLogicalTable.getOrDefault(entry.getKey(), List.of());
                     if (columns.isEmpty()) throw ApiException.bad("Logical architecture table has no generated columns: " + entry.getValue());
-                    return new SyntheticGenService.GenTable(entry.getValue(), rowsPerTable, List.copyOf(columns));
+                    return new SyntheticGenService.GenTable(entry.getValue(),
+                            logicalRows.getOrDefault(entry.getKey(), rowsPerTable), List.copyOf(columns));
                 })
                 .toList();
 
@@ -2854,14 +2944,52 @@ public class BusinessEntityEnterpriseService {
             evidence.put("required", !Boolean.FALSE.equals(slice.get("required")));
             evidence.put("tableCount", projections.size());
             evidence.put("rowsPerTable", rowsPerTable);
-            evidence.put("plannedRows", Math.multiplyExact(rowsPerTable, projections.size()));
+            evidence.put("plannedRows", projections.stream().mapToLong(projection -> logicalTables.stream()
+                    .filter(table -> table.name().equals(projection.logicalTable())).findFirst()
+                    .orElseThrow().rowCount()).sum());
             evidence.put("tables", projections.stream().map(projection -> Map.<String, Object>of(
-                    "physicalTable", projection.physicalTable(), "plannedRows", rowsPerTable)).toList());
+                    "physicalTable", projection.physicalTable(), "plannedRows", logicalTables.stream()
+                            .filter(table -> table.name().equals(projection.logicalTable())).findFirst()
+                            .orElseThrow().rowCount())).toList());
             targetEvidence.add(evidence);
         }
         if (targets.isEmpty()) throw ApiException.bad("The synthetic architecture has no physical application targets.");
         return new ArchitectureSyntheticManifest(List.copyOf(logicalTables), List.copyOf(targets),
                 List.copyOf(targetEvidence), rowsPerTable);
+    }
+
+    private ArchitectureSyntheticManifest withReviewedGenerationWorkbooks(ArchitectureSyntheticManifest manifest,
+                                                                          String requestId) {
+        BusinessEntityExecutionOutputService outputs = executionOutputService;
+        if (outputs == null) throw ApiException.conflict("Reviewed generation needs the governed XLSX output service");
+        List<SyntheticGenService.TargetSystem> targets = new ArrayList<>(manifest.targets());
+        List<Map<String, Object>> evidence = new ArrayList<>(manifest.targetEvidence());
+        int databaseTargets = manifest.targets().size();
+        for (int index = 0; index < databaseTargets; index++) {
+            SyntheticGenService.TargetSystem database = manifest.targets().get(index);
+            if (!"DATABASE".equalsIgnoreCase(blankToDefault(database.targetType(), "DATABASE"))) continue;
+            Map<String, Object> databaseEvidence = manifest.targetEvidence().get(index);
+            String outputKey = database.name() + "-reviewed-xlsx";
+            String fileName = "self-service-" + requestId + "-application-" + (index + 1) + ".xlsx";
+            Map<String, Object> configuration = outputs.validateTarget("XLSX",
+                    Map.of("fileName", fileName, "retentionDays", 45)).configuration();
+            targets.add(new SyntheticGenService.TargetSystem(outputKey, null, null,
+                    false, false, null, "INSERT", "NONE", List.of(),
+                    5000, 0, false, 0, false, database.tables(), "XLSX", configuration));
+            Map<String, Object> outputEvidence = new LinkedHashMap<>(databaseEvidence);
+            outputEvidence.put("applicationSlice", String.valueOf(databaseEvidence.get("applicationSlice")) + "-xlsx");
+            outputEvidence.put("syntheticTargetKey", outputKey);
+            outputEvidence.put("label", String.valueOf(databaseEvidence.get("label")) + " spreadsheet");
+            outputEvidence.put("targetType", "XLSX");
+            outputEvidence.put("targetDataSourceId", null);
+            outputEvidence.put("targetDataSourceName", null);
+            outputEvidence.put("targetSchema", null);
+            outputEvidence.put("loadAction", "DOWNLOAD");
+            outputEvidence.put("targetPrep", "NONE");
+            evidence.add(outputEvidence);
+        }
+        return new ArchitectureSyntheticManifest(manifest.tables(), List.copyOf(targets),
+                List.copyOf(evidence), manifest.rowsPerTable());
     }
 
     private static Map<String, Object> compatibleGeneratorRule(List<Map<String, Object>> rules) {
@@ -3784,7 +3912,7 @@ public class BusinessEntityEnterpriseService {
                                                            String operation,
                                                            List<Map<String, Object>> applicationSlices,
                                                            ArchitectureExecutionContext architecture,
-                                                           Integer maxRows) {
+                                                           Integer maxRows, boolean reviewedGeneration) {
         List<Map<String, Object>> checks = new ArrayList<>();
         if (architecture.configured()) {
             checks.add(preflight("ARCHITECTURE_PUBLISHED",
@@ -3894,7 +4022,10 @@ public class BusinessEntityEnterpriseService {
             List<Map<String, Object>> resolvedRules = resolveFieldActions(architecture.fieldRules(), operation);
             List<String> missingRelationshipMappings = missingSyntheticRelationshipScalarMappings(
                     architecture.relationships(), resolvedRules);
-            List<String> invalidGenerators = rowDerivedGeneratorFields(resolvedRules, true);
+            List<Map<String, Object>> preflightRules = reviewedGeneration
+                    ? resolvedRules.stream().filter(rule -> !"LOOKUP".equalsIgnoreCase(mapText(rule, "generator"))).toList()
+                    : resolvedRules;
+            List<String> invalidGenerators = rowDerivedGeneratorFields(preflightRules, true);
             boolean mappingReady = architecture.configured() && !resolvedRules.isEmpty()
                     && missingRelationshipMappings.isEmpty() && invalidGenerators.isEmpty();
             String message;
@@ -4082,6 +4213,35 @@ public class BusinessEntityEnterpriseService {
         List<String> order = topologicalArchitectureOrder(workspace.path("applications"), relationships);
         return new ArchitectureExecutionContext(true, safe(entity.getStatus()), entity.getCurrentVersionNo(),
                 configuredPlanMode, root, relationships, fieldRules, tablePlans, order);
+    }
+
+    private ArchitectureExecutionContext reviewedGenerationContext(ArchitectureExecutionContext source,
+                                                                    ReviewedGenerationDesign design) {
+        if (!source.configured() || source.versionNo() != design.architectureVersion())
+            throw ApiException.conflict("The published Entity Architecture changed since generation review");
+        if (design.rowsByTable() == null || design.rowsByTable().isEmpty()
+                || design.fieldRules() == null || design.fieldRules().isEmpty())
+            throw ApiException.bad("Review at least one table and its generation rules");
+        if (design.rowsByTable().values().stream().anyMatch(count -> count == null || count < 1 || count > 50_000))
+            throw ApiException.bad("Each selected table must have between 1 and 50,000 generated rows");
+        Set<String> selected = design.rowsByTable().keySet();
+        List<Map<String, Object>> allRelationships = new ArrayList<>(source.relationships());
+        if (design.identityLinks() != null) for (EntityArchitectureService.Relationship link : design.identityLinks())
+            allRelationships.add(json.convertValue(link,
+                    new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {}));
+        List<Map<String, Object>> relationships = allRelationships.stream().filter(link ->
+                selected.contains(generationTableKey(mapText(link, "parentSliceId"), mapText(link, "parentTable")))
+                && selected.contains(generationTableKey(mapText(link, "childSliceId"), mapText(link, "childTable")))).toList();
+        List<Map<String, Object>> rules = design.fieldRules().stream().map(rule ->
+                json.convertValue(rule, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {}))
+                .filter(rule -> selected.contains(generationTableKey(mapText(rule, "sliceId"), mapText(rule, "table"))))
+                .toList();
+        return new ArchitectureExecutionContext(source.configured(), source.status(), source.versionNo(),
+                "GENERATE", source.root(), relationships, rules, source.tablePlans(), source.executionOrder());
+    }
+
+    private static String generationTableKey(String application, String table) {
+        return safe(application).toLowerCase(Locale.ROOT) + "." + safe(table).toLowerCase(Locale.ROOT);
     }
 
     private List<Map<String, Object>> resolveFieldActions(List<Map<String, Object>> configured, String operation) {

@@ -1,0 +1,10 @@
+{
+  "fixedWidth": {
+    "fields": [
+      { "name": "scenario_id", "width": 20, "align": "left", "pad": " " },
+      { "name": "case_id", "width": 20, "align": "left", "pad": " " },
+      { "name": "customer_age", "width": 3, "align": "right", "pad": "0" },
+      { "name": "expected_outcome", "width": 12, "align": "left", "pad": " " }
+    ]
+  }
+}

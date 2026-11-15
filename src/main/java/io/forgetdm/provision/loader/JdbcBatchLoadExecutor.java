@@ -11,7 +11,7 @@ public class JdbcBatchLoadExecutor implements NativeLoadExecutor {
         return new NativeLoadStrategy(
                 "JDBC_MULTI_ROW",
                 NativeLoadRegistry.engineOf(target),
-                true,
+                false,
                 getClass().getSimpleName(),
                 "JDBC_BATCH",
                 "IN_PROCESS_JDBC",

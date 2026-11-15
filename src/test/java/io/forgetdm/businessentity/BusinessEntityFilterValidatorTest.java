@@ -15,6 +15,20 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class BusinessEntityFilterValidatorTest {
     @Test
+    void primaryKeyLookupStaysInsideTheRequestedSchema() throws Exception {
+        String url = "jdbc:h2:mem:be_pk_" + System.nanoTime() + ";DB_CLOSE_DELAY=-1";
+        try (var connection = DriverManager.getConnection(url); var statement = connection.createStatement()) {
+            statement.execute("CREATE SCHEMA A");
+            statement.execute("CREATE SCHEMA B");
+            statement.execute("CREATE TABLE A.T (ID INT)");
+            statement.execute("CREATE TABLE B.T (ID INT PRIMARY KEY)");
+            assertTrue(BusinessEntityFilterValidator.primaryKeyColumns(connection, "A", "T").isEmpty());
+            assertEquals(java.util.List.of("ID"),
+                    BusinessEntityFilterValidator.primaryKeyColumns(connection, "B", "T"));
+        }
+    }
+
+    @Test
     void acceptsPredicateOnlySyntax() {
         assertEquals("status = 'ACTIVE' AND balance >= 100",
                 BusinessEntityFilterValidator.validatePredicateText(" status = 'ACTIVE' AND balance >= 100 "));

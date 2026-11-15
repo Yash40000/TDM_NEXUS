@@ -23,6 +23,7 @@ import { attachmentDefinition, configuredAgent, workflowAgents } from './flow-at
 import { FlowCapabilityEditor } from './flow-capability-editor';
 import { FlowLiveChat } from './flow-live-chat';
 import { FlowTestingKeysProvider, ClearFlowTestingKeys } from './flow-testing-keys';
+import { FlowDesignAssistant, type DesignProposal } from './flow-design-assistant';
 import { keys as authKeys } from '@/lib/keys';
 import type { AuthMe } from '@/lib/use-permissions';
 
@@ -82,6 +83,7 @@ function StudioPage({ studio = 'api' }: { studio?: 'api' | 'agent' }) {
   const [runError, setRunError] = useState<string | null>(null);
   const [runRequestId, setRunRequestId] = useState('');
   const [newFlowOpen, setNewFlowOpen] = useState(false);
+  const [designOpen, setDesignOpen] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
   const [chatRunIds, setChatRunIds] = useState<string[]>([]);
   const [previousRunId, setPreviousRunId] = useState<string | null>(null);
@@ -167,6 +169,23 @@ function StudioPage({ studio = 'api' }: { studio?: 'api' | 'agent' }) {
     if (agent) { definition = addFlowStep(definition, 'AI_AGENT'); definition.output = { answer: '{{steps.agent.answer}}', needsReview: '{{steps.agent.needsReview}}' }; }
     setSaved(null); setDraft({ name: '', description: '', kind: agent ? 'AGENT' : 'GENERATE', entityId: null, definition }); setNewFlowOpen(false);
     setDirty(true); setValidation(null); setEditingPublished(false); setSettingsTab('settings'); setSettingsOpen(true); setStepKey(null); setLibraryOpen(false); setSelectedRunId(null); setTab('design'); setError(null); setNotice(null);
+  };
+  // An AI proposal is only ever an unsaved draft: the usual Save, Validate and Publish steps still apply.
+  const applyDesign = async (proposal: DesignProposal, refine: boolean) => {
+    if (!canManage) return false;
+    const base = refine && draft ? draft : null;
+    if (!base && !await mayDiscard()) return false;
+    if (base && !editable) return false;
+    setChatRunIds([]); setChatOpen(false); setPreviousRunId(null);
+    setCanvasRevision((value) => value + 1);
+    setDirectLaunch(null); setRunOpen(false); setRunError(null); setRunInputs(objectDraft({})); setHostedAiConsent(false); setRunRequestId('');
+    const content = { name: proposal.name || base?.name || '', description: proposal.description || base?.description || '', kind: proposal.kind, entityId: proposal.entityId ?? base?.entityId ?? null, definition: proposal.definition };
+    if (base) setDraft({ ...base, ...content });
+    else { setSaved(null); setDraft(content); window.history.replaceState(window.history.state, '', studioPath); }
+    setDirty(true); setValidation(null); setEditingPublished(!!base && saved?.status === 'PUBLISHED');
+    setStepKey(null); setLibraryOpen(false); setSettingsOpen(false); setNewFlowOpen(false); setTab('design'); setError(null);
+    setNotice(`AI proposal opened as an unsaved draft${proposal.valid ? '' : ' with issues to fix'}.${agentStudio || proposal.kind !== 'AGENT' ? '' : ' Agent workflows are also listed in Agent Studio.'} Review it, then Save draft and Validate.`);
+    return true;
   };
   const installDemos = async () => {
     if (!canManage || !await mayDiscard()) return;
@@ -280,7 +299,7 @@ function StudioPage({ studio = 'api' }: { studio?: 'api' | 'agent' }) {
         <Button variant="default" size="xs" leftSection={<IconFolder size={15} />} onClick={() => setLibraryOpen(true)}>Saved flows <Badge size="xs" ml={6} color="gray">{studioFlows.length}</Badge></Button>
         {canManage && isAdmin ? <Button variant="subtle" size="xs" loading={busy === 'agent-architecture-demo'} disabled={!!busy} onClick={() => void installAgentArchitectureDemo()}>Agent architecture demo</Button> : null}
         {agentStudio && canManage && isAdmin ? <Button variant="subtle" size="xs" leftSection={<IconFlask size={15} />} loading={busy === 'performance-demo'} disabled={!!busy} onClick={() => void installPerformanceDemo()}>Performance demo</Button> : null}
-        {canManage ? <>{!agentStudio ? <><Button variant="subtle" size="xs" leftSection={<IconFlask size={15} />} loading={busy === 'demo'} disabled={!!busy} onClick={() => void installDemos()}>Install banking demos</Button>{isAdmin ? <Button variant="subtle" size="xs" leftSection={<IconTopologyComplex size={15} />} loading={busy === 'architecture-demo'} disabled={!!busy} onClick={() => void installArchitectureDemo()}>Architecture demo</Button> : null}</> : null}<Button size="xs" leftSection={<IconPlus size={15} />} disabled={!!busy} onClick={() => void create()}>New flow</Button></> : null}
+        {canManage ? <>{!agentStudio ? <><Button variant="subtle" size="xs" leftSection={<IconFlask size={15} />} loading={busy === 'demo'} disabled={!!busy} onClick={() => void installDemos()}>Install banking demos</Button>{isAdmin ? <Button variant="subtle" size="xs" leftSection={<IconTopologyComplex size={15} />} loading={busy === 'architecture-demo'} disabled={!!busy} onClick={() => void installArchitectureDemo()}>Architecture demo</Button> : null}</> : null}<Button size="xs" variant={designOpen ? 'light' : 'default'} leftSection={<IconSparkles size={15} />} aria-pressed={designOpen} onClick={() => setDesignOpen(!designOpen)}>Design with AI</Button><Button size="xs" leftSection={<IconPlus size={15} />} disabled={!!busy} onClick={() => void create()}>New flow</Button></> : null}
         <Tooltip label={expanded ? 'Exit focus mode' : 'Focus on workflow'}><Button variant="default" size="xs" aria-label={expanded ? 'Exit focus mode' : 'Focus on workflow'} onClick={() => setExpanded(!expanded)}>{expanded ? <IconMinimize size={15} /> : <IconMaximize size={15} />}</Button></Tooltip>
       </Group>
     </header>
@@ -290,7 +309,7 @@ function StudioPage({ studio = 'api' }: { studio?: 'api' | 'agent' }) {
     {!canRead ? <Alert color="blue">Viewing API workflows requires datascope.read access.</Alert> : flows.isPending ? <div className="api-flow-empty"><Loader size="sm" /><Text mt="md">Loading workflows…</Text></div> : !draft ? <div className="api-flow-visual-empty">
       <IconTopologyComplex size={45} stroke={1.3} /><h2>{agentStudio ? 'Build an agent workflow' : 'Build your application flow'}</h2><Text c="dimmed">{agentStudio ? 'Start with user input, configure agents and tools, then inspect the results.' : 'Start from the banking demo or add your own connected steps.'}</Text>
       <div className="api-flow-empty-journey"><span>{agentStudio ? 'User input' : 'Start'}</span><IconArrowRight size={17} /><span>{agentStudio ? 'Agent + tools' : 'Call API'}</span><IconArrowRight size={17} /><span>{agentStudio ? 'Review result' : 'Map fields'}</span><IconArrowRight size={17} /><span>Output</span></div>
-      {canManage ? agentStudio ? <Button leftSection={<IconPlus size={16} />} onClick={() => void create()}>Create agent workflow</Button> : <Button leftSection={<IconFlask size={16} />} loading={busy === 'demo'} onClick={() => void installDemos()}>Install banking demos</Button> : null}
+      {canManage ? <Group justify="center" gap="sm">{agentStudio ? <Button leftSection={<IconPlus size={16} />} onClick={() => void create()}>Create agent workflow</Button> : <Button leftSection={<IconFlask size={16} />} loading={busy === 'demo'} onClick={() => void installDemos()}>Install banking demos</Button>}<Button variant="default" leftSection={<IconSparkles size={16} />} onClick={() => setDesignOpen(true)}>Design with AI</Button></Group> : null}
     </div> : <section className="api-flow-visual-workspace">
       <div className="api-flow-visual-document">
         <div className="api-flow-visual-title"><h2>{draft.name || 'Untitled workflow'}</h2><Group gap={6}>
@@ -338,7 +357,8 @@ function StudioPage({ studio = 'api' }: { studio?: 'api' | 'agent' }) {
         {!filtered.length ? <Text size="sm" c="dimmed">{search ? 'No saved flows match your search.' : 'No saved workflows yet.'}</Text> : null}
       </div>
     </Drawer>
-    <Modal opened={newFlowOpen} onClose={() => setNewFlowOpen(false)} title="Choose a workflow type" size="lg"><Stack gap="md"><Text size="sm" c="dimmed">Choose how this workflow executes. Both options support saved versions, explicit approval, and recorded runs.</Text><UnstyledButton className="api-flow-new-type" aria-label="Create API workflow" onClick={() => createWorkflow(false)}><IconApi size={30} /><div><Text fw={750}>API workflow</Text><Text size="sm" c="dimmed">Generate or mine records through connected HTTP steps, maps, and conditions.</Text></div><IconArrowRight size={20} /></UnstyledButton><UnstyledButton className="api-flow-new-type" aria-label="Create AI agent workflow" onClick={() => createWorkflow(true)}><IconSparkles size={30} /><div><Text fw={750}>Multi-agent workflow</Text><Text size="sm" c="dimmed">Connect agents with their own prompts, models and optional tools. Collect user input once, then map results between agents.</Text></div><IconArrowRight size={20} /></UnstyledButton><Text size="xs" c="dimmed">Execution follows the connected graph with bounded model calls and explicit approval. No API connection is needed unless you attach API steps or tools.</Text></Stack></Modal>
+    <Modal opened={newFlowOpen} onClose={() => setNewFlowOpen(false)} title="Choose a workflow type" size="lg"><Stack gap="md"><Text size="sm" c="dimmed">Choose how this workflow executes. Both options support saved versions, explicit approval, and recorded runs.</Text><UnstyledButton className="api-flow-new-type" aria-label="Create API workflow" onClick={() => createWorkflow(false)}><IconApi size={30} /><div><Text fw={750}>API workflow</Text><Text size="sm" c="dimmed">Generate or mine records through connected HTTP steps, maps, and conditions.</Text></div><IconArrowRight size={20} /></UnstyledButton><UnstyledButton className="api-flow-new-type" aria-label="Create AI agent workflow" onClick={() => createWorkflow(true)}><IconSparkles size={30} /><div><Text fw={750}>Multi-agent workflow</Text><Text size="sm" c="dimmed">Connect agents with their own prompts, models and optional tools. Collect user input once, then map results between agents.</Text></div><IconArrowRight size={20} /></UnstyledButton><UnstyledButton className="api-flow-new-type" aria-label="Start with AI" onClick={() => { setNewFlowOpen(false); setDesignOpen(true); }}><IconSparkles size={30} /><div><Text fw={750}>Start with AI</Text><Text size="sm" c="dimmed">Describe the workflow and attach requirement notes or an OpenAPI, Swagger or Postman file. The proposal opens as an unsaved draft.</Text></div><IconArrowRight size={20} /></UnstyledButton><Text size="xs" c="dimmed">Execution follows the connected graph with bounded model calls and explicit approval. No API connection is needed unless you attach API steps or tools.</Text></Stack></Modal>
+    {canManage ? <FlowDesignAssistant opened={designOpen} studio={agentStudio ? 'agent' : 'api'} draft={draft} connections={connections.data || []} readOnly={!editable} onClose={() => setDesignOpen(false)} onApply={applyDesign} /> : null}
     {draft && settingsOpen ? <FlowSettingsDrawer key={settingsTab} draft={draft} connections={connections.data || []} readOnly={readOnly} initialTab={settingsTab} evidence={sample.data?.steps} onClose={() => setSettingsOpen(false)} onApply={(value) => { updateDraft(value); setSettingsOpen(false); }} /> : null}
     {directLaunch ? <FlowAgentLaunchDrawer key={`direct-launch-${directLaunch.id}`} run={directLaunch} onClose={() => setDirectLaunch(null)} onLaunched={(run) => { client.setQueryData(runKey(run.id), run); void client.invalidateQueries({ queryKey: runKeys(run.flowId) }); }} /> : null}
     {draft && selectedResource ? <FlowCapabilityEditor key={selectedResource.key} resource={selectedResource} definition={attachmentDefinition(draft.definition)} evidence={sample.data?.steps} readOnly={readOnly} onClose={() => setStepKey(null)} onRemove={() => void removeStep(selectedResource.key)} onApply={resource => { const definition = attachmentDefinition(draft.definition); updateDraft({ ...draft, definition: { ...definition, resources: definition.resources!.map(item => item.key === resource.key ? resource : item) } }); setStepKey(null); }} /> : null}

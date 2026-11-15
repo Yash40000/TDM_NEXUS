@@ -169,6 +169,13 @@ type ExecutionPlan = {
   certificationJson?: string | null;
 };
 
+type DemoReservationSelection = {
+  caseCode: string;
+  sourceOnly: boolean;
+  businessKeys: Array<Record<string, string>>;
+  memberCriteria: Record<string, string>;
+};
+
 type EnterpriseExecutionPlan = ExecutionPlan & {
   operationType?: string | null;
   targetEnvironment?: string | null;
@@ -477,6 +484,7 @@ export function EntityOperationWorkspace({ opened, entity, applications, relatio
   const [maxRows, setMaxRows] = useState<number | string>(1000);
   const [routes, setRoutes] = useState<ApplicationTarget[]>([]);
   const [plan, setPlan] = useState<ExecutionPlan | null>(null);
+  const demoReservationCaseCode = guidewireDemoCaseCode(entity?.name, plan?.planJson);
   const [launched, setLaunched] = useState(false);
   const [snapshot, setSnapshot] = useState<SnapshotResult['snapshot'] | null>(null);
   const [reservation, setReservation] = useState<ReservationResult['reservation'] | null>(null);
@@ -509,6 +517,12 @@ export function EntityOperationWorkspace({ opened, entity, applications, relatio
     queryFn: () => apiFetch<NonNullable<ReservationResult['reservation']>[]>(`/api/business-entities/${entity?.id}/reservations`),
     enabled: opened && Boolean(entity?.id),
     staleTime: 0,
+    retry: false
+  });
+  const demoReservationSelection = useQuery({
+    queryKey: ['guidewire-demo-reservation-selection', demoReservationCaseCode],
+    queryFn: () => apiFetch<DemoReservationSelection>(`/api/demo/guidewire/cases/${demoReservationCaseCode}/reservation-selection`),
+    enabled: opened && Boolean(snapshot?.id) && Boolean(demoReservationCaseCode),
     retry: false
   });
   useEffect(() => {
@@ -1111,7 +1125,10 @@ export function EntityOperationWorkspace({ opened, entity, applications, relatio
   });
 
   const reserve = useMutation({
-    mutationFn: () => apiPost<ReservationResult>(`/api/business-entities/${entity?.id}/reservations`, {
+    mutationFn: () => {
+      if (demoReservationCaseCode && !demoReservationSelection.data)
+        throw new Error('The selected demo scenario keys could not be loaded. Retry before reserving.');
+      return apiPost<ReservationResult>(`/api/business-entities/${entity?.id}/reservations`, {
       name: `${entity?.name || 'Entity'} ${targetEnvironment} reservation`,
       snapshotId: snapshot?.id,
       purpose: `Testing from execution plan ${plan?.id}`,
@@ -1120,13 +1137,20 @@ export function EntityOperationWorkspace({ opened, entity, applications, relatio
       count: 1,
       ttlHours: 24,
       conflictPolicy: 'BLOCK',
-      materializeCapsules: false
-    }),
+      materializeCapsules: false,
+      ...(demoReservationCaseCode ? {
+        businessKeys: demoReservationSelection.data?.businessKeys,
+        memberCriteria: demoReservationSelection.data?.memberCriteria
+      } : {})
+    });
+    },
     onSuccess: (result) => {
       setReservation(result.reservation || null);
       if (result.reservation) queryClient.setQueryData<NonNullable<ReservationResult['reservation']>[]>(['entity-operation-reservations', entity?.id], items => [result.reservation!, ...(items || []).filter(item => item.id !== result.reservation?.id)]);
       void queryClient.invalidateQueries({ queryKey: ['entity-operation-reservations', entity?.id] });
-      notifications.show({ color: 'green', title: 'Record keys reserved', message: 'The captured root and member keys are reserved for 24 hours. This does not lock the entire delivered dataset.' });
+      notifications.show({ color: 'green', title: 'Source record keys reserved', message: demoReservationCaseCode
+        ? 'Keys were sampled only from this fictional scenario for 24 hours. This does not reserve the delivered QA dataset.'
+        : 'The selected root and sampled source-member keys are reserved for 24 hours. This does not reserve the delivered QA dataset.' });
     },
     onError: showError('Could not reserve entity')
   });
@@ -2182,7 +2206,7 @@ export function EntityOperationWorkspace({ opened, entity, applications, relatio
               <StageHeader title="Tester state lifecycle" description="Bookmark the certified state, reserve it for a tester, then release it without rebuilding the entity architecture." />
               <div className="entity-lifecycle-grid">
                 <LifecycleAction number="1" title="Bookmark" detail={snapshot ? `#${snapshot.id} · ${snapshot.status || 'CREATED'}` : snapshotCaptureMode === 'PHYSICAL_SNAPSHOT' ? 'Capture physical application snapshots that can be restored.' : 'Capture immutable execution and row-count evidence.'} icon={<IconBookmark size={22} />} action={<Stack gap="xs"><Text size="xs" fw={700}>Capture mode</Text><SegmentedControl aria-label="Bookmark capture mode" fullWidth size="xs" data={[{ value: 'EVIDENCE_ONLY', label: 'Evidence' }, { value: 'PHYSICAL_SNAPSHOT', label: 'Physical' }]} value={snapshotCaptureMode} disabled={Boolean(snapshot)} onChange={(value) => setSnapshotCaptureMode((value as SnapshotCaptureMode) || 'EVIDENCE_ONLY')} /><Button disabled={!certified || Boolean(snapshot)} loading={createBookmark.isPending} onClick={() => createBookmark.mutate()}>Create bookmark</Button></Stack>} />
-                <LifecycleAction number="2" title="Reserve record keys" detail={reservation ? `#${reservation.id} · ${reservation.status || 'ACTIVE'}` : 'Reserve one root key and sampled source-member keys for 24 hours—not the entire target release.'} icon={<IconShieldCheck size={22} />} action={<Button disabled={!snapshot?.id || Boolean(reservation && reservation.status !== 'RELEASED' && reservation.status !== 'EXPIRED' && (!reservation.expiresAt || Date.parse(reservation.expiresAt) > Date.now()))} loading={reserve.isPending} onClick={() => reserve.mutate()}>Reserve 24 hours</Button>} />
+                <LifecycleAction number="2" title="Reserve source record keys" detail={reservation ? `#${reservation.id} · ${reservation.status || 'ACTIVE'}` : demoReservationCaseCode ? 'Reserve keys sampled only from this fictional scenario. This does not reserve the delivered QA release.' : 'Reserve the selected source root and independently sampled member keys for 24 hours. This does not reserve the delivered QA release.'} icon={<IconShieldCheck size={22} />} action={<Stack gap={4}><Button disabled={!snapshot?.id || Boolean(demoReservationCaseCode && !demoReservationSelection.data) || Boolean(reservation && reservation.status !== 'RELEASED' && reservation.status !== 'EXPIRED' && (!reservation.expiresAt || Date.parse(reservation.expiresAt) > Date.now()))} loading={reserve.isPending || Boolean(demoReservationCaseCode && demoReservationSelection.isPending)} onClick={() => reserve.mutate()}>Reserve source keys</Button>{demoReservationCaseCode && demoReservationSelection.isError ? <Button size="xs" variant="subtle" onClick={() => void demoReservationSelection.refetch()}>Retry scenario keys</Button> : null}</Stack>} />
                 <LifecycleAction number="3" title="Refresh / rewind" detail={snapshotCaptureMode === 'PHYSICAL_SNAPSHOT' ? 'Preview and restore every mapped VDB from this coordinated bookmark.' : 'A physical snapshot is required for refresh or rewind.'} icon={<IconRefresh size={22} />} action={<Button variant="default" disabled={!snapshot?.id || snapshotCaptureMode !== 'PHYSICAL_SNAPSHOT'} onClick={() => { setRollbackPreview(null); setRollbackConfirm(''); setLifecycleOpened(true); }}>Open lifecycle controls</Button>} />
                 <LifecycleAction number="4" title="Release" detail="Release ownership while retaining immutable execution evidence." icon={<IconX size={22} />} action={<Button color="red" variant="light" disabled={!reservation?.id || reservation.status === 'RELEASED'} loading={release.isPending} onClick={() => release.mutate()}>Release reservation</Button>} />
               </div>
@@ -3190,6 +3214,21 @@ function actionColor(action?: string | null) {
 function parseJson(value?: string | null): Record<string, unknown> {
   if (!value) return {};
   try { return JSON.parse(value) as Record<string, unknown>; } catch { return {}; }
+}
+
+function guidewireDemoCaseCode(entityName?: string, planJson?: string | null): string | null {
+  if (!entityName?.startsWith('Insurance demo - ')) return null;
+  const tablePlans = parseJson(planJson).tablePlans;
+  if (!Array.isArray(tablePlans)) return null;
+  for (const tablePlan of tablePlans) {
+    if (!tablePlan || typeof tablePlan !== 'object' || !Array.isArray(tablePlan.criteria)) continue;
+    for (const criterion of tablePlan.criteria) {
+      if (criterion?.column !== 'scenario_code' || criterion?.operator !== 'EQ') continue;
+      const code = String(criterion.value || '');
+      if (['DUI_RENEWAL', 'BILLING_DELINQUENCY', 'CLAIM_PARTIAL_CHECK'].includes(code)) return code;
+    }
+  }
+  return null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -42,6 +42,7 @@ public class FlowEphemeralModelClient {
     private final AiAssistantService guard;
     private final ObjectMapper json;
     private final Sender sender;
+    private final boolean defaultSender;
 
     record Reply(int status, byte[] body) {}
     @FunctionalInterface interface Sender { Reply send(URI uri, String key, byte[] body) throws Exception; }
@@ -50,6 +51,7 @@ public class FlowEphemeralModelClient {
     FlowEphemeralModelClient(AiAssistantService guard, Sender sender) {
         this.guard = guard;
         this.sender = sender == null ? this::send : sender;
+        this.defaultSender = sender == null;
         json = new ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
                 .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
         json.getFactory().setStreamReadConstraints(StreamReadConstraints.builder()
@@ -83,7 +85,15 @@ public class FlowEphemeralModelClient {
     /** The orchestrator may require a declared read-only lookup; never accept a model-invented tool name. */
     public ObjectNode complete(String provider, String model, ArrayNode messages, ArrayNode tools,
                                FlowSessionCredentials keys, String nodeKey, String requiredTool) {
-        return completeRequest(provider,model,messages,tools,keys,nodeKey,requiredTool,null);
+        return completeRequest(provider,model,messages,tools,keys,nodeKey,requiredTool,null,2048,45);
+    }
+
+    /**
+     * Flow design assistant: one tool-free JSON-object answer with a larger output budget and deadline,
+     * because a whole workflow design is longer than an agent turn. Same key, safety and response checks.
+     */
+    public ObjectNode completeDesign(String provider, String model, ArrayNode messages, FlowSessionCredentials keys, String nodeKey) {
+        return completeRequest(provider, model, messages, null, keys, nodeKey, null, null, 8192, 120);
     }
 
     public static boolean supportsStrictOutput(String provider,String model) {
@@ -104,15 +114,15 @@ public class FlowEphemeralModelClient {
                 throw ApiException.bad("Structured agent output supports named string, number and boolean fields only");
             properties.putObject(entry.getKey()).put("type",entry.getValue().asText()); required.add(entry.getKey());
         });
-        return completeRequest(provider,model,messages,null,keys,nodeKey,null,schema);
+        return completeRequest(provider,model,messages,null,keys,nodeKey,null,schema,2048,45);
     }
 
     private ObjectNode completeRequest(String provider,String model,ArrayNode messages,ArrayNode tools,
-            FlowSessionCredentials keys,String nodeKey,String requiredTool,ObjectNode outputSchema) {
+            FlowSessionCredentials keys,String nodeKey,String requiredTool,ObjectNode outputSchema,int maxTokens,int timeoutSeconds) {
         validateSelection(provider, model);
         if (messages == null || messages.isEmpty() || messages.size() > 70 || tools != null && tools.size() > 6)
             throw ApiException.bad("Agent message or tool budget exceeded");
-        ObjectNode request = json.createObjectNode().put("model", model).put("max_completion_tokens", 2048);
+        ObjectNode request = json.createObjectNode().put("model", model).put("max_completion_tokens", maxTokens);
         request.set("messages", messages);
         if ("openai".equals(provider)) request.put("store", false);
         if (tools != null && !tools.isEmpty()) {
@@ -146,7 +156,8 @@ public class FlowEphemeralModelClient {
             }
             if (tools != null) assertSafeContent(tools.toString());
             Reply reply;
-            try { reply = sender.send(URI.create(ENDPOINTS.get(provider)), keys.require(nodeKey), body); }
+            try { reply = defaultSender ? send(URI.create(ENDPOINTS.get(provider)), keys.require(nodeKey), body, timeoutSeconds)
+                    : sender.send(URI.create(ENDPOINTS.get(provider)), keys.require(nodeKey), body); }
             catch (ApiException safe) { throw safe; }
             catch (Exception ignored) { throw ApiException.bad("Hosted model request failed; no automatic retry was attempted"); }
             if (reply.status != 200) throw statusFailure(reply);
@@ -203,17 +214,19 @@ public class FlowEphemeralModelClient {
         }) + " (provider HTTP " + reply.status + ")");
     }
 
-    private Reply send(URI uri, String key, byte[] body) {
+    private Reply send(URI uri, String key, byte[] body) { return send(uri, key, body, 45); }
+
+    private Reply send(URI uri, String key, byte[] body, int timeoutSeconds) {
         HttpPost request = new HttpPost(uri);
         Future<Reply> future;
-        try { future = CALLS.submit(() -> sendNow(uri, key, body, request)); }
+        try { future = CALLS.submit(() -> sendNow(uri, key, body, request, timeoutSeconds <= 45 ? 30 : timeoutSeconds - 5)); }
         catch (RejectedExecutionException ignored) { throw ApiException.bad("Hosted model capacity is busy; try again later"); }
-        try { return future.get(45, TimeUnit.SECONDS); }
+        try { return future.get(timeoutSeconds, TimeUnit.SECONDS); }
         catch (InterruptedException interrupted) {
             request.cancel(); future.cancel(true); Thread.currentThread().interrupt();
             throw ApiException.bad("Hosted model request was interrupted");
         } catch (TimeoutException timeout) {
-            request.cancel(); future.cancel(true); throw ApiException.bad("Hosted model request exceeded its 45 second deadline");
+            request.cancel(); future.cancel(true); throw ApiException.bad("Hosted model request exceeded its " + timeoutSeconds + " second deadline");
         } catch (ExecutionException failure) {
             request.cancel();
             if (failure.getCause() instanceof ApiException safe) throw safe;
@@ -221,7 +234,7 @@ public class FlowEphemeralModelClient {
         }
     }
 
-    private Reply sendNow(URI uri, String key, byte[] body, HttpPost request) throws Exception {
+    private Reply sendNow(URI uri, String key, byte[] body, HttpPost request, int responseSeconds) throws Exception {
         InetAddress[] addresses = InetAddress.getAllByName(uri.getHost());
         if (addresses.length == 0 || addresses.length > 32) throw ApiException.bad("Hosted model DNS resolution failed");
         for (InetAddress address : addresses) if (!FlowConnectionCatalog.allowedAddress(address, false))
@@ -232,7 +245,7 @@ public class FlowEphemeralModelClient {
                         .setMaxHeaderCount(64).setMaxLineLength(8192).build()).build())
                 .setMaxConnTotal(1).setMaxConnPerRoute(1).build();
         var config = RequestConfig.custom().setConnectionRequestTimeout(Timeout.ofSeconds(5))
-                .setConnectTimeout(Timeout.ofSeconds(5)).setResponseTimeout(Timeout.ofSeconds(30))
+                .setConnectTimeout(Timeout.ofSeconds(5)).setResponseTimeout(Timeout.ofSeconds(responseSeconds))
                 .setRedirectsEnabled(false).build();
         try (var client = HttpClients.custom().setConnectionManager(manager).setDefaultRequestConfig(config)
                 .disableRedirectHandling().disableAutomaticRetries().disableCookieManagement().disableAuthCaching()

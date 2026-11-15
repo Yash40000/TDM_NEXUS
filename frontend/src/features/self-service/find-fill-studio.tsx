@@ -1,0 +1,348 @@
+'use client';
+
+import { useEffect, useMemo, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { Alert, Badge, Button, Checkbox, FileInput, Group, NumberInput, Paper, Select, SimpleGrid, Stack, Text, Textarea, TextInput, Title } from '@mantine/core';
+import { IconArrowRight, IconDownload, IconLock, IconPlus, IconRefresh, IconSearch, IconSparkles, IconTrash } from '@tabler/icons-react';
+import { apiFetch, apiFormPost, apiPost } from '@/lib/api';
+import { usePermissions } from '@/lib/use-permissions';
+
+type Architecture = { entityId: number; name: string; status: string; tableCount: number; applicationCount: number };
+type Environment = { id: number; name: string; active: boolean; maxEntitiesPerTask: number; maxReservationDays: number; connections: { applicationKey: string; dataSourceId: number; schemaName: string }[] };
+type Field = { memberId: number; column: string; label: string };
+type Condition = { memberId: number; column: string; operator: 'EQ' | 'NE'; value: string };
+type Preview = { id: string; entityId: number; environmentId: number; requestedCount: number; availableCount: number; shortfall: number; matchingCount: number; alreadyReservedCount: number; status: string; coverage: string; reservationId: number | null; generationId: string | null; expiresAt?: string | null; nearMatches: NearMatch[] };
+type NearMatch = { id: string; rootKey: Record<string, string | number>; matchedConditions: number; totalConditions: number; unmetCriteria: string[] };
+type IndexStatus = { snapshotId: string | null; entityId: number; environmentId: number; rootCount: number; rowCount: number; refreshedAt: string | null; current: boolean };
+type Adjustment = { id: string; previewId: string; candidateId: string; flowId: string; runId: string; status: string; count: number };
+type FlowDetail = LinkedFlow & { definition: { inputs: Record<string, string | number | boolean | null> } };
+type FlowRun = { id: string; status: string; message?: string; completedRecords?: number; outputAvailable?: boolean };
+type TopUp = { id: string; previewId: string; plannedEntities: number; status: string; message: string; steps: { capsuleId: number; versionNo: number; previewRunId: number; executionRunId: number | null; status: string; message: string }[] };
+type MaskProfile = { id: number; name: string; status: string; versionNo: number };
+type MaskJob = { id: number; status: string; stage: string; progress: number; originalFilename: string; findingsCount: number; message?: string; errorMessage?: string };
+type Suggestion = { entityId: number; count: number | null; conditions: Condition[]; minimumMatchingRows: Record<number, number>; unresolved: string[]; explanation: string };
+type LinkedFlow = { id: string; name: string; description?: string; kind: string; entityId: number | null; status: string; version: number; publishedVersion: number | null };
+
+const BASE = '/api/self-service/find-fill';
+const errorText = (error: unknown) => error instanceof Error ? error.message : 'The request could not be completed.';
+
+export function FindFillStudio({ onOpenGeneration }: { onOpenGeneration: (id: string) => void }) {
+  const { can } = usePermissions();
+  const architectures = useQuery({ queryKey: ['find-fill-architectures'], queryFn: () => apiFetch<Architecture[]>('/api/self-service/architecture-generation/architectures') });
+  const environments = useQuery({ queryKey: ['find-fill-environments'], queryFn: () => apiFetch<Environment[]>('/api/environments') });
+  const history = useQuery({ queryKey: ['find-fill-history'], queryFn: () => apiFetch<Preview[]>(BASE) });
+  const [entityId, setEntityId] = useState<string | null>(null);
+  const [environmentId, setEnvironmentId] = useState<string | null>(null);
+  const [count, setCount] = useState<number | string>(10);
+  const [holdHours, setHoldHours] = useState<number | string>(72);
+  const [scenario, setScenario] = useState('Find matching customers for QA testing');
+  const [provider, setProvider] = useState<string | null>(null);
+  const [modelId, setModelId] = useState('openai/gpt-oss-20b');
+  const [apiKey, setApiKey] = useState('');
+  const [hostedConsent, setHostedConsent] = useState(false);
+  const [suggestion, setSuggestion] = useState<Suggestion | null>(null);
+  const [unresolved, setUnresolved] = useState<string[]>([]);
+  const [unresolvedAcknowledged, setUnresolvedAcknowledged] = useState(false);
+  const [conditions, setConditions] = useState<Condition[]>([]);
+  const [minimum, setMinimum] = useState<Record<number, number>>({});
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [topUp, setTopUp] = useState<TopUp | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [maskProfileId, setMaskProfileId] = useState<string | null>(null);
+  const [maskFile, setMaskFile] = useState<File | null>(null);
+  const [maskJobId, setMaskJobId] = useState<number | null>(null);
+  const [maskBusy, setMaskBusy] = useState(false);
+  const [maskError, setMaskError] = useState<string | null>(null);
+  const [adjustmentFlowId, setAdjustmentFlowId] = useState<string | null>(null);
+  const [adjustmentCandidateId, setAdjustmentCandidateId] = useState<string | null>(null);
+  const [adjustmentInputs, setAdjustmentInputs] = useState<Record<string, string | number | boolean | null>>({});
+  const [adjustment, setAdjustment] = useState<Adjustment | null>(null);
+  const fields = useQuery({ queryKey: ['find-fill-fields', entityId], queryFn: () => apiFetch<Field[]>(`${BASE}/fields/${entityId}`), enabled: Boolean(entityId) });
+  const qaIndex = useQuery({ queryKey: ['find-fill-index', entityId, environmentId], queryFn: () => apiFetch<IndexStatus>(`${BASE}/index/${entityId}/${environmentId}`), enabled: Boolean(entityId && environmentId) });
+  const flows = useQuery({ queryKey: ['find-fill-linked-flows', preview?.entityId], queryFn: () => apiFetch<LinkedFlow[]>('/api/api-flows'), enabled: Boolean(preview && preview.shortfall > 0 && can('datascope.read')) });
+  const flowDetail = useQuery({ queryKey: ['find-fill-flow', adjustmentFlowId], queryFn: () => apiFetch<FlowDetail>(`/api/api-flows/${adjustmentFlowId}`), enabled: Boolean(adjustmentFlowId) });
+  const adjustmentRun = useQuery({ queryKey: ['find-fill-adjustment-run', adjustment?.runId], queryFn: () => apiFetch<FlowRun>(`/api/api-flows/runs/${adjustment?.runId}`), enabled: Boolean(adjustment?.runId), refetchInterval: (query) => ['RUNNING', 'APPROVED', 'PENDING_APPROVAL'].includes((query.state.data as FlowRun | undefined)?.status || '') ? 2000 : false });
+  const maskProfiles = useQuery({ queryKey: ['find-fill-mask-profiles'], queryFn: () => apiFetch<MaskProfile[]>('/api/unstructured/profiles'), enabled: can('unstructured.read') });
+  const maskJob = useQuery({ queryKey: ['find-fill-mask-job', maskJobId], queryFn: () => apiFetch<MaskJob>(`/api/unstructured/jobs/${maskJobId}`), enabled: Boolean(maskJobId), refetchInterval: (query) => ['QUEUED', 'RUNNING'].includes((query.state.data as MaskJob | undefined)?.status || '') ? 2000 : false });
+  const fieldOptions = useMemo(() => (fields.data || []).map((field) => ({ value: `${field.memberId}:${field.column}`, label: `${field.label} · ${field.column}` })), [fields.data]);
+  const selectedEnvironment = environments.data?.find((item) => String(item.id) === environmentId);
+  const linkedFlows = (flows.data || []).filter((flow) => flow.entityId === preview?.entityId && flow.kind === 'GENERATE' && flow.status === 'PUBLISHED' && flow.version === flow.publishedVersion);
+  const selectedCandidate = (preview?.nearMatches || []).find((item) => item.id === adjustmentCandidateId);
+  const declaredInputs = flowDetail.data?.definition?.inputs || {};
+  const bindingNames = new Set<string>();
+  if ('environmentId' in declaredInputs) bindingNames.add('environmentId');
+  if (selectedCandidate) for (const key of Object.keys(selectedCandidate.rootKey)) {
+    const name = Object.keys(declaredInputs).find((input) => canonical(input) === canonical(key))
+      || (Object.keys(selectedCandidate.rootKey).length === 1 && 'id' in declaredInputs ? 'id' : undefined);
+    if (name) bindingNames.add(name);
+  }
+  const flowCanBind = Boolean(selectedCandidate && 'environmentId' in declaredInputs
+    && Object.keys(selectedCandidate.rootKey).every((key) => Object.keys(declaredInputs).some((input) => canonical(input) === canonical(key))
+      || (Object.keys(selectedCandidate.rootKey).length === 1 && 'id' in declaredInputs)));
+
+  useEffect(() => {
+    if (!flowDetail.data || !selectedCandidate || !preview) return;
+    const next = { ...flowDetail.data.definition.inputs };
+    if ('environmentId' in next) next.environmentId = preview.environmentId;
+    for (const [key, value] of Object.entries(selectedCandidate.rootKey)) {
+      const name = Object.keys(next).find((input) => canonical(input) === canonical(key))
+        || (Object.keys(selectedCandidate.rootKey).length === 1 && 'id' in next ? 'id' : undefined);
+      if (name) next[name] = typeof next[name] === 'string' ? String(value) : value;
+    }
+    setAdjustmentInputs(next);
+  }, [flowDetail.data, selectedCandidate?.id, preview?.id]);
+
+  const interpret = async () => {
+    setError(null); setBusy('interpret'); setSuggestion(null);
+    try {
+      setSuggestion(await apiPost<Suggestion>(`${BASE}/interpret`, {
+        requirement: scenario.trim(), entityId: entityId ? Number(entityId) : null,
+        providerId: provider, modelId, apiKey, hostedConsent,
+      }));
+    } catch (failure) { setError(errorText(failure)); }
+    finally { setApiKey(''); setBusy(null); }
+  };
+
+  const applySuggestion = () => {
+    if (!suggestion) return;
+    setEntityId(String(suggestion.entityId));
+    setCount(suggestion.count ?? '');
+    setConditions(suggestion.conditions);
+    setMinimum(suggestion.minimumMatchingRows);
+    setUnresolved(suggestion.unresolved);
+    setUnresolvedAcknowledged(false);
+    setPreview(null);
+    setSuggestion(null);
+  };
+
+  const search = async () => {
+    setError(null); setBusy('search'); setPreview(null); setTopUp(null); setAdjustment(null);
+    try {
+      const result = await apiPost<Preview>(`${BASE}/search`, {
+        entityId: Number(entityId), environmentId: Number(environmentId), count: Number(count),
+        holdHours: Number(holdHours), scenario: scenario.trim(),
+        selection: { conditions: conditions.filter((item) => item.value.trim()).map((item) => ({ ...item, value: item.value.trim() })), minimumMatchingRows: minimum },
+      });
+      setPreview(result); void history.refetch();
+    } catch (failure) { setError(errorText(failure)); }
+    finally { setBusy(null); }
+  };
+
+  const refreshQaIndex = async () => {
+    if (!entityId || !environmentId) return;
+    setError(null); setBusy('refresh-index');
+    try {
+      await apiPost<IndexStatus>(`${BASE}/index/${entityId}/${environmentId}/refresh`, {});
+      setPreview(null);
+      await qaIndex.refetch();
+    } catch (failure) { setError(errorText(failure)); }
+    finally { setBusy(null); }
+  };
+
+  const act = async (action: 'reserve' | 'release' | 'extend' | 'generation') => {
+    if (!preview) return;
+    setError(null); setBusy(action);
+    try {
+      if (action === 'generation') {
+        const result = await apiPost<{ generationId: string }>(`${BASE}/${preview.id}/generation`, {});
+        setPreview({ ...preview, generationId: result.generationId });
+        onOpenGeneration(result.generationId);
+      } else {
+        setPreview(await apiPost<Preview>(`${BASE}/${preview.id}/${action}`,
+          action === 'extend' ? { hours: Number(holdHours) } : {}));
+      }
+      void history.refetch();
+    } catch (failure) { setError(errorText(failure)); }
+    finally { setBusy(null); }
+  };
+
+  const open = async (id: string) => {
+    setError(null);
+    try {
+      setPreview(await apiFetch<Preview>(`${BASE}/${id}`));
+      try { setTopUp(await apiFetch<TopUp>(`${BASE}/${id}/top-up`)); }
+      catch { setTopUp(null); }
+      try { setAdjustment(await apiFetch<Adjustment>(`${BASE}/${id}/adjustment`)); }
+      catch { setAdjustment(null); }
+    }
+    catch (failure) { setError(errorText(failure)); }
+  };
+
+  const golden = async (execute: boolean) => {
+    if (!preview) return;
+    setError(null); setBusy(execute ? 'top-up-run' : 'top-up-plan');
+    try { setTopUp(await apiPost<TopUp>(`${BASE}/${preview.id}/top-up${execute ? '/execute' : ''}`, {})); }
+    catch (failure) { setError(errorText(failure)); }
+    finally { setBusy(null); }
+  };
+
+  const requestAdjustment = async () => {
+    if (!preview || !adjustmentCandidateId || !adjustmentFlowId || !flowCanBind) return;
+    setError(null); setBusy('adjustment');
+    try {
+      const created = await apiPost<Adjustment>(`${BASE}/${preview.id}/adjustment`, {
+        candidateId: adjustmentCandidateId, flowId: adjustmentFlowId, inputs: adjustmentInputs,
+      });
+      setAdjustment(created);
+    } catch (failure) { setError(errorText(failure)); }
+    finally { setBusy(null); }
+  };
+
+  const advanceAdjustment = async (action: 'approve' | 'launch') => {
+    if (!adjustment) return;
+    setError(null); setBusy(`adjustment-${action}`);
+    try {
+      await apiPost<FlowRun>(`/api/api-flows/runs/${adjustment.runId}/${action}`, {});
+      await adjustmentRun.refetch();
+    } catch (failure) { setError(errorText(failure)); }
+    finally { setBusy(null); }
+  };
+
+  const maskFileNow = async () => {
+    if (!maskFile || !maskProfileId) return;
+    setMaskError(null); setMaskBusy(true);
+    try {
+      const form = new FormData(); form.append('file', maskFile); form.append('profileId', maskProfileId);
+      const job = await apiFormPost<MaskJob>('/api/unstructured/jobs', form);
+      setMaskJobId(job.id); setMaskFile(null);
+    } catch (failure) { setMaskError(errorText(failure)); }
+    finally { setMaskBusy(false); }
+  };
+
+  return <Stack gap="md" maw={1220}>
+    <Paper withBorder radius="lg" p="lg">
+      <Group justify="space-between" align="flex-start"><div><Text fw={850} size="lg">Ask for test data in one line</Text><Text size="sm" c="dimmed">An AI assistant can suggest a published architecture, count and reviewed business criteria. You confirm them before any search or write.</Text></div><Badge variant="light">Optional AI assistant</Badge></Group>
+      <Textarea label="QA requirement" mt="md" autosize minRows={2} maxRows={4} value={scenario} onChange={(event) => { setScenario(event.currentTarget.value); setSuggestion(null); }} placeholder="Find 50 customers in NY with at least 2 active accounts" />
+      <SimpleGrid cols={{ base: 1, md: 3 }} mt="md">
+        <Select label="Model provider" placeholder="Choose provider" data={[{ value: 'groq', label: 'Groq' }, { value: 'openai', label: 'OpenAI' }]} value={provider} onChange={(value) => { setProvider(value); setModelId(value === 'openai' ? 'gpt-4.1-mini' : 'openai/gpt-oss-20b'); setSuggestion(null); }} />
+        <TextInput label="Model ID" placeholder="Provider model ID" value={modelId} onChange={(event) => setModelId(event.currentTarget.value)} />
+        <TextInput label="Session API key" type="password" autoComplete="off" value={apiKey} onChange={(event) => setApiKey(event.currentTarget.value)} placeholder="Used once, then cleared" />
+      </SimpleGrid>
+      <Group justify="space-between" mt="md"><Checkbox label="I agree to send this requirement and reviewed field names to the selected hosted model" checked={hostedConsent} onChange={(event) => setHostedConsent(event.currentTarget.checked)} /><Button variant="light" leftSection={<IconSparkles size={16} />} loading={busy === 'interpret'} disabled={!provider || !apiKey || !hostedConsent || scenario.trim().length < 12} onClick={() => void interpret()}>Suggest search criteria</Button></Group>
+      {suggestion ? <Alert color="blue" mt="md" title="Review AI suggestions before searching">
+        <Text size="sm">Architecture #{suggestion.entityId} · {suggestion.count ?? 'Count needs input'} records · {suggestion.conditions.length} conditions</Text>
+        {suggestion.explanation ? <Text size="sm" mt={4}>{suggestion.explanation}</Text> : null}
+        {suggestion.unresolved.length ? <Text size="sm" mt={4}>Needs your input: {suggestion.unresolved.join('; ')}</Text> : null}
+        <Button size="xs" mt="sm" onClick={applySuggestion}>Apply to form for review</Button>
+      </Alert> : null}
+    </Paper>
+    <Paper withBorder radius="lg" p="lg">
+      <Group justify="space-between" align="flex-start" mb="md">
+        <div><Title order={2}>Find data already in QA</Title><Text size="sm" c="dimmed">Search a registered test environment by reviewed business fields. Review the connected records before holding them.</Text></div>
+        <Badge variant="light" color="teal">Find → reserve → fill shortfall</Badge>
+      </Group>
+      <SimpleGrid cols={{ base: 1, md: 2 }}>
+        <Select searchable label="Entity Architecture" placeholder="Search published architectures" data={(architectures.data || []).map((item) => ({ value: String(item.entityId), label: `${item.name} · ${item.applicationCount} apps` }))} value={entityId} onChange={(value) => { setEntityId(value); setConditions([]); setMinimum({}); setUnresolved([]); setUnresolvedAcknowledged(false); setPreview(null); }} />
+        <Select searchable label="QA environment" placeholder="Search registered environments" data={(environments.data || []).filter((item) => item.active).map((item) => ({ value: String(item.id), label: item.name }))} value={environmentId} onChange={(value) => { setEnvironmentId(value); setPreview(null); }} />
+      </SimpleGrid>
+      {selectedEnvironment ? <Text size="xs" c="dimmed" mt={6}>{selectedEnvironment.connections.length} application routes · max {selectedEnvironment.maxEntitiesPerTask} entities · hold up to {selectedEnvironment.maxReservationDays} days</Text> : null}
+      {entityId && environmentId ? <Group justify="space-between" align="center" mt="sm">
+        <Text size="xs" c="dimmed">{qaIndex.data?.current
+          ? `QA search snapshot · ${qaIndex.data.rootCount} connected roots · refreshed ${new Date(qaIndex.data.refreshedAt!).toLocaleString()}`
+          : 'No current QA snapshot. Search reads the live target within its bounded limit.'}</Text>
+        {can('datascope.manage') ? <Button size="compact-sm" variant="subtle" leftSection={<IconRefresh size={14} />} loading={busy === 'refresh-index'} onClick={() => void refreshQaIndex()}>Refresh QA index</Button> : null}
+      </Group> : null}
+      <SimpleGrid cols={{ base: 1, sm: 2 }} mt="md">
+        <NumberInput label="Entities needed" min={1} max={1000} value={count} onChange={setCount} />
+        <NumberInput label="Hold for hours" min={1} max={(selectedEnvironment?.maxReservationDays || 7) * 24} value={holdHours} onChange={setHoldHours} />
+      </SimpleGrid>
+    </Paper>
+
+    <Paper withBorder radius="lg" p="lg">
+      <Group justify="space-between"><div><Text fw={800}>Business criteria</Text><Text size="sm" c="dimmed">Only steward-reviewed non-PII columns are searchable. Related-table conditions can require several matching rows.</Text></div><Button variant="light" leftSection={<IconPlus size={15} />} disabled={!fieldOptions.length || conditions.length >= 30} onClick={() => { const first = fields.data?.[0]; if (first) setConditions((items) => [...items, { memberId: first.memberId, column: first.column, operator: 'EQ', value: '' }]); }}>Add condition</Button></Group>
+      {!fieldOptions.length ? <Alert color="blue" mt="md" title="No reviewed parameters">An Entity Architecture owner can review and configure safe business fields in the parameter index. You can still search without conditions.</Alert> : null}
+      <Stack gap="xs" mt="md">
+        {conditions.map((item, index) => <SimpleGrid key={index} cols={{ base: 1, md: 4 }}>
+          <Select searchable aria-label={`Field ${index + 1}`} data={fieldOptions} value={`${item.memberId}:${item.column}`} onChange={(value) => { const field = fields.data?.find((entry) => `${entry.memberId}:${entry.column}` === value); if (field) setConditions((items) => items.map((entry, i) => i === index ? { ...entry, memberId: field.memberId, column: field.column } : entry)); }} />
+          <Select aria-label={`Operator ${index + 1}`} data={[{ value: 'EQ', label: 'Equals' }, { value: 'NE', label: 'Does not equal' }]} value={item.operator} onChange={(value) => setConditions((items) => items.map((entry, i) => i === index ? { ...entry, operator: value === 'NE' ? 'NE' : 'EQ' } : entry))} />
+          <TextInput aria-label={`Value ${index + 1}`} value={item.value} onChange={(event) => setConditions((items) => items.map((entry, i) => i === index ? { ...entry, value: event.currentTarget.value } : entry))} placeholder="Value" />
+          <Group wrap="nowrap"><NumberInput aria-label={`Minimum related rows ${index + 1}`} min={1} max={500} value={minimum[item.memberId] || 1} onChange={(value) => setMinimum((current) => ({ ...current, [item.memberId]: Number(value) || 1 }))} flex={1} /><Button variant="subtle" color="red" aria-label={`Remove condition ${index + 1}`} onClick={() => setConditions((items) => items.filter((_, i) => i !== index))}><IconTrash size={16} /></Button></Group>
+        </SimpleGrid>)}
+      </Stack>
+      {unresolved.length ? <Alert color="yellow" mt="md" title="Parts of the requirement were not mapped">
+        <Text size="sm">{unresolved.join('; ')}</Text>
+        <Checkbox mt="sm" label="I reviewed these gaps and accept that the search may be broader than the original request" checked={unresolvedAcknowledged} onChange={(event) => setUnresolvedAcknowledged(event.currentTarget.checked)} />
+      </Alert> : null}
+      <Group justify="flex-end" mt="lg"><Button leftSection={<IconSearch size={17} />} loading={busy === 'search'} disabled={!entityId || !environmentId || !scenario.trim() || Number(count) < 1 || Number(holdHours) < 1 || conditions.some((item) => !item.value.trim()) || (unresolved.length > 0 && !unresolvedAcknowledged)} onClick={() => void search()}>Search QA records</Button></Group>
+    </Paper>
+
+    {error ? <Alert color="red" title="Request needs attention" withCloseButton onClose={() => setError(null)}>{error}</Alert> : null}
+    {preview ? <Paper withBorder radius="lg" p="lg">
+      <Group justify="space-between"><div><Text fw={850} size="lg">Review the result</Text><Text size="xs" c="dimmed">Search {preview.id.slice(0, 8)} · {preview.coverage}</Text></div><Badge color={preview.status === 'RESERVED' ? 'green' : preview.status === 'RELEASED' ? 'gray' : 'blue'}>{preview.status}</Badge></Group>
+      <SimpleGrid cols={{ base: 2, sm: 4 }} mt="md">
+        <Result value={preview.requestedCount} label="Needed" />
+        <Result value={preview.availableCount} label="Available to hold" />
+        <Result value={preview.alreadyReservedCount} label="Held by others" />
+        <Result value={preview.shortfall} label="Still needed" />
+      </SimpleGrid>
+      <Group mt="lg" gap="sm">
+        {preview.status === 'PREVIEW' && preview.availableCount > 0 ? <Button leftSection={<IconLock size={16} />} loading={busy === 'reserve'} onClick={() => void act('reserve')}>Reserve {preview.availableCount} connected entities</Button> : null}
+        {preview.status === 'RESERVED' ? <Button variant="light" color="gray" loading={busy === 'release'} onClick={() => void act('release')}>Release reservation #{preview.reservationId}</Button> : null}
+        {preview.status === 'RESERVED' ? <Button variant="light" loading={busy === 'extend'} onClick={() => void act('extend')}>Extend hold to {holdHours} hours from now</Button> : null}
+        {preview.status === 'RESERVED' && preview.expiresAt ? <Text size="sm" c="dimmed">Held until {new Date(preview.expiresAt).toLocaleString()}</Text> : null}
+        {preview.reservationId ? <Button component="a" href={`${BASE}/${preview.id}/manifest.csv`} variant="light" leftSection={<IconDownload size={16} />}>Download record IDs</Button> : null}
+        {preview.shortfall > 0 ? <Button variant="light" leftSection={<IconSparkles size={16} />} loading={busy === 'generation'} onClick={() => preview.generationId ? onOpenGeneration(preview.generationId) : void act('generation')}>{preview.generationId ? 'Review generation proposal' : `Propose generation for ${preview.shortfall}`}</Button> : null}
+        {preview.shortfall > 0 && can('datascope.manage') && !topUp ? <Button variant="light" leftSection={<IconRefresh size={16} />} loading={busy === 'top-up-plan'} onClick={() => void golden(false)}>Preview masked golden-copy top-up</Button> : null}
+      </Group>
+      {preview.shortfall > 0 ? <Text size="sm" c="dimmed" mt="sm">Generation remains a separate reviewed plan. It will not launch or change QA data from this search.</Text> : null}
+      {preview.shortfall > 0 ? <Paper withBorder radius="md" p="md" mt="md">
+        <Text fw={750} size="sm">Adjust a near match through an approved application flow</Text>
+        <Text size="xs" c="dimmed" mb="sm">Choose an unreserved record and a published flow linked to this architecture. The flow must accept the QA environment and record key as inputs. Review the remaining inputs before requesting approval.</Text>
+        {preview.nearMatches?.length ? <SimpleGrid cols={{ base: 1, md: 2 }}>
+          <Select searchable label="Near-match record" placeholder="Choose a record to adjust" data={preview.nearMatches.map((item) => ({ value: item.id, label: `${Object.entries(item.rootKey).map(([key, value]) => `${key} ${value}`).join(' · ')} · ${item.matchedConditions}/${item.totalConditions} conditions` }))} value={adjustmentCandidateId} onChange={setAdjustmentCandidateId} disabled={Boolean(adjustment)} />
+          <Select searchable clearable label="Published application flow" placeholder={linkedFlows.length ? 'Search linked flows' : 'No linked published generation flow'} data={linkedFlows.map((flow) => ({ value: flow.id, label: `${flow.name} · v${flow.version}` }))} value={linkedFlows.some((flow) => flow.id === adjustmentFlowId) ? adjustmentFlowId : null} onChange={setAdjustmentFlowId} disabled={Boolean(adjustment)} />
+        </SimpleGrid> : <Text size="sm" c="dimmed">No eligible near match was found. Review generation or a masked golden-copy top-up.</Text>}
+        {selectedCandidate ? <Text size="xs" c="dimmed" mt="xs">Needs: {selectedCandidate.unmetCriteria.join('; ')}</Text> : null}
+        {flowDetail.data && selectedCandidate && !flowCanBind ? <Alert color="yellow" mt="sm">This flow needs declared environmentId and matching root-key inputs before it can adjust this QA record.</Alert> : null}
+        {flowDetail.data && selectedCandidate && flowCanBind && !adjustment ? <Stack gap="xs" mt="md">
+          {Object.entries(declaredInputs).map(([name, defaultValue]) => {
+            const locked = bindingNames.has(name);
+            const value = adjustmentInputs[name] ?? defaultValue;
+            if (typeof defaultValue === 'boolean') return <Checkbox key={name} label={name} checked={Boolean(value)} disabled={locked} onChange={(event) => setAdjustmentInputs((current) => ({ ...current, [name]: event.currentTarget.checked }))} />;
+            if (typeof defaultValue === 'number') return <NumberInput key={name} label={name} value={typeof value === 'number' || typeof value === 'string' ? value : ''} readOnly={locked} onChange={(next) => setAdjustmentInputs((current) => ({ ...current, [name]: Number(next) }))} />;
+            return <TextInput key={name} label={name} value={value == null ? '' : String(value)} readOnly={locked} onChange={(event) => setAdjustmentInputs((current) => ({ ...current, [name]: event.currentTarget.value }))} />;
+          })}
+          <Group justify="flex-end"><Button loading={busy === 'adjustment'} onClick={() => void requestAdjustment()}>Request reviewed adjustment</Button></Group>
+        </Stack> : null}
+        {adjustment ? <Group mt="md" gap="sm"><Badge color={['FAILED', 'CANCELLED', 'UNKNOWN_OUTCOME'].includes(adjustmentRun.data?.status || adjustment.status) ? 'red' : 'blue'}>{adjustmentRun.data?.status || adjustment.status}</Badge>
+          {adjustmentRun.data?.status === 'PENDING_APPROVAL' && can('provision.approve') ? <Button size="sm" loading={busy === 'adjustment-approve'} onClick={() => void advanceAdjustment('approve')}>Approve frozen run</Button> : null}
+          {adjustmentRun.data?.status === 'APPROVED' && can('provision.run') ? <Button size="sm" loading={busy === 'adjustment-launch'} onClick={() => void advanceAdjustment('launch')}>Launch approved run</Button> : null}
+          {adjustmentRun.data?.outputAvailable ? <Button component="a" href={`/api/api-flows/runs/${adjustment.runId}/download?format=xlsx`} size="sm" variant="light" leftSection={<IconDownload size={15} />}>Download result</Button> : null}
+          <Button component="a" href={`/flow-studio?flowId=${encodeURIComponent(adjustment.flowId)}`} size="sm" variant="subtle">Inspect run evidence</Button>
+        </Group> : null}
+        {!adjustment && adjustmentFlowId ? <Button component="a" href={`/flow-studio?flowId=${encodeURIComponent(adjustmentFlowId)}`} mt="sm" size="xs" variant="subtle" leftSection={<IconArrowRight size={14} />}>Open flow design</Button> : null}
+        {adjustmentRun.data?.status === 'COMPLETED' ? <Alert color="green" mt="sm">The application flow completed. Search QA again to verify the changed record before reserving it.</Alert> : null}
+        {adjustmentRun.data?.message && ['FAILED', 'UNKNOWN_OUTCOME', 'RECOVERY_REQUIRED'].includes(adjustmentRun.data.status) ? <Alert color="yellow" mt="sm">{adjustmentRun.data.message}</Alert> : null}
+      </Paper> : null}
+      {preview.reservationId ? <Text size="sm" c="dimmed" mt="xs">The CSV is a reservation manifest of record IDs and tables. Request a governed extract when the tester needs row data.</Text> : null}
+      {topUp ? <Paper withBorder radius="md" p="md" mt="md">
+        <Group justify="space-between"><div><Text fw={800}>Golden-copy top-up · {topUp.plannedEntities} entities</Text><Text size="sm" c="dimmed">{topUp.message}</Text></div><Badge color={topUp.status === 'PREVIEW' ? 'blue' : topUp.status === 'SUCCEEDED' ? 'green' : 'yellow'}>{topUp.status}</Badge></Group>
+        <Stack gap={4} mt="sm">{topUp.steps.map((step) => <Group key={`${step.capsuleId}-${step.versionNo}`} justify="space-between"><Text size="sm">Masked capsule #{step.capsuleId} · version {step.versionNo}</Text><Badge size="sm" variant="light">{step.status}</Badge></Group>)}</Stack>
+        {topUp.status === 'PREVIEW' ? <Group justify="flex-end" mt="md"><Button color="teal" loading={busy === 'top-up-run'} onClick={() => void golden(true)}>Execute reviewed top-up</Button></Group> : null}
+        {['SUCCEEDED', 'COMMITTED'].includes(topUp.status) ? <Alert color="green" mt="md" title="QA rows created">Search again to verify and reserve the new records. The original result remains an audit record.</Alert> : null}
+        {['PARTIAL', 'UNCERTAIN', 'FAILED', 'BLOCKED'].includes(topUp.status) ? <Alert color="yellow" mt="md" title="Inspect before retrying">Review the recorded lifecycle run status. This plan will not replay uncertain writes.</Alert> : null}
+      </Paper> : null}
+    </Paper> : null}
+
+    {history.data?.length ? <Paper withBorder radius="lg" p="md"><Text fw={800} mb="sm">Recent searches</Text><Stack gap="xs">{history.data.slice(0, 8).map((item) => <Group key={item.id} justify="space-between"><Text size="sm">{item.availableCount} available · {item.shortfall} short · {item.status.toLowerCase()}</Text><Button size="xs" variant="subtle" leftSection={<IconArrowRight size={14} />} onClick={() => void open(item.id)}>Open</Button></Group>)}</Stack></Paper> : null}
+    {can('unstructured.run') ? <Paper withBorder radius="lg" p="lg">
+      <Group justify="space-between" align="flex-start"><div><Text fw={800}>Need a masked file instead?</Text><Text size="sm" c="dimmed">Use an active, approved masking profile. The file is handled by the governed file masking worker.</Text></div><Badge variant="light">File delivery</Badge></Group>
+      <SimpleGrid cols={{ base: 1, md: 2 }} mt="md">
+        <Select searchable label="Masking profile" placeholder="Search active profiles" data={(maskProfiles.data || []).filter((item) => item.status === 'ACTIVE').map((item) => ({ value: String(item.id), label: `${item.name} · v${item.versionNo}` }))} value={maskProfileId} onChange={setMaskProfileId} />
+        <FileInput label="File to mask" placeholder="Choose a file" value={maskFile} onChange={setMaskFile} clearable />
+      </SimpleGrid>
+      <Group justify="flex-end" mt="md"><Button variant="light" loading={maskBusy} disabled={!maskFile || !maskProfileId} onClick={() => void maskFileNow()}>Mask and prepare download</Button></Group>
+      {maskError ? <Alert color="red" mt="md" title="File masking failed" withCloseButton onClose={() => setMaskError(null)}>{maskError}</Alert> : null}
+      {maskJob.data ? <Group justify="space-between" mt="md"><Text size="sm">{maskJob.data.originalFilename} · {maskJob.data.status} · {maskJob.data.progress}% · {maskJob.data.findingsCount} findings</Text>{maskJob.data.status === 'COMPLETED' ? <Button component="a" href={`/api/unstructured/jobs/${maskJob.data.id}/download`} size="sm" leftSection={<IconDownload size={15} />}>Download masked file</Button> : null}</Group> : null}
+      {maskJob.data?.errorMessage ? <Alert color="red" mt="xs">{maskJob.data.errorMessage}</Alert> : null}
+    </Paper> : null}
+    {(architectures.error || environments.error || fields.error || history.error) ? <Alert color="red" title="Search options could not load" icon={<IconRefresh size={16} />}>{errorText(architectures.error || environments.error || fields.error || history.error)}</Alert> : null}
+  </Stack>;
+}
+
+function Result({ value, label }: { value: number; label: string }) {
+  return <Paper withBorder radius="md" p="md"><Text size="xl" fw={850}>{value}</Text><Text size="xs" c="dimmed">{label}</Text></Paper>;
+}
+
+function canonical(value: string) { return value.replace(/[^a-z0-9]/gi, '').toLowerCase(); }

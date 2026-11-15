@@ -1,0 +1,22 @@
+{
+  "scenarioId": "ACCOUNTS-001",
+  "title": "Customer with accounts: referential integrity",
+  "industry": "Banking", "domain": "Account",
+  "reviewRequired": false, "issues": [],
+  "cases": [{
+    "caseId": "ACCOUNT-RELATION", "title": "Create 2 customers with 3 accounts",
+    "expectedOutcome": "CREATED", "expectedError": null,
+    "entities": [
+      {"name":"Customer", "count":2, "fields":[
+        {"name":"customer_id", "source":"generator", "generatorName":"UUIDGen", "dataType":"string", "unique":true},
+        {"name":"customer_name", "source":"generator", "generatorName":"NameGen", "dataType":"string"}
+      ], "checks":[]},
+      {"name":"Account", "count":3, "fields":[
+        {"name":"account_id", "source":"generator", "generatorName":"UUIDGen", "dataType":"string", "unique":true},
+        {"name":"customer_id", "source":"reference", "refEntity":"Customer", "refField":"customer_id", "dataType":"string"},
+        {"name":"account_type", "source":"options", "options":["CHECKING","SAVINGS"], "dataType":"string"},
+        {"name":"currency", "source":"fixed", "value":"USD", "dataType":"string"}
+      ], "checks":[]}
+    ]
+  }]
+}

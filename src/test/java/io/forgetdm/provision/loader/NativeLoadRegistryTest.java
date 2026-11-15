@@ -11,6 +11,16 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class NativeLoadRegistryTest {
     @Test
+    void portableJdbcIsNeverAdvertisedAsANativeLoader() {
+        NativeLoadRegistry registry = new NativeLoadRegistry();
+        NativeLoadStrategy strategy = registry.strategyFor(source("H2", "jdbc:h2:mem:insurance"));
+
+        assertEquals("JDBC_MULTI_ROW", strategy.strategy());
+        assertFalse(strategy.nativeAvailable());
+        assertEquals("IN_PROCESS_JDBC", strategy.launchMode());
+    }
+
+    @Test
     void oracleExecutorFallsBackWhenNativeClientIsNotConfigured() {
         NativeLoadRegistry registry = new NativeLoadRegistry();
         DataSourceEntity ds = source("ORACLE", "jdbc:oracle:thin:@//localhost:1521/FREEPDB1");

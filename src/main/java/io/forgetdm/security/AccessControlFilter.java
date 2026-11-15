@@ -171,12 +171,28 @@ public class AccessControlFilter extends OncePerRequestFilter {
             return "scenario.manage";
         }
         if (path.startsWith("/api/self-service")) {
+            if (path.startsWith("/api/self-service/find-fill")) {
+                if (path.endsWith("/interpret")) return "assistant.use";
+                if (path.endsWith("/refresh")) return "datascope.manage";
+                if (read || path.endsWith("/search")) return "datascope.read";
+                if (path.endsWith("/adjustment")) return "provision.run";
+                if (path.endsWith("/generation")) return "synthetic.run";
+                if (path.contains("/top-up")) return "datascope.manage";
+                return "reservation.manage";
+            }
+            if (path.startsWith("/api/self-service/architecture-generation")) {
+                if (read || path.endsWith("/preview")) return "assistant.use";
+                return "provision.run";
+            }
             if (path.contains("/decision/")) return "provision.approve";
             if (path.startsWith("/api/self-service/v2/products") || path.startsWith("/api/self-service/v2/candidates")) {
                 return "datascope.manage";
             }
             if (path.contains("/templates/")) return "datascope.manage";
             return read ? "provision.read" : "provision.run";
+        }
+        if (path.startsWith("/api/demo/guidewire")) {
+            return read ? "provision.read" : "admin.all";
         }
         if (path.equals("/api/audit/verify") ||
                 ("POST".equals(m) && path.equals("/api/audit/reanchor"))) return "admin.all";

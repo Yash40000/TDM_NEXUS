@@ -907,6 +907,87 @@ class BusinessEntityEnterpriseServiceTest {
     }
 
     @Test
+    void reviewedRequestGeneratesExactRootCountAndLargerLinkedTableWithoutEditingPublishedRules() {
+        approveRun();
+        BusinessEntityExecutionOutputService outputService = mock(BusinessEntityExecutionOutputService.class);
+        when(outputService.validateTarget(eq("XLSX"), any())).thenAnswer(invocation ->
+                new BusinessEntityExecutionOutputService.ValidatedTarget("XLSX", invocation.getArgument(1)));
+        ReflectionTestUtils.setField(service, "executionOutputService", outputService);
+        entity.setStatus("PUBLISHED");
+        entity.setCurrentVersionNo(10);
+        entity.setPublishedVersionNo(10);
+        entity.setArchitecturePlanMode("MASK");
+        entity.setArchitectureJson("""
+                {"planMode":"MASK","applications":[{"id":"app-core","tables":["customers","accounts"]}],
+                 "relationships":[{"id":"customer-accounts","enabled":true,"preference":"AUTO","kind":"PARENT_CHILD",
+                   "parentSliceId":"app-core","parentTable":"customers","parentColumn":"customer_id",
+                   "childSliceId":"app-core","childTable":"accounts","childColumn":"customer_id"}],
+                 "fieldRules":[{"sliceId":"app-core","table":"customers","column":"full_name",
+                    "executionAction":"MASK","maskFunction":"FULL_NAME"}],"tablePlans":[]}
+                """);
+        BusinessEntityMemberEntity customer = member(11L, 101L, "customers", "customer_id", "customer");
+        customer.setApplicationId("app-core"); customer.setSystemName("Core Banking"); customer.setDatasetId(201L);
+        BusinessEntityMemberEntity account = member(12L, 101L, "accounts", "account_id", "account");
+        account.setApplicationId("app-core"); account.setSystemName("Core Banking"); account.setDatasetId(201L);
+        when(entities.getDetail(1L)).thenReturn(new BusinessEntityService.BusinessEntityDetail(
+                entity, List.of(customer, account), null, Map.of(101L, "pg-source")));
+        when(synthetic.startGenerateForExecution(any(SyntheticGenService.GenPlan.class),
+                anyLong(), anyLong(), anyString(), anyString()))
+                .thenReturn(Map.of("id", "reviewed-generation-run", "status", "PENDING"));
+        List<EntityArchitectureService.FieldRule> reviewed = List.of(
+                generated("customers", "customer_id", "BIGINT", "SEQUENCE"),
+                generated("customers", "full_name", "VARCHAR", "FULL_NAME"),
+                generated("accounts", "account_id", "BIGINT", "SEQUENCE"),
+                generated("accounts", "customer_id", "BIGINT", "SEQUENCE"),
+                new EntityArchitectureService.FieldRule("accounts-customer-name", "app-core", "accounts",
+                        "customer_name", null, "VARCHAR", null, null, null, "GENERATE",
+                        null, null, null, "LOOKUP", "full_name", "customer_id",
+                        null, "SELF_SERVICE_REVIEW", null, null, null));
+        var target = new BusinessEntityEnterpriseService.ApplicationTargetRequest(
+                201L, "Core Banking", 102L, "uat", null, "INSERT", "NONE", 1000, true);
+        var design = new BusinessEntityEnterpriseService.ReviewedGenerationDesign(10, reviewed,
+                Map.of("app-core.customers", 1000L, "app-core.accounts", 2000L), List.of(),
+                "request-test", "Create 1000 customers and 2000 linked accounts");
+        Map<String, Object> plan = service.createReviewedGenerationPlan(1L,
+                new BusinessEntityEnterpriseService.ExecutionPlanRequest(
+                        "Reviewed generation", "SYNTHETIC", "PROD", "UAT", "PLAN_ONLY",
+                        null, null, null, List.of(target), 1000), design);
+        assertTrue(String.valueOf(plan.get("validationJson")).contains("REVIEWED_GENERATION_VOLUME"));
+        service.launchExecutionPlan(((Number) plan.get("id")).longValue(), null);
+        verify(synthetic).startGenerateForExecution(argThat(generation -> {
+            if (generation.tables().size() != 2) return false;
+            if (generation.targetSystems().size() != 2
+                    || !"DATABASE".equals(generation.targetSystems().get(0).targetType())
+                    || !"XLSX".equals(generation.targetSystems().get(1).targetType())
+                    || !generation.targetSystems().get(0).tables().equals(generation.targetSystems().get(1).tables())
+                    || !"self-service-request-test-application-1.xlsx".equals(
+                            ((Map<?, ?>) generation.targetSystems().get(1).outputConfiguration()).get("fileName"))) {
+                return false;
+            }
+            var counts = generation.tables().stream().map(SyntheticGenService.GenTable::rowCount).sorted().toList();
+            var fk = generation.tables().stream().flatMap(table -> table.columns().stream())
+                    .filter(column -> column.fkTable() != null).findFirst().orElse(null);
+            var lookup = generation.tables().stream().flatMap(table -> table.columns().stream())
+                    .filter(column -> "LOOKUP".equals(column.generator())).findFirst().orElse(null);
+            boolean resolvedLookup = lookup != null && generation.tables().stream().anyMatch(table ->
+                    table.columns().stream().anyMatch(column -> column.name().equals(lookup.param1())))
+                    && generation.tables().stream().anyMatch(table -> table.columns().stream()
+                            .anyMatch(column -> column.name().equals(lookup.param2())));
+            return counts.equals(List.of(1000L, 2000L)) && fk != null
+                    && Integer.valueOf(1).equals(fk.fkMin()) && Integer.valueOf(2).equals(fk.fkMax())
+                    && resolvedLookup;
+        }), anyLong(), anyLong(), anyString(), anyString());
+        assertTrue(entity.getArchitectureJson().contains("\"maskFunction\":\"FULL_NAME\""));
+    }
+
+    private static EntityArchitectureService.FieldRule generated(String table, String column,
+                                                                   String type, String generator) {
+        return new EntityArchitectureService.FieldRule(table + "-" + column, "app-core", table, column,
+                null, type, null, null, null, "GENERATE", null, null, null,
+                generator, null, null, null, "SELF_SERVICE_REVIEW", null, null, null);
+    }
+
+    @Test
     void architectureSyntheticPlanGeneratesOneSharedCrossApplicationIdentityCohort() {
         approveRun();
         entity.setStatus("PUBLISHED");

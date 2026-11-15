@@ -488,7 +488,7 @@ function RequirementWorkspace(props: WorkspaceProps) {
       {props.stage === 1 ? <DataRequirements revision={revision} /> : null}
       {props.stage === 2 ? <ManifestPanel revision={revision} blockers={props.blockers} /> : null}
       {props.stage === 3 ? <ReviewPanel {...props} detail={detail} revision={revision} /> : null}
-      {props.stage === 4 ? <RequirementFulfillmentPanel key={`${detail.id}-${detail.activeRevisionNo}-${revision.fingerprint}`} detail={detail} revision={revision} canRun={props.canPlan} canDownload={props.canDownload} canGenerate={props.canGenerate} /> : null}
+      {props.stage === 4 ? <RequirementFulfillmentPanel key={`${detail.id}-${detail.activeRevisionNo}-${revision.fingerprint}`} detail={detail} revision={revision} canRun={props.canPlan} canDownload={props.canDownload} canGenerate={props.canGenerate} onReview={() => props.setStage(3)} /> : null}
       <Group justify="space-between"><Button variant="default" disabled={props.stage === 0} onClick={() => props.setStage(Math.max(0, props.stage - 1))}>Back</Button><Button rightSection={<IconArrowRight size={15} />} disabled={props.stage === STAGES.length - 1} onClick={() => props.setStage(Math.min(STAGES.length - 1, props.stage + 1))}>Continue review</Button></Group>
     </> : <Alert color={detail.status === 'FAILED' ? 'red' : 'blue'} title="No analyzed revision yet">Analyze this saved requirement to create stories, cases, data requirements, and an outcome manifest. Analysis does not read source rows; fulfillment remains a separate approval-gated launch.</Alert>}
   </Stack>;

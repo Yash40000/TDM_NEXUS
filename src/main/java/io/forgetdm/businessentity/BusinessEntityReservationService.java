@@ -80,8 +80,57 @@ public class BusinessEntityReservationService {
         return new ReservationDetail(r, reservationMembers.findByReservationIdOrderByIdAsc(reservationId));
     }
 
+    /** Read-only availability check for an inspected target footprint. The write path checks again under locks. */
+    public boolean available(Long entityId, Long environmentId,
+                             Map<Long, List<Map<String, Object>>> memberKeys,
+                             Map<Long, io.forgetdm.environment.EnvironmentService.Route> routes) {
+        BusinessEntityService.BusinessEntityDetail detail = entities.getDetail(entityId);
+        if (memberKeys == null || routes == null || memberKeys.size() != detail.members().size()
+                || routes.size() != detail.members().size())
+            throw ApiException.bad("Availability needs every member's inspected keys and target route");
+        BusinessEntityMemberEntity root = rootMember(detail);
+          if (detail.members().stream().anyMatch(member -> !memberKeys.containsKey(member.getId())
+                  || memberKeys.get(member.getId()) == null))
+              throw ApiException.bad("Availability needs inspected keys for every member");
+        try {
+            assertNoActiveConflict(entityId, environmentId, validateKeys(memberKeys.get(root.getId()),
+                    keyColumns(root, detail.entity())));
+            List<BusinessEntityReservationMemberEntity> wanted = new ArrayList<>();
+            for (BusinessEntityMemberEntity member : detail.members()) {
+                var route = routes.get(member.getId());
+                if (route == null || route.dataSourceId() == null) throw ApiException.bad("Missing target route");
+                var row = new BusinessEntityReservationMemberEntity();
+                row.setDataSourceId(route.dataSourceId());
+                row.setSchemaName(route.schemaName());
+                row.setTableName(member.getTableName());
+                row.setKeyColumns(keyColumns(member, detail.entity()));
+                row.setRowKeysJson(writeJson(validateKeys(memberKeys.get(member.getId()), row.getKeyColumns())));
+                wanted.add(row);
+            }
+            assertNoMemberConflict(wanted);
+            return true;
+        } catch (ApiException conflict) {
+            if (conflict.getMessage() != null && conflict.getMessage().contains("active reservation")) return false;
+            throw conflict;
+        }
+    }
+
     @Transactional
     public ReservationDetail reserve(Long entityId, ReservationRequest request) {
+        return reserveInternal(entityId, request, null);
+    }
+
+    /** Reserve a previously inspected connected row set without sampling unrelated member rows. */
+    @Transactional
+    public ReservationDetail reserveExact(Long entityId, ReservationRequest request,
+                                           Map<Long, List<Map<String, Object>>> memberKeys) {
+        if (memberKeys == null || memberKeys.isEmpty())
+            throw ApiException.bad("Exact reservation needs the inspected keys for every entity member");
+        return reserveInternal(entityId, request, memberKeys);
+    }
+
+    private ReservationDetail reserveInternal(Long entityId, ReservationRequest request,
+                                               Map<Long, List<Map<String, Object>>> exactMemberKeys) {
         BusinessEntityService.BusinessEntityDetail detail = entities.getDetail(entityId);
         int count = Math.max(1, request == null || request.count() == null ? 1 : request.count());
         var environment=request==null || request.environmentId()==null || environments==null?null:
@@ -126,12 +175,19 @@ public class BusinessEntityReservationService {
         }
 
         BusinessEntityMemberEntity root = rootMember(detail);
+        if (exactMemberKeys != null && (exactMemberKeys.size() != detail.members().size()
+                || detail.members().stream().anyMatch(member -> !exactMemberKeys.containsKey(member.getId()))))
+            throw ApiException.bad("Exact reservation must include every entity member");
         if (blankToNull(root.getKeyColumns()) == null && detail.entity().getBusinessKeyColumns() != null) {
             root.setKeyColumns(detail.entity().getBusinessKeyColumns());
         }
-        List<Map<String, Object>> businessKeys = request != null && request.businessKeys() != null && !request.businessKeys().isEmpty()
+        List<Map<String, Object>> businessKeys = exactMemberKeys != null
+                ? exactMemberKeys.get(root.getId())
+                : request != null && request.businessKeys() != null && !request.businessKeys().isEmpty()
                 ? request.businessKeys()
                 : pickKeys(root, criteriaFor(root, request), count);
+        if (businessKeys == null || exactMemberKeys != null && businessKeys.size() != count)
+            throw ApiException.bad("Exact root keys must match the requested count");
         businessKeys = validateKeys(businessKeys, keyColumns(root, detail.entity()));
         if (businessKeys.size() < count) {
             throw ApiException.conflict("Only " + businessKeys.size() + " unreserved entity key(s) found; requested " + count + ".");
@@ -163,9 +219,12 @@ public class BusinessEntityReservationService {
             row.setTableName(member.getTableName());
             row.setKeyColumns(keyColumns(member, detail.entity()));
             row.setCriteria(criteriaFor(member, request));
-            List<Map<String, Object>> keys = member == root || member.getId() != null && Objects.equals(member.getId(), root.getId())
+            List<Map<String, Object>> keys = exactMemberKeys != null
+                    ? exactMemberKeys.get(member.getId())
+                    : member == root || member.getId() != null && Objects.equals(member.getId(), root.getId())
                     ? businessKeys
                     : pickKeys(member, row.getCriteria(), count);
+            if (keys == null) throw ApiException.bad("Exact member keys are missing for " + member.getTableName());
             keys = validateKeys(keys, row.getKeyColumns());
             row.setRowKeysJson(writeJson(keys));
             row.setRowCount(keys.size());
@@ -197,6 +256,9 @@ public class BusinessEntityReservationService {
     @Transactional
     public ReservationDetail release(Long id) {
         BusinessEntityReservationEntity r = get(id);
+        var actor = AccessContext.current().orElseThrow(() -> ApiException.forbidden("Sign in first"));
+        if (!actor.isAdmin() && !actor.username().equalsIgnoreCase(r.getReservedBy()))
+            throw ApiException.forbidden("Only the reservation owner or an administrator can release it");
         if(environments!=null && r.getEnvironmentId()!=null)
             environments.authorizeRelease(r.getEnvironmentId());
         r.setStatus("RELEASED");
@@ -204,6 +266,25 @@ public class BusinessEntityReservationService {
         r = reservations.save(r);
         audit.log(r.getReservedBy(), "BUSINESS_ENTITY_RESERVATION_RELEASED", "reservation=" + id);
         return detail(r.getId());
+    }
+
+    /** Renew an active hold from now, bounded by the registered environment's reservation quota. */
+    @Transactional
+    public ReservationDetail extend(Long id, int hours) {
+        BusinessEntityReservationEntity r = get(id);
+        var actor = AccessContext.current().orElseThrow(() -> ApiException.forbidden("Sign in first"));
+        if (!actor.isAdmin() && !actor.username().equalsIgnoreCase(r.getReservedBy()))
+            throw ApiException.forbidden("Only the reservation owner or an administrator can extend it");
+        if (!"ACTIVE".equals(r.getStatus()) || r.getExpiresAt() == null || !r.getExpiresAt().isAfter(Instant.now()))
+            throw ApiException.conflict("Only an active, unexpired reservation can be extended");
+        if (hours < 1 || hours > 24 * 365) throw ApiException.bad("Choose 1 to 8760 hours");
+        if (environments != null && r.getEnvironmentId() != null)
+            environments.authorize(r.getEnvironmentId(), io.forgetdm.environment.EnvironmentService.Action.RESERVE,
+                    Math.max(1, r.getRequestedCount()), hours);
+        r.setExpiresAt(Instant.now().plus(hours, ChronoUnit.HOURS));
+        reservations.save(r);
+        audit.log(actor.username(), "BUSINESS_ENTITY_RESERVATION_EXTENDED", "reservation=" + id + " hours=" + hours);
+        return detail(id);
     }
 
     @Scheduled(fixedDelay = 60_000)
@@ -317,15 +398,28 @@ public class BusinessEntityReservationService {
                 && entity.getRootTable().equalsIgnoreCase(member.getTableName())) {
             cols = blankToNull(entity.getBusinessKeyColumns());
         }
+        if (cols == null && member.getDataSourceId() != null) {
+            DataSourceEntity source = dataSources.get(member.getDataSourceId());
+            try (Connection connection = connections.open(source)) {
+                List<String> physicalKey = BusinessEntityFilterValidator.primaryKeyColumns(
+                        connection, member.getSchemaName(), member.getTableName());
+                if (!physicalKey.isEmpty()) cols = String.join(",", physicalKey);
+            } catch (ApiException error) {
+                throw error;
+            } catch (Exception error) {
+                throw ApiException.bad("Could not inspect record identity for " + member.getTableName()
+                        + ": " + error.getMessage());
+            }
+        }
         return cols;
     }
 
     private String criteriaFor(BusinessEntityMemberEntity member, ReservationRequest request) {
-        if (request == null) return null;
-        Map<String, String> byMember = request.memberCriteria() == null ? Map.of() : request.memberCriteria();
+        Map<String, String> byMember = request == null || request.memberCriteria() == null ? Map.of() : request.memberCriteria();
         String v = byMember.get(member.getLogicalRole());
         if (v == null) v = byMember.get(member.getTableName());
-        if (v == null) v = request.criteria();
+        if (v == null && request != null) v = request.criteria();
+        if (v == null) v = member.getCompiledFilterExpr();
         return blankToNull(v);
     }
 

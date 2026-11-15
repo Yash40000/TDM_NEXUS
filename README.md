@@ -69,6 +69,13 @@ and four compatibility aliases. These are not 181 independent algorithms or a
 claim of full GenRocket parity. The JSON workflow enables 179 shared entries plus
 six scenario controls. See [generator coverage and remaining work](docs/enterprise/GENERATOR_COVERAGE.md).
 See [setup, API integration and supported limits](docs/enterprise/SCENARIO_DATA_SERVICE.md).
+An optional [DataConnect MCP server](integrations/tdm-nexus-mcp/README.md) exposes
+reviewed synthetic specifications to local AI agents for discovery, preview,
+bounded generation, result paging, and JSON/CSV/XLSX export. It uses a Nexus API
+token and the same deterministic engine; it cannot load a database or run setup.
+The [BDD agent adaptation](integrations/tdm-nexus-mcp/bdd-agent/README.md)
+connects the supplied JavaScript/Bedrock scenario script to reviewed Nexus
+designs over MCP, preserving its plan checks and output formatters.
 
 **Self Service → Linked banking data** adds a reviewed customer/account/card/transaction
 composition with durable ID allocation, nested JSON, ledger/relationship evidence,
@@ -141,6 +148,10 @@ machine after completing normal backend/frontend and metadata-database setup.
    application**. Open the API and agent examples through each studio's **Saved flows**.
    Install and browse with the same administrator account: demo definitions are owned
    by the installer, and the demo architecture is private by default.
+
+To build a new workflow from a description and supporting documents (requirement notes,
+OpenAPI, Swagger or Postman files), use **Design with AI** in either studio. See
+[docs/enterprise/AI_FLOW_DESIGNER.md](docs/enterprise/AI_FLOW_DESIGNER.md).
 
 **Command-line alternative:** from the extracted project root, with the backend
 running and Python 3 installed, run:
@@ -472,11 +483,16 @@ jar; add other vendors' drivers to the pom as needed). Targets must contain the 
 tables (provisioning copies data, not DDL).
 
 ## Configuration
+For a packaged Windows backend, use the [portable local setup and startup guide](docs/enterprise/WINDOWS_RUNTIME_SETUP.md). It asks for the original stable secrets on each machine and keeps them out of Git.
+
+For the QA Find & fill workflow, see the [self-service setup and verification guide](docs/enterprise/SELF_SERVICE_FIND_FILL.md). Its optional QA snapshot is manually refreshed, bounded, and rechecks selected rows live before a reservation or an approved adjustment.
+
 | Env var | Default | Purpose |
 |---|---|---|
 | `FORGETDM_DB_URL` | `jdbc:postgresql://localhost:5432/forgetdm` | Config DB |
 | `FORGETDM_DB_USER` / `FORGETDM_DB_PASS` | `forgetdm` | Config DB credentials |
 | `FORGETDM_MASKING_SECRET` | `change-me-in-production` | **The determinism key.** Same secret ⇒ same masked values forever. Rotating it re-keys every masked output. Guard it like a password. |
+| `FORGETDM_CAPSULE_SECRET` | masking secret | Encrypts stored capsule fragments; preserve it across restarts and migrations. |
 
 ## Temenos Oracle correctness pilot
 

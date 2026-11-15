@@ -1,0 +1,14 @@
+US Banking Account Opening Regression Tests
+
+Test Case ID: TC-101
+Name: Customer below minimum age
+Precondition: No banking account is required.
+Steps: Customer aged 17 applies for a new savings account.
+Expected: Application must be REJECTED.
+Required test data: unique customer ID, customer name, age exactly 17, account type SAVINGS.
+
+Test Case ID: TC-102
+Name: Applicant at minimum age
+Steps: Customer aged 18 applies for a new savings account.
+Expected: Application must be ACCEPTED.
+Required test data: unique customer ID, customer name, age exactly 18, account type SAVINGS.

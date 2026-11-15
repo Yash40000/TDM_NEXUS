@@ -28,6 +28,95 @@ import static org.mockito.Mockito.when;
 class RequirementAnalysisEngineTest {
 
     @Test
+    void explicitSingleCaseRequestCannotExpandIntoInventedModelCases() throws Exception {
+        AiAssistantService assistant = mock(AiAssistantService.class);
+        when(assistant.requirementModelSelection("groq", "openai/gpt-oss-20b", true, "MANUAL"))
+                .thenReturn(Optional.of(new AiAssistantService.RequirementModelSelection(
+                        "groq", "openai/gpt-oss-20b", "HOSTED", true)));
+        var story = new RequirementContracts.Story("S-001", "Policy extraction", "One dataset",
+                List.of(), List.of());
+        var sourceCase = new RequirementContracts.TestCase("TC-001", "S-001", "Extract policy",
+                "POSITIVE", "HIGH", List.of(), List.of(), List.of(), List.of(), List.of(), List.of());
+        var inventedCase = new RequirementContracts.TestCase("TC-002", "S-001", "Change masking policy",
+                "STATE", "HIGH", List.of(), List.of(), List.of(), List.of(), List.of(), List.of());
+        String proposal = new ObjectMapper().writeValueAsString(new RequirementContracts.TestDesignDraft(
+                List.of(story), List.of(sourceCase, inventedCase), List.of(), List.of()));
+        when(assistant.completeStructuredRequirementWithDiagnostics(anyString(), anyString(), anyString(), anyString(),
+                anyBoolean(), anyString(), any())).thenReturn(completion(proposal), completion("{invalid"));
+
+        var result = engine(assistant, List.of()).analyze("Policy extract",
+                "One QA test case only: extract 1 policy record as XLSX. No request-specific criteria.",
+                "groq", "openai/gpt-oss-20b", false, true, "MANUAL");
+
+        assertEquals(1, result.analysis().testCases().size());
+        assertEquals(1, result.analysis().dataRequirements().size());
+        assertEquals(1L, result.analysis().dataRequirements().get(0).rootRecordCount());
+        assertTrue(result.analysis().findings().stream()
+                .anyMatch(finding -> "MODEL_CASE_SCOPE_CORRECTED".equals(finding.code())));
+        assertTrue(result.analysis().agentTrace().stream()
+                .anyMatch(trace -> "TEST_DESIGN".equals(trace.stage()) && "FALLBACK".equals(trace.status())));
+    }
+
+    @Test
+    void publishedRelationshipGraphAnswersWhichTablesAreRelated() throws Exception {
+        ObjectMapper json = new ObjectMapper().findAndRegisterModules();
+        AiAssistantService assistant = mock(AiAssistantService.class);
+        when(assistant.requirementModelSelection("local", "private-model", false, "MANUAL"))
+                .thenReturn(Optional.of(new AiAssistantService.RequirementModelSelection(
+                        "local", "private-model", "LOCAL", false)));
+        var story = new RequirementContracts.Story("S-001", "Policy extract", "Policy and linked claim",
+                List.of(), List.of());
+        var testCase = new RequirementContracts.TestCase("TC-001", "S-001", "Extract policy and claim",
+                "POSITIVE", "HIGH", List.of(), List.of(), List.of(), List.of(), List.of(), List.of());
+        var modelQuestion = new RequirementContracts.Question("Q-RELATED",
+                "Which tables are considered related to the policy record in this extraction?",
+                true, "REQUIREMENT", List.of());
+        var rootQuestion = new RequirementContracts.Question("Q-ROOT",
+                "What is the exact definition of 'exactly 1 policy record' in the architecture?",
+                true, "REQUIREMENT", List.of());
+        var design = new RequirementContracts.TestDesignDraft(List.of(story), List.of(testCase),
+                List.of(modelQuestion, rootQuestion), List.of());
+        var delivery = new RequirementContracts.Delivery("XLSX", "Managed artifact", null, null,
+                null, false, List.of());
+        var requirement = new RequirementContracts.DataRequirement("DR-001", "TC-001", "EXTRACT",
+                List.of("Policy"), 1L, null, null,
+                new RequirementContracts.CriteriaOverlay(List.of(), true), "INHERIT", delivery,
+                List.of(), List.of());
+        when(assistant.completeStructuredRequirementWithDiagnostics(anyString(), anyString(), anyString(), anyString(),
+                anyBoolean(), anyString(), any())).thenReturn(completion(json.writeValueAsString(design)),
+                        completion(json.writeValueAsString(new RequirementContracts.DataPlanDraft(
+                                List.of(requirement), List.of(), List.of()))));
+        EntityArchitectureService architectures = mock(EntityArchitectureService.class);
+        when(architectures.listArchitectures()).thenReturn(List.of(
+                new EntityArchitectureService.ArchitectureSummary(7L, "Policy", "Policy with claims",
+                        "Insurance", "PUBLISHED", 1, 1, 1, 2, Instant.now(), Instant.now())));
+        var relationship = new EntityArchitectureService.Relationship("policy-claim", "policy", "policy",
+                "policy_id", "policy", "claim", "policy_id", "MANUAL", "TOOL", "TOOL",
+                true, true, true);
+        var workspace = new EntityArchitectureService.WorkspaceRequest("Policy", "Policy with claims",
+                "Insurance", new EntityArchitectureService.RootAnchor("policy", "policy", "policy_id"),
+                List.of(new EntityArchitectureService.ApplicationSlice("policy", "Policy", 1L,
+                        "Demo source", "pc", List.of("policy", "claim"))), List.of(relationship),
+                List.of(), List.of(), json.createObjectNode(), List.of(), "MASK", "published");
+        when(architectures.getVersion(7L, 1)).thenReturn(new EntityArchitectureService.VersionResponse(
+                7L, 1, "PUBLISHED", "MASK", "published", "architect", Instant.now(), workspace));
+        ForgeIntelligenceStoreService intelligence = mock(ForgeIntelligenceStoreService.class);
+        when(intelligence.search(anyString(), any(Integer.class))).thenReturn(List.of());
+        var engine = new RequirementAnalysisEngine(assistant, intelligence, architectures,
+                new RequirementCapabilityMatrix(), json);
+
+        var result = engine.analyze("Policy", "Extract 1 policy record and its linked records from the "
+                + "published Policy architecture. Deliver XLSX. No request-specific criteria.",
+                "local", "private-model", false);
+
+        assertEquals("MATCHED", result.analysis().entityMatches().get(0).status());
+        assertTrue(result.analysis().questions().stream().noneMatch(question ->
+                question.text().contains("Which tables are considered related")));
+        assertTrue(result.analysis().questions().stream().noneMatch(question ->
+                question.text().contains("definition of 'exactly 1 policy record'")));
+    }
+
+    @Test
     void unknownProviderCannotFallBackAndSendRequirementToAnotherModel() {
         AiAssistantService assistant = mock(AiAssistantService.class);
         when(assistant.requirementModelSelection("unknown-provider", "unknown-model", false, "MANUAL"))

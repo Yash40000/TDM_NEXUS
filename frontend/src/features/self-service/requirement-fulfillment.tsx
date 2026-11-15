@@ -33,13 +33,14 @@ type Props = {
   canRun: boolean;
   canDownload: boolean;
   canGenerate: boolean;
+  onReview: () => void;
 };
 
 const LIVE_STATUSES = new Set(['SUBMITTED', 'RUNNING']);
 const SUCCESS_STATUSES = new Set(['COMPLETED']);
 const FAILURE_STATUSES = new Set(['FAILED']);
 
-export function RequirementFulfillmentPanel({ detail, revision, canRun, canDownload, canGenerate }: Props) {
+export function RequirementFulfillmentPanel({ detail, revision, canRun, canDownload, canGenerate, onReview }: Props) {
   const contracts = useMemo(() => revision.dataRequirements, [revision.dataRequirements]);
   const [selectedDataRequirementId, setSelectedDataRequirementId] = useState<string | null>(null);
   const [selectedFulfillmentId, setSelectedFulfillmentId] = useState<string | number | null>(null);
@@ -217,7 +218,10 @@ export function RequirementFulfillmentPanel({ detail, revision, canRun, canDownl
         </Paper>
       </SimpleGrid>
 
-      {!approved ? <Alert color="yellow" mt="lg" title="Approval is required">Approve the frozen requirement revision before compiling an execution plan.</Alert>
+      {!approved ? <Alert color="yellow" mt="lg" title="Independent approval required">
+        <Text size="sm">A different account with approval permission must approve this frozen revision before a plan can be compiled. The requester or revision author cannot approve it, including when signed in as an admin.</Text>
+        <Button size="xs" variant="light" color="yellow" mt="sm" onClick={onReview}>Open review</Button>
+      </Alert>
         : !contractEligible ? <Alert color="red" mt="lg" title="This contract is not ready for fulfillment">Choose an approved EXTRACT or GENERATE case with an exact positive count. Mixed or unsupported strategies require a new reviewed contract.</Alert>
           : !fulfillment ? <Group justify="flex-end" mt="lg"><Button
             leftSection={<IconDatabase size={16} />}

@@ -92,6 +92,7 @@ export const navigationGroups: NavigationGroup[] = [
       { label: 'API Flow Studio', href: '/flow-studio', icon: IconApi, permission: requireAll('datascope.read') },
       { label: 'Agent Studio', href: '/agent-studio', icon: IconRobot, permission: requireAll('datascope.read') },
       { label: 'Test Studio', href: '/test-studio', icon: IconFlask, permission: requireAll('provision.read') },
+      { label: 'Insurance demo', href: '/guidewire-demo', icon: IconShieldCheck, permission: requireAll('provision.read') },
       { label: 'Test project library', href: '/test-library', icon: IconApi, permission: requireAll('datascope.read') },
       { label: 'Synthetic Data', href: '/synthetic', icon: IconFlask, permission: requireAll('synthetic.read') }
     ]

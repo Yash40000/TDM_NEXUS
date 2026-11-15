@@ -157,8 +157,11 @@ public class EntityAiDesignService {
         }
     }
     List<Column> inspect(EntityArchitectureService.ApplicationSlice app,String table,DataSourceEntity source,List<EntityArchitectureService.Relationship> relationships,int offset) {
+        return inspect(app, table, source, relationships, offset, 60);
+    }
+    List<Column> inspect(EntityArchitectureService.ApplicationSlice app,String table,DataSourceEntity source,List<EntityArchitectureService.Relationship> relationships,int offset,int maxColumns) {
         var live=filters.inspectTable(source,app.schema(),table);
-        if(live.columns().size()+offset>60) throw ApiException.bad("Select fewer tables: maximum 60 columns per preview");
+        if(live.columns().size()+offset>maxColumns) throw ApiException.bad("Select fewer tables: maximum " + maxColumns + " columns per preview");
         try(Connection connection=connections.openPooled(source); Statement statement=connection.createStatement()) {
             statement.setMaxRows(100); statement.setFetchSize(50); statement.setQueryTimeout(10);
             Set<String> keys=new HashSet<>(); live.primaryKeyColumns().forEach(k->keys.add(k.toLowerCase(Locale.ROOT)));

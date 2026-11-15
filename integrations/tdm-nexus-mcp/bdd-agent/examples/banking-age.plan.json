@@ -1,0 +1,55 @@
+{
+  "scenarioId": "SAVINGS-AGE",
+  "title": "Savings account eligibility boundary cases",
+  "domain": "Customer",
+  "industry": "Banking",
+  "reviewRequired": false,
+  "issues": [],
+  "cases": [
+    {
+      "caseId": "AGE-17",
+      "title": "Underage applicant rejected",
+      "expectedOutcome": "REJECTED",
+      "expectedError": "Applicant must be at least 18",
+      "entities": [{
+        "name": "Customer", "count": 1,
+        "fields": [
+          {"name":"customer_id", "dataType":"string", "source":"generator", "generatorName":"UUIDGen", "unique":true},
+          {"name":"customer_age", "dataType":"integer", "source":"fixed", "value":17},
+          {"name":"customer_name", "dataType":"string", "source":"generator", "generatorName":"IndianNameGen"}
+        ],
+        "checks": [{"type":"equals", "field":"customer_age", "value":17}]
+      }]
+    },
+    {
+      "caseId": "AGE-18",
+      "title": "Minimum age accepted",
+      "expectedOutcome": "ACCEPTED",
+      "expectedError": null,
+      "entities": [{
+        "name": "Customer", "count": 1,
+        "fields": [
+          {"name":"customer_id", "dataType":"string", "source":"generator", "generatorName":"UUIDGen", "unique":true},
+          {"name":"customer_age", "dataType":"integer", "source":"fixed", "value":18},
+          {"name":"customer_name", "dataType":"string", "source":"generator", "generatorName":"IndianNameGen"}
+        ],
+        "checks": [{"type":"equals", "field":"customer_age", "value":18}]
+      }]
+    },
+    {
+      "caseId": "AGE-19",
+      "title": "Above boundary accepted",
+      "expectedOutcome": "ACCEPTED",
+      "expectedError": null,
+      "entities": [{
+        "name": "Customer", "count": 1,
+        "fields": [
+          {"name":"customer_id", "dataType":"string", "source":"generator", "generatorName":"UUIDGen", "unique":true},
+          {"name":"customer_age", "dataType":"integer", "source":"fixed", "value":19},
+          {"name":"customer_name", "dataType":"string", "source":"generator", "generatorName":"IndianNameGen"}
+        ],
+        "checks": [{"type":"equals", "field":"customer_age", "value":19}]
+      }]
+    }
+  ]
+}
