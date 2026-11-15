@@ -6,6 +6,7 @@ import { Alert, Badge, Button, Checkbox, FileInput, Group, NumberInput, Paper, S
 import { IconArrowRight, IconDownload, IconLock, IconPlus, IconRefresh, IconSearch, IconSparkles, IconTrash } from '@tabler/icons-react';
 import { apiFetch, apiFormPost, apiPost } from '@/lib/api';
 import { usePermissions } from '@/lib/use-permissions';
+import type { FileRuleReview } from '@/features/unstructured/types';
 
 type Architecture = { entityId: number; name: string; status: string; tableCount: number; applicationCount: number };
 type Environment = { id: number; name: string; active: boolean; maxEntitiesPerTask: number; maxReservationDays: number; connections: { applicationKey: string; dataSourceId: number; schemaName: string }[] };
@@ -56,6 +57,8 @@ export function FindFillStudio({ onOpenGeneration }: { onOpenGeneration: (id: st
   const [error, setError] = useState<string | null>(null);
   const [maskProfileId, setMaskProfileId] = useState<string | null>(null);
   const [maskFile, setMaskFile] = useState<File | null>(null);
+  const [maskReview, setMaskReview] = useState<{ value: FileRuleReview; file: File; profileId: string } | null>(null);
+  const [maskApprovedRules, setMaskApprovedRules] = useState<number[]>([]);
   const [maskJobId, setMaskJobId] = useState<number | null>(null);
   const [maskBusy, setMaskBusy] = useState(false);
   const [maskError, setMaskError] = useState<string | null>(null);
@@ -299,12 +302,24 @@ export function FindFillStudio({ onOpenGeneration }: { onOpenGeneration: (id: st
   };
 
   const maskFileNow = async () => {
-    if (!maskFile || !maskProfileId) return;
+    if (!maskFile || !maskProfileId || maskReview?.file !== maskFile || maskReview.profileId !== maskProfileId
+      || maskApprovedRules.length !== maskReview.value.rules.length) return;
     setMaskError(null); setMaskBusy(true);
     try {
       const form = new FormData(); form.append('file', maskFile); form.append('profileId', maskProfileId);
+      form.append('reviewId', maskReview.value.id); form.append('approvedRules', maskApprovedRules.join(','));
       const job = await apiFormPost<MaskJob>('/api/unstructured/jobs', form);
-      setMaskJobId(job.id); setMaskFile(null);
+      setMaskJobId(job.id); setMaskFile(null); setMaskReview(null); setMaskApprovedRules([]);
+    } catch (failure) { setMaskError(errorText(failure)); }
+    finally { setMaskBusy(false); }
+  };
+  const reviewMaskFile = async () => {
+    if (!maskFile || !maskProfileId) return;
+    setMaskError(null); setMaskBusy(true); setMaskReview(null); setMaskApprovedRules([]);
+    try {
+      const form = new FormData(); form.append('file', maskFile); form.append('profileId', maskProfileId);
+      const value = await apiFormPost<FileRuleReview>('/api/unstructured/reviews', form);
+      setMaskReview({ value, file: maskFile, profileId: maskProfileId });
     } catch (failure) { setMaskError(errorText(failure)); }
     finally { setMaskBusy(false); }
   };
@@ -465,10 +480,11 @@ export function FindFillStudio({ onOpenGeneration }: { onOpenGeneration: (id: st
     {can('unstructured.run') ? <Paper withBorder radius="lg" p="lg">
       <Group justify="space-between" align="flex-start"><div><Text fw={800}>Need a masked file instead?</Text><Text size="sm" c="dimmed">Use an active, approved masking profile. The file is handled by the governed file masking worker.</Text></div><Badge variant="light">File delivery</Badge></Group>
       <SimpleGrid cols={{ base: 1, md: 2 }} mt="md">
-        <Select searchable label="Masking profile" placeholder="Search active profiles" data={(maskProfiles.data || []).filter((item) => item.status === 'ACTIVE').map((item) => ({ value: String(item.id), label: `${item.name} · v${item.versionNo}` }))} value={maskProfileId} onChange={setMaskProfileId} />
-        <FileInput label="File to mask" placeholder="Choose a file" value={maskFile} onChange={setMaskFile} clearable />
+        <Select searchable label="Masking profile" placeholder="Search active profiles" data={(maskProfiles.data || []).filter((item) => item.status === 'ACTIVE').map((item) => ({ value: String(item.id), label: `${item.name} · v${item.versionNo}` }))} value={maskProfileId} onChange={(value) => { setMaskProfileId(value); setMaskReview(null); setMaskApprovedRules([]); }} />
+        <FileInput label="File to mask" placeholder="Choose a file" value={maskFile} onChange={(value) => { setMaskFile(value); setMaskReview(null); setMaskApprovedRules([]); }} clearable />
       </SimpleGrid>
-      <Group justify="flex-end" mt="md"><Button variant="light" loading={maskBusy} disabled={!maskFile || !maskProfileId} onClick={() => void maskFileNow()}>Mask and prepare download</Button></Group>
+      <Group justify="flex-end" mt="md"><Button variant="light" loading={maskBusy} disabled={!maskFile || !maskProfileId} onClick={() => void reviewMaskFile()}>Review file &amp; rules</Button><Button loading={maskBusy} disabled={!maskReview || maskReview.file !== maskFile || maskReview.profileId !== maskProfileId || maskApprovedRules.length !== maskReview.value.rules.length} onClick={() => void maskFileNow()}>Mask and prepare download</Button></Group>
+      {maskReview && maskReview.file === maskFile && maskReview.profileId === maskProfileId ? <Paper withBorder p="sm" mt="sm"><Text fw={700}>Approve each enabled rule</Text><Text size="sm">{maskReview.value.mediaType} → {maskReview.value.outputStrategy} (.{maskReview.value.outputExtension}). This review does not prove complete PII detection.</Text>{maskReview.value.rules.map((rule) => <Checkbox mt="xs" key={rule.index} checked={maskApprovedRules.includes(rule.index)} onChange={(event) => { const checked = event.currentTarget.checked; setMaskApprovedRules((current) => checked ? [...current, rule.index] : current.filter((index) => index !== rule.index)); }} label={`${rule.name} · ${rule.piiType} → ${rule.function} · ${rule.selector || 'All content'}`} />)}</Paper> : null}
       {maskError ? <Alert color="red" mt="md" title="File masking failed" withCloseButton onClose={() => setMaskError(null)}>{maskError}</Alert> : null}
       {maskJob.data ? <Group justify="space-between" mt="md"><Text size="sm">{maskJob.data.originalFilename} · {maskJob.data.status} · {maskJob.data.progress}% · {maskJob.data.findingsCount} findings</Text>{maskJob.data.status === 'COMPLETED' ? <Button component="a" href={`/api/unstructured/jobs/${maskJob.data.id}/download`} size="sm" leftSection={<IconDownload size={15} />}>Download masked file</Button> : null}</Group> : null}
       {maskJob.data?.errorMessage ? <Alert color="red" mt="xs">{maskJob.data.errorMessage}</Alert> : null}

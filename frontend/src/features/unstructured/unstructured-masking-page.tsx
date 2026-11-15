@@ -1,6 +1,6 @@
 'use client';
 import { useEffect, useRef, useState } from 'react';
-import { Alert, Badge, Button, FileInput, Group, Paper, Progress, SegmentedControl, Select, SimpleGrid, Stack, Tabs, Text, TextInput, Textarea, Title } from '@mantine/core';
+import { Alert, Badge, Button, Checkbox, FileInput, Group, Paper, Progress, SegmentedControl, Select, SimpleGrid, Stack, Tabs, Text, TextInput, Textarea, Title } from '@mantine/core';
 import { IconCloudDownload, IconFile, IconFileAnalytics, IconFileTextShield, IconHistory, IconPlayerPlay, IconSearch, IconShieldLock } from '@tabler/icons-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { apiFetch, apiFormPost, apiPost } from '@/lib/api';
@@ -11,7 +11,7 @@ import { QueryErrorBanner } from '@/components/query-error-banner';
 import { useUnstructuredCapabilities, useUnstructuredJobs, useUnstructuredProfiles } from './hooks';
 import { ProfileEditor } from './profile-editor';
 import { ColumnDiscovery, discoverable } from './column-discovery';
-import type { UnstructuredCapabilities, UnstructuredJob, UnstructuredProfile } from './types';
+import type { FileRuleReview, UnstructuredCapabilities, UnstructuredJob, UnstructuredProfile } from './types';
 import styles from './unstructured-workspace.module.css';
 
 type Preview = { masked: string; findingsCount: number; findings: Record<string, number> };
@@ -32,6 +32,9 @@ export function UnstructuredMaskingPage() {
   // undefined permits the initial active default; null is an explicitly cleared choice.
   const [profileId, setProfileId] = useState<number | null | undefined>(undefined);
   const [file, setFile] = useState<File | null>(null);
+  const [fileReview, setFileReview] = useState<{ value: FileRuleReview; file: File; profileKey: string } | null>(null);
+  const [approvedRules, setApprovedRules] = useState<number[]>([]);
+  const [reviewing, setReviewing] = useState(false);
   const [seed, setSeed] = useState('');
   const [text, setText] = useState(fictional);
   const [result, setResult] = useState<{ value: Preview; profileKey: string } | null>(null);
@@ -43,11 +46,13 @@ export function UnstructuredMaskingPage() {
   const [selectedJobId, setSelectedJobId] = useState<number | null>(null);
   const [jobSearch, setJobSearch] = useState('');
   const revision = useRef(0);
+  const latestFile = useRef<File | null>(null);
   const controller = useRef<AbortController | null>(null);
   const startLock = useRef(false);
   const effectiveId = profileId === undefined ? profiles.find(p => p.status === 'ACTIVE')?.id : profileId;
   const profile = profiles.find(p => p.id === effectiveId);
   const profileKey = profile ? String(profile.id) + ':' + profile.versionNo + ':' + profile.updatedAt + ':' + profile.status + ':' + profile.rulesJson : '';
+  const visibleReview = fileReview?.file === file && fileReview.profileKey === profileKey && Date.parse(fileReview.value.expiresAt) > Date.now() ? fileReview.value : null;
   const visibleResult = result?.profileKey === profileKey ? result.value : null;
   const latestProfileKey = useRef(profileKey);
   useEffect(() => { latestProfileKey.current = profileKey; }, [profileKey]);
@@ -56,7 +61,7 @@ export function UnstructuredMaskingPage() {
     revision.current++; controller.current?.abort(); controller.current = null;
     setPreviewing(false); setResult(null); setError(null);
   };
-  const selectProfile = (next: number | null) => { invalidatePreview(); setProfileId(next); };
+  const selectProfile = (next: number | null) => { invalidatePreview(); setFileReview(null); setApprovedRules([]); setProfileId(next); };
   const preview = async () => {
     if (!profile?.id || !text.trim() || !can('unstructured.read') || controller.current) return;
     const version = ++revision.current; const request = new AbortController(); controller.current = request;
@@ -69,16 +74,29 @@ export function UnstructuredMaskingPage() {
     finally { if (revision.current === version) { setPreviewing(false); controller.current = null; } }
   };
   const start = async () => {
-    if (startLock.current || !can('unstructured.run') || !file || !profile?.id || profile.status !== 'ACTIVE') return;
+    if (startLock.current || !can('unstructured.run') || !file || !profile?.id || profile.status !== 'ACTIVE' || !visibleReview
+      || approvedRules.length !== visibleReview.rules.length) return;
     startLock.current = true; setStarting(true); setError(null);
     try {
       const form = new FormData(); form.append('file', file); form.append('profileId', String(profile.id));
+      form.append('reviewId', visibleReview.id); form.append('approvedRules', approvedRules.join(','));
       if (seed) form.append('seed', seed);
       const job = await apiFormPost<UnstructuredJob>('/api/unstructured/jobs', form);
-      setSubmittedJob(job); setSelectedJobId(job.id); setFile(null);
+      setSubmittedJob(job); setSelectedJobId(job.id); setFile(null); setFileReview(null); setApprovedRules([]);
       void queryClient.invalidateQueries({ queryKey: keys.unstructured.jobs });
     } catch (failure) { setError(message(failure) + ' Check run history before retrying if the upload may have been accepted.'); }
     finally { startLock.current = false; setStarting(false); }
+  };
+  const reviewFile = async () => {
+    if (reviewing || !file || !profile?.id || profile.status !== 'ACTIVE') return;
+    const selectedFile = file; const selectedKey = profileKey;
+    setReviewing(true); setError(null); setFileReview(null); setApprovedRules([]);
+    try {
+      const form = new FormData(); form.append('file', selectedFile); form.append('profileId', String(profile.id));
+      const value = await apiFormPost<FileRuleReview>('/api/unstructured/reviews', form);
+      if (latestFile.current === selectedFile && latestProfileKey.current === selectedKey) setFileReview({ value, file: selectedFile, profileKey: selectedKey });
+    } catch (failure) { setError(message(failure)); }
+    finally { setReviewing(false); }
   };
   const jobAction = async (job: UnstructuredJob, action: 'cancel' | 'delete') => {
     if (jobBusy || !can(action === 'cancel' ? 'unstructured.cancel' : 'unstructured.manage')) return;
@@ -132,10 +150,11 @@ export function UnstructuredMaskingPage() {
             {mode === 'file' ? <>
               <Text fw={700}>Upload a document or data file</Text>
               <Text size="sm" c="dimmed" mt={5}>CSV comes back as CSV and Excel as an .xlsx workbook. For CSV and Excel, discover and approve columns below, as for a table. Some document formats produce masked text; see Format support.</Text>
-              <FileInput mt="sm" label="File to mask" placeholder="Choose a file" value={file} onChange={value => { setFile(value); setError(null); }} disabled={!can('unstructured.run') || starting} clearable leftSection={<IconFile size={16} />} />
+              <FileInput mt="sm" label="File to mask" placeholder="Choose a file" value={file} onChange={value => { latestFile.current = value; setFile(value); setFileReview(null); setApprovedRules([]); setError(null); }} disabled={!can('unstructured.run') || starting || reviewing} clearable leftSection={<IconFile size={16} />} />
               {file && <Text size="xs" mt={6}>{(file.size / 1024).toLocaleString(undefined, { maximumFractionDigits: 1 })} KB · upload limits are enforced by the server.</Text>}
-              <Button mt="md" leftSection={<IconPlayerPlay size={16} />} loading={starting} disabled={!can('unstructured.run') || !file?.size || profile?.status !== 'ACTIVE' || profilesQuery.isError} onClick={() => void start()}>Start masking</Button>
-              <Text size="xs" c="dimmed" mt={8}>{!can('unstructured.run') ? 'Your role can preview saved profiles, but cannot start a file run.' : !file?.size || profile?.status !== 'ACTIVE' ? 'Choose an active profile and a non-empty file to start.' : 'Uploads go to the TDM Nexus backend. Starting creates a tracked masking job.'}</Text>
+              <Group mt="md" gap="xs"><Button variant="light" loading={reviewing} disabled={!can('unstructured.run') || !file?.size || profile?.status !== 'ACTIVE' || profilesQuery.isError || starting} onClick={() => void reviewFile()}>Review file &amp; rules</Button>
+                <Button leftSection={<IconPlayerPlay size={16} />} loading={starting} disabled={!can('unstructured.run') || !visibleReview || approvedRules.length !== visibleReview.rules.length || profilesQuery.isError} onClick={() => void start()}>Start masking</Button></Group>
+              <Text size="xs" c="dimmed" mt={8}>{!can('unstructured.run') ? 'Your role cannot start a file run.' : !file?.size || profile?.status !== 'ACTIVE' ? 'Choose an active profile and a non-empty file.' : !visibleReview ? 'Review this exact file, its output format and every enabled rule before starting.' : `${approvedRules.length}/${visibleReview.rules.length} enabled rules approved. Review expires in 30 minutes and can be used once.`}</Text>
             </> : <>
               <Textarea label="Fictional sample text" description="Sent to the TDM Nexus backend. Use fictional data only; no file job is created." minRows={6} maxRows={12} autosize maxLength={12000} value={text} spellCheck={false} onChange={e => { invalidatePreview(); setText(e.currentTarget.value); }} />
               <Group gap="xs" mt="sm"><Button leftSection={<IconPlayerPlay size={15} />} loading={previewing} disabled={!profile || !text.trim() || profilesQuery.isError || !can('unstructured.read')} onClick={() => void preview()}>Preview masking</Button><Button variant="subtle" size="xs" onClick={() => { invalidatePreview(); setText(fictional); }}>Use example</Button></Group>
@@ -157,6 +176,17 @@ export function UnstructuredMaskingPage() {
             </>}
           </Paper>
         </div>
+        {mode === 'file' && visibleReview && <Paper p="md" withBorder mt="sm" className={styles.panel}>
+          <Group justify="space-between"><Text fw={700}>Approve rules for {visibleReview.fileName}</Text><Badge color={approvedRules.length === visibleReview.rules.length ? 'green' : 'yellow'}>{approvedRules.length}/{visibleReview.rules.length} approved</Badge></Group>
+          <Text size="sm" mt={5}>Detected {visibleReview.mediaType}. Output: {human(visibleReview.outputStrategy)} (.{visibleReview.outputExtension}). Profile version {visibleReview.profileVersion} and file SHA-256 {visibleReview.sourceSha256.slice(0, 12)}… are frozen for this run.</Text>
+          {visibleReview.outputStrategy === 'SAFE_TEXT_REBUILD' && <Alert color="yellow" mt="sm">This format is extracted to masked plain text. The original layout, images and embedded objects will not be preserved. Image-only or encrypted content may fail.</Alert>}
+          <Alert color="blue" mt="sm">This review shows the saved rules that will run. It does not prove that every sensitive value was detected. For CSV and Excel, use column discovery below; for other formats, inspect selectors and test representative fictional content before approving.</Alert>
+          <Stack gap="xs" mt="sm">{visibleReview.rules.map(rule => <Paper key={rule.index} p="xs" withBorder>
+            <Checkbox checked={approvedRules.includes(rule.index)} onChange={event => { const checked = event.currentTarget.checked; setApprovedRules(current => checked ? [...current, rule.index] : current.filter(index => index !== rule.index)); }}
+              label={<span><strong>{rule.name}</strong> · {rule.piiType} → {rule.function} · {rule.selector || 'All content'}</span>} />
+            <Text size="xs" c="dimmed" ml="lg" style={{ overflowWrap: 'anywhere' }}>Pattern: {rule.pattern}</Text>
+          </Paper>)}</Stack>
+        </Paper>}
         {mode === 'file' && file && discoverable(file) && <ColumnDiscovery file={file} canScan={can('unstructured.run')} canSave={can('unstructured.manage')}
           onSaved={saved => { void queryClient.invalidateQueries({ queryKey: keys.unstructured.profiles }); selectProfile(saved.id ?? null); }} />}
       </Tabs.Panel>

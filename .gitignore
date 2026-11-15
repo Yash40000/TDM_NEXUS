@@ -83,6 +83,7 @@ docs/enterprise/qib-*
 # Isolated scenario-data verification output (never source or demo data).
 /target-data-spec/
 /target-data-recipe/
+/target-unstructured-review/
 
 # Empty files left by local shell probes; not project source.
 /cmd

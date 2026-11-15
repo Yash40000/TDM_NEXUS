@@ -98,8 +98,9 @@ class UnstructuredMaskingServiceTest {
                 mock(OwnershipGuard.class),
                 10_000_000, 1_000_000, 72);
 
-        service.start(9L, new MockMultipartFile("file", "sample.txt", "text/plain",
+        UnstructuredJobEntity started = service.start(9L, new MockMultipartFile("file", "sample.txt", "text/plain",
                 "Customer note: 442577654 is my ssn".getBytes(StandardCharsets.UTF_8)), "seed-a");
+        assertEquals(profile.getRulesJson(), started.getRulesSnapshotJson());
         for (int i = 0; i < 100 && !"COMPLETED".equals(persisted.get().getStatus()); i++) Thread.sleep(50);
 
         assertEquals("COMPLETED", persisted.get().getStatus(), persisted.get().getErrorMessage());

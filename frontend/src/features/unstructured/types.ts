@@ -48,6 +48,19 @@ export type UnstructuredJob = {
   finishedAt?: string | null;
 };
 
+export type FileRuleReview = {
+  id: string;
+  fileName: string;
+  mediaType: string;
+  outputStrategy: string;
+  outputExtension: string;
+  size: number;
+  sourceSha256: string;
+  profileVersion: number;
+  rules: { index: number; name: string; piiType: string; selector: string; function: string; pattern: string }[];
+  expiresAt: string;
+};
+
 export type UnstructuredCapabilities = {
   nativePreserving: string[];
   safeTextRebuild: string[];

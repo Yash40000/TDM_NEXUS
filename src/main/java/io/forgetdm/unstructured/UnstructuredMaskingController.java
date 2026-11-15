@@ -6,6 +6,7 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBody;
 
 import java.util.List;
@@ -16,11 +17,14 @@ import java.util.Map;
 public class UnstructuredMaskingController {
     private final UnstructuredMaskingService service;
     private final FileColumnDiscoveryService fileDiscovery;
+    private final FileRuleReviewService reviews;
     private final AuditService audit;
     public UnstructuredMaskingController(UnstructuredMaskingService service, FileColumnDiscoveryService fileDiscovery,
+                                         FileRuleReviewService reviews,
                                          AuditService audit) {
         this.service = service;
         this.fileDiscovery = fileDiscovery;
+        this.reviews = reviews;
         this.audit = audit;
     }
 
@@ -47,11 +51,22 @@ public class UnstructuredMaskingController {
         return fileDiscovery.saveApproved(request);
     }
 
+    @PostMapping(value = "/reviews", consumes = "multipart/form-data")
+    public FileRuleReviewService.ReviewView review(@RequestPart("file") MultipartFile file, @RequestParam Long profileId) {
+        return reviews.inspect(profileId, file);
+    }
+
     @PostMapping(value = "/jobs", consumes = "multipart/form-data")
+    @Transactional
     public UnstructuredJobEntity start(@RequestPart("file") MultipartFile file,
                                        @RequestParam Long profileId,
+                                       @RequestParam String reviewId,
+                                       @RequestParam String approvedRules,
                                        @RequestParam(required = false) String seed) {
-        return service.start(profileId, file, seed);
+        reviews.consume(reviewId, profileId, file, approvedRules);
+        UnstructuredJobEntity job = service.start(profileId, file, seed);
+        reviews.bindJob(reviewId, job.getId());
+        return job;
     }
     @GetMapping("/jobs") public List<UnstructuredJobEntity> jobs() { return service.listJobs(); }
     @GetMapping("/jobs/{id}") public UnstructuredJobEntity job(@PathVariable Long id) { return service.getJob(id); }

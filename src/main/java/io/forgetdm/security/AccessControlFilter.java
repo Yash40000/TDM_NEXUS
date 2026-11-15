@@ -361,7 +361,7 @@ public class AccessControlFilter extends OncePerRequestFilter {
         boolean read = "GET".equals(method);
         if (read || path.endsWith("/preview")) return "unstructured.read";
         if (path.matches(".*/jobs/[^/]+/cancel$")) return "unstructured.cancel";
-        if (path.equals("/api/unstructured/jobs")) return "unstructured.run";
+        if (path.equals("/api/unstructured/jobs") || path.equals("/api/unstructured/reviews")) return "unstructured.run";
         // Column discovery samples an uploaded file for review, as a runner does before a masking run.
         // Saving the approved columns creates a profile and stays with unstructured.manage.
         if (path.equals("/api/unstructured/scan")) return "unstructured.run";

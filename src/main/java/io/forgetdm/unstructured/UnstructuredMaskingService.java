@@ -161,6 +161,7 @@ public class UnstructuredMaskingService {
         catch (Exception e) { throw e instanceof ApiException a ? a : ApiException.bad("Upload failed: " + e.getMessage()); }
         UnstructuredJobEntity job = new UnstructuredJobEntity();
         job.setProfileId(profileId); job.setProfileVersion(profile.getVersionNo());
+        job.setRulesSnapshotJson(profile.getRulesJson());
         job.setOriginalFilename(safeFilename(file.getOriginalFilename())); job.setBytesRead(file.getSize());
         job.setSourceSha256(stored.sha256()); job.setSourceStorageKey(stored.storageKey());
         job.setSourceKeySalt(stored.keySalt()); job.setSourceIv(stored.iv()); job.setCreatedBy(actor());
@@ -243,8 +244,9 @@ public class UnstructuredMaskingService {
             job = findJob(id);
             audit.record(job.getCreatedBy(), "UNSTRUCTURED_JOB_STARTED", "MASKING", "UNSTRUCTURED_JOB", String.valueOf(id),
                     job.getOriginalFilename(), "SUCCESS", "Unstructured masking worker started", null);
-            UnstructuredProfileEntity profile = findProfile(job.getProfileId());
-            List<Rule> rules = parseRules(profile.getRulesJson());
+            // The queued job must use exactly the version reviewed before upload, even if an editor saves later.
+            String frozenRules = job.getRulesSnapshotJson();
+            List<Rule> rules = parseRules(frozenRules == null ? findProfile(job.getProfileId()).getRulesJson() : frozenRules);
             checkCanceled(id);
             String mediaType = detectMediaType(job);
             job = findJob(id); job.setDetectedFormat(mediaType); jobs.save(job);

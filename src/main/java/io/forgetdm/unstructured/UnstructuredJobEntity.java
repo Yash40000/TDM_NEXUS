@@ -10,6 +10,7 @@ public class UnstructuredJobEntity {
     @Id @GeneratedValue(strategy = GenerationType.IDENTITY) private Long id;
     @Column(name = "profile_id", nullable = false) private Long profileId;
     @Column(name = "profile_version", nullable = false) private int profileVersion;
+    @JsonIgnore @Column(name = "rules_snapshot_json", columnDefinition = "text") private String rulesSnapshotJson;
     @Column(name = "original_filename", nullable = false) private String originalFilename;
     @Column(name = "detected_format") private String detectedFormat;
     @Column(name = "output_strategy") private String outputStrategy;
@@ -48,6 +49,8 @@ public class UnstructuredJobEntity {
     public void setProfileId(Long v) { profileId = v; }
     public int getProfileVersion() { return profileVersion; }
     public void setProfileVersion(int v) { profileVersion = v; }
+    public String getRulesSnapshotJson() { return rulesSnapshotJson; }
+    public void setRulesSnapshotJson(String v) { rulesSnapshotJson = v; }
     public String getOriginalFilename() { return originalFilename; }
     public void setOriginalFilename(String v) { originalFilename = v; }
     public String getDetectedFormat() { return detectedFormat; }

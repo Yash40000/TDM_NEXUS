@@ -408,6 +408,7 @@ class Rbac001RoutePermissionMatrixTest {
                 route("POST", "/api/unstructured/preview", "unstructured.read"),
                 route("POST", "/api/unstructured/profiles", "unstructured.manage"),
                 route("POST", "/api/unstructured/jobs", "unstructured.run"),
+                route("POST", "/api/unstructured/reviews", "unstructured.run"),
                 route("POST", "/api/unstructured/scan", "unstructured.run"),
                 route("POST", "/api/unstructured/scan/profile", "unstructured.manage"),
                 route("POST", "/api/unstructured/jobs/42/cancel", "unstructured.cancel"),
