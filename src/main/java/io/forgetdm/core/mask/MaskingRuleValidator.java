@@ -24,7 +24,12 @@ public final class MaskingRuleValidator {
 
     public static void validate(MaskFunction fn, String param1, String param2) {
         switch (fn) {
-            case FIRST_NAME, LAST_NAME, COMPANY, ADDRESS_STREET, FORMAT_PRESERVE -> {
+            case FIRST_NAME, MIDDLE_NAME, LAST_NAME -> {
+                optionalCase(param1, fn.name() + " param1");
+                if (IndianPersonNameMask.configured(param2)) IndianPersonNameMask.options(param2);
+                else if (!"LOCALE_IN".equalsIgnoreCase(param2)) optionalCase(param2, fn.name() + " param2");
+            }
+            case COMPANY, ADDRESS_STREET, FORMAT_PRESERVE -> {
                 optionalCase(param1, fn.name() + " param1");
                 optionalCase(param2, fn.name() + " param2");
             }
@@ -33,7 +38,8 @@ public final class MaskingRuleValidator {
                         "FIRST LAST", "FIRST MIDDLE LAST", "FIRST MID LAST", "LAST FIRST",
                         "LAST MIDDLE FIRST", "LAST MID FIRST", "LAST, FIRST",
                         "LAST, FIRST MIDDLE", "FIRST, LAST"));
-                optionalCase(param2, "FULL_NAME param2");
+                if (IndianPersonNameMask.configured(param2)) IndianPersonNameMask.options(param2);
+                else if (!"LOCALE_IN".equalsIgnoreCase(param2)) optionalCase(param2, "FULL_NAME param2");
             }
             case EMAIL -> {
                 if (param1 != null && !param1.toLowerCase(Locale.ROOT).endsWith(".txt")) {
@@ -45,7 +51,7 @@ public final class MaskingRuleValidator {
             case PHONE -> {
                 optionalChoice(param1, "PHONE param1", Set.of(
                         "FORMAT_PRESERVE", "PRESERVE_AREA", "KEEP_LAST4", "REDACT", "DIGITS_ONLY"));
-                optionalChoice(param2, "PHONE param2", Set.of("PRESERVE_COUNTRY", "OBFUSCATE_ALL"));
+                optionalChoice(param2, "PHONE param2", Set.of("PRESERVE_COUNTRY", "OBFUSCATE_ALL", "COUNTRY_IN", "COUNTRY_IN_FAX", "COUNTRY_US"));
             }
             case SSN -> {
                 optionalChoice(param1, "SSN param1", Set.of(
@@ -74,6 +80,11 @@ public final class MaskingRuleValidator {
                 optionalChoice(param1, "ADDRESS_US param1", Set.of(
                         "FULL", "LINE1", "LINE2", "CITY", "STATE", "ZIP", "COUNTRY"));
                 validateAddressMode(param2, "ADDRESS_US param2");
+            }
+            case ADDRESS_IN -> {
+                optionalChoice(param1, "ADDRESS_IN part", Set.of("FULL", "LINE1", "LINE2", "CITY", "STATE", "PIN", "ZIP", "COUNTRY"));
+                try { IndianAddressMask.options(param2); }
+                catch (IllegalArgumentException e) { throw ApiException.bad(e.getMessage()); }
             }
             case CITY_STATE_ZIP -> {
                 optionalChoice(param1, "CITY_STATE_ZIP param1", Set.of("FULL", "CITY", "STATE", "ZIP"));
@@ -130,8 +141,14 @@ public final class MaskingRuleValidator {
             case ABA_ROUTING -> optionalChoice(param1, "ABA_ROUTING param1",
                     Set.of("PRESERVE_FED_DISTRICT", "RANDOM_DISTRICT"));
             case NATIONAL_ID -> {
-                optionalChoice(param1, "NATIONAL_ID param1", Set.of("GENERIC", "US", "CA", "UK"));
-                optionalChoice(param2, "NATIONAL_ID param2", Set.of("PRESERVE_FORMAT", "DASHED", "DIGITS_ONLY"));
+                optionalChoice(param1, "NATIONAL_ID param1", Set.of("GENERIC", "US", "CA", "UK", "IN_PAN", "IN_AADHAAR", "IN_IFSC",
+                        "IN_GSTIN", "IN_UPI", "IN_MICR", "IN_VID", "IN_PASSPORT", "IN_VOTER_ID", "IN_DRIVING_LICENCE"));
+                if (param2 != null && param2.contains("=")) {
+                    var links = io.forgetdm.core.synth.IndianIdentifiers.links(param2);
+                    if (!("IN_PAN".equalsIgnoreCase(param1) || "IN_GSTIN".equalsIgnoreCase(param1))
+                            || (links.containsKey("GST_STATE") && !"IN_GSTIN".equalsIgnoreCase(param1)))
+                        throw ApiException.bad("SURNAME applies to PAN/GSTIN; GST_STATE applies only to GSTIN");
+                } else optionalChoice(param2, "NATIONAL_ID param2", Set.of("PRESERVE_FORMAT", "DASHED", "DIGITS_ONLY"));
             }
             case IP_ADDRESS -> optionalChoice(param1, "IP_ADDRESS param1",
                     Set.of("SAFE_TEST_RANGE", "PRESERVE_PRIVATE"));

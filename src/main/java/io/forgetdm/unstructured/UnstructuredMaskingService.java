@@ -330,10 +330,17 @@ public class UnstructuredMaskingService {
             List<String> headers = parser.getHeaderNames();
             for (CSVRecord record : parser) {
                 checkCanceled(job.getId()); List<String> values = new ArrayList<>(); row++;
+                Map<String, String> originalRow = new LinkedHashMap<>();
+                for (int i = 0; i < headers.size() && i < record.size(); i++)
+                    putContext(originalRow, headers.get(i), record.get(i));
+                Map<String, String> selectors = new LinkedHashMap<>();
+                for (String header : headers) selectors.put(header.toLowerCase(Locale.ROOT), header);
+                Map<String, String> maskedRow = maskRecord(originalRow, selectors, rules, engine, findings);
                 for (int i = 0; i < record.size(); i++) {
                     String selector = i < headers.size() ? headers.get(i) : "column_" + (i + 1);
                     String value = record.get(i); chars += value.length();
-                    values.add(maskText(value, selector, rules, engine, findings).text());
+                    values.add(i < headers.size() ? maskedRow.get(selector.toLowerCase(Locale.ROOT))
+                            : maskText(value, selector, rules, engine, findings).text());
                 }
                 printer.printRecord(values);
                 if (row % 500 == 0) update(job, "RUNNING", "MASK", Math.min(80, 35 + (int) Math.log10(row + 1) * 12), "Masked " + row + " delimited records");
@@ -394,14 +401,23 @@ public class UnstructuredMaskingService {
 
     private void maskJson(JsonNode node, String path, List<Rule> rules, MaskingEngine engine, Map<String, Long> findings, long[] chars) {
         if (node == null) return;
-        if (node.isObject()) node.fields().forEachRemaining(e -> {
+        if (node.isObject()) {
+            Map<String, String> originalRow = new LinkedHashMap<>();
+            node.fields().forEachRemaining(e -> { if (e.getValue().isValueNode() && !e.getValue().isNull())
+                putContext(originalRow, e.getKey(), e.getValue().asText()); });
+            Map<String, String> selectors = new LinkedHashMap<>();
+            node.fields().forEachRemaining(e -> { if (e.getValue().isTextual() || e.getValue().isNumber())
+                selectors.put(e.getKey().toLowerCase(Locale.ROOT), path + "." + e.getKey()); });
+            Map<String, String> maskedRow = maskRecord(originalRow, selectors, rules, engine, findings);
+            node.fields().forEachRemaining(e -> {
             JsonNode value = e.getValue(); String child = path + "." + e.getKey();
             if (value.isTextual() || value.isNumber()) {
                 chars[0] += value.asText().length();
-                ((com.fasterxml.jackson.databind.node.ObjectNode) node).set(e.getKey(), maskJsonScalar(value, child, rules, engine, findings));
+                ((com.fasterxml.jackson.databind.node.ObjectNode) node).set(e.getKey(), jsonScalarResult(value, child, maskedRow.get(e.getKey().toLowerCase(Locale.ROOT))));
             }
             else maskJson(value, child, rules, engine, findings, chars);
-        });
+            });
+        }
         else if (node.isArray()) for (int i = 0; i < node.size(); i++) {
             JsonNode value = node.get(i); if (value.isTextual() || value.isNumber()) {
                 chars[0] += value.asText().length();
@@ -413,8 +429,18 @@ public class UnstructuredMaskingService {
 
     private JsonNode maskJsonScalar(JsonNode value, String path, List<Rule> rules, MaskingEngine engine,
                                     Map<String, Long> findings) {
+        return maskJsonScalar(value, path, rules, engine, findings, Map.of());
+    }
+
+    private JsonNode maskJsonScalar(JsonNode value, String path, List<Rule> rules, MaskingEngine engine,
+                                    Map<String, Long> findings, Map<String, String> originalRow) {
         String original = value.asText();
-        String masked = maskText(original, path, rules, engine, findings).text();
+        String masked = maskText(original, path, rules, engine, findings, originalRow).text();
+        return jsonScalarResult(value, path, masked);
+    }
+
+    private JsonNode jsonScalarResult(JsonNode value, String path, String masked) {
+        String original = value.asText();
         if (value.isTextual()) return json.getNodeFactory().textNode(masked);
         if (original.equals(masked)) return value;
         try { return json.getNodeFactory().numberNode(new java.math.BigDecimal(masked)); }
@@ -424,15 +450,56 @@ public class UnstructuredMaskingService {
     }
 
     private void maskXmlNode(Node node, String path, List<Rule> rules, MaskingEngine engine, Map<String, Long> findings, long[] chars) {
+        maskXmlNode(node, path, rules, engine, findings, chars, Map.of());
+    }
+
+    private void maskXmlNode(Node node, String path, List<Rule> rules, MaskingEngine engine,
+                             Map<String, Long> findings, long[] chars, Map<String, String> originalRow) {
         if (node.getNodeType() == Node.ELEMENT_NODE) {
             Element el = (Element) node; String next = path + "." + el.getTagName();
+            Map<String, String> children = new LinkedHashMap<>();
+            Map<String, Node> leaves = new LinkedHashMap<>();
+            Set<String> ambiguous = new HashSet<>();
+            for (Node child = el.getFirstChild(); child != null; child = child.getNextSibling()) {
+                if (child.getNodeType() != Node.ELEMENT_NODE) continue;
+                boolean leaf = true;
+                for (Node nested = child.getFirstChild(); nested != null; nested = nested.getNextSibling())
+                    if (nested.getNodeType() == Node.ELEMENT_NODE) { leaf = false; break; }
+                if (!leaf) continue;
+                String key = child.getNodeName().toLowerCase(Locale.ROOT);
+                if (children.putIfAbsent(key, child.getTextContent()) != null) ambiguous.add(key);
+                leaves.put(key, child);
+            }
+            // Repeated XML elements are not a unique identity. Never choose one silently.
+            ambiguous.forEach(children::remove);
+            ambiguous.forEach(leaves::remove);
+            Map<String, String> childContext = children.isEmpty() ? Map.of() : children;
+            Map<String, String> selectors = new LinkedHashMap<>();
+            leaves.forEach((key, leaf) -> selectors.put(key, next + "." + leaf.getNodeName()));
+            Map<String, String> maskedChildren = maskRecord(childContext, selectors, rules, engine, findings);
             for (int i = 0; i < el.getAttributes().getLength(); i++) {
                 Node attr = el.getAttributes().item(i); String text = attr.getNodeValue(); chars[0] += text.length();
-                attr.setNodeValue(maskText(text, next + "@" + attr.getNodeName(), rules, engine, findings).text());
+                attr.setNodeValue(maskText(text, next + "@" + attr.getNodeName(), rules, engine, findings, originalRow).text());
             }
-            Node child = el.getFirstChild(); while (child != null) { Node nextChild = child.getNextSibling(); maskXmlNode(child, next, rules, engine, findings, chars); child = nextChild; }
-        } else if (node.getNodeType() == Node.TEXT_NODE) {
-            String text = node.getNodeValue(); chars[0] += text.length(); node.setNodeValue(maskText(text, path, rules, engine, findings).text());
+            Node child = el.getFirstChild();
+            while (child != null) {
+                Node nextChild = child.getNextSibling();
+                String key = child.getNodeName().toLowerCase(Locale.ROOT);
+                if (child.getNodeType() == Node.ELEMENT_NODE && leaves.get(key) == child) {
+                    chars[0] += child.getTextContent().length();
+                    // Mask the logical scalar once, including adjacent text/CDATA fragments.
+                    child.setTextContent(maskedChildren.get(key));
+                    for (int i = 0; i < child.getAttributes().getLength(); i++) {
+                        Node attr = child.getAttributes().item(i);
+                        chars[0] += attr.getNodeValue().length();
+                        attr.setNodeValue(maskText(attr.getNodeValue(), selectors.get(key) + "@" + attr.getNodeName(), rules, engine, findings, childContext).text());
+                    }
+                } else maskXmlNode(child, next, rules, engine, findings, chars,
+                        child.getNodeType() == Node.ELEMENT_NODE ? childContext : originalRow);
+                child = nextChild;
+            }
+        } else if (node.getNodeType() == Node.TEXT_NODE || node.getNodeType() == Node.CDATA_SECTION_NODE) {
+            String text = node.getNodeValue(); chars[0] += text.length(); node.setNodeValue(maskText(text, path, rules, engine, findings, originalRow).text());
         }
     }
 
@@ -445,6 +512,63 @@ public class UnstructuredMaskingService {
     }
 
     private MaskResult maskText(String text, String selector, List<Rule> rules, MaskingEngine engine, Map<String, Long> findings) {
+        return maskText(text, selector, rules, engine, findings, Map.of());
+    }
+
+    /** Context is a snapshot of original siblings, never values changed by an earlier field rule. */
+    private static void putContext(Map<String, String> row, String key, String value) {
+        String normalized = key.toLowerCase(Locale.ROOT);
+        if (row.containsKey(normalized)) throw ApiException.bad("Ambiguous case-insensitive sibling field: " + key);
+        row.put(normalized, value);
+    }
+
+    private MaskResult maskText(String text, String selector, List<Rule> rules, MaskingEngine engine,
+                                Map<String, Long> findings, Map<String, String> originalRow) {
+        return maskText(text, selector, rules, engine, findings, originalRow, Map.of());
+    }
+
+    /** One bounded record only. Original identities and already-masked values are separate snapshots. */
+    private Map<String, String> maskRecord(Map<String, String> originals, Map<String, String> selectors,
+                                          List<Rule> rules, MaskingEngine engine, Map<String, Long> findings) {
+        Map<String, String> output = new LinkedHashMap<>(originals), masked = new LinkedHashMap<>();
+        List<String> pending = new ArrayList<>(selectors.keySet());
+        pending.sort(Comparator.<String>comparingInt(key -> rules.stream()
+                .filter(rule -> rule.enabled() && selectorMatches(rule.selector(), selectors.get(key)))
+                .mapToInt(rule -> io.forgetdm.core.mask.MaskingSemantics.evaluationPriority(rule.function())).min().orElse(1))
+                .thenComparing(Comparator.naturalOrder()));
+        Set<String> done = new HashSet<>();
+        while (!pending.isEmpty()) {
+            String ready = null;
+            for (String key : pending) {
+                boolean dependenciesReady = true;
+                for (Rule rule : rules) {
+                    if (!rule.enabled() || !selectorMatches(rule.selector(), selectors.get(key)) || rule.param2() == null) continue;
+                    if ("NATIONAL_ID".equalsIgnoreCase(rule.function())) for (String linkedColumn : io.forgetdm.core.synth.IndianIdentifiers.links(rule.param2()).values()) {
+                        String dependency = linkedColumn.toLowerCase(Locale.ROOT);
+                        if (!selectors.containsKey(dependency)) throw ApiException.bad("Required masked sibling is missing: " + dependency);
+                        if (!done.contains(dependency)) dependenciesReady = false;
+                    }
+                }
+                if (dependenciesReady) { ready = key; break; }
+            }
+            if (ready == null) throw ApiException.bad("Cyclic masked-sibling dependencies in structured record");
+            String key = ready, selector = selectors.get(key);
+            MaskResult result = maskText(originals.get(key), selector, rules, engine, findings, originals, masked);
+            output.put(key, result.text());
+            if (result.count() > 0) {
+                masked.put(key, result.text());
+                for (Rule rule : rules) if (rule.enabled() && selectorMatches(rule.selector(), selector)) {
+                    String alias = io.forgetdm.core.mask.MaskingSemantics.contextAlias(rule.function());
+                    if (alias != null) masked.put(alias, result.text());
+                }
+            }
+            done.add(key); pending.remove(key);
+        }
+        return output;
+    }
+
+    private MaskResult maskText(String text, String selector, List<Rule> rules, MaskingEngine engine,
+                                Map<String, Long> findings, Map<String, String> originalRow, Map<String, String> maskedRow) {
         String current = text == null ? "" : text; long total = 0; long rowIndex = 0;
         for (Rule rule : rules) {
             if (!rule.enabled() || !selectorMatches(rule.selector(), selector)) continue;
@@ -455,8 +579,31 @@ public class UnstructuredMaskingService {
                 String value = matcher.group(valueGroup);
                 // Found-by-pattern card numbers must pass Luhn; an approved card column is masked whatever its values.
                 if ("CREDIT_CARD".equals(rule.piiType()) && !isColumnRule(rule) && !PiiPatterns.looksLikeCard(value)) continue;
-                String replacement = engine.mask(parseFunction(rule.function()), "unstructured." + rule.piiType().toLowerCase(Locale.ROOT),
-                        value, blankToNull(rule.param1()), blankToNull(rule.param2()), new MaskContext(++rowIndex));
+                MaskContext context = new MaskContext(++rowIndex);
+                context.row.putAll(originalRow);
+                context.masked.putAll(maskedRow);
+                // Explicit named captures provide identity context; never infer sibling fields from free text.
+                Matcher names = Pattern.compile("\\(\\?<([A-Za-z][A-Za-z0-9]*)>").matcher(rule.pattern());
+                while (names.find()) {
+                    String name = names.group(1);
+                    try {
+                        String key = name.toLowerCase(Locale.ROOT), captured = matcher.group(name);
+                        if (context.row.containsKey(key) && !java.util.Objects.equals(context.row.get(key), captured))
+                            throw ApiException.bad("Identity capture conflicts with original sibling: " + name);
+                        context.row.put(key, captured);
+                    }
+                    catch (IllegalArgumentException invalid) { throw ApiException.bad("Invalid identity capture in file rule"); }
+                }
+                String salt = "unstructured." + rule.piiType().toLowerCase(Locale.ROOT);
+                if (("NATIONAL_ID".equalsIgnoreCase(rule.function()) && rule.param1() != null && rule.param1().startsWith("IN_"))
+                        || "LOCALE_IN".equalsIgnoreCase(rule.param2()))
+                    salt = io.forgetdm.core.mask.MaskingSemantics.canonicalSalt(rule.function(), null);
+                if (rule.param2() != null && rule.param2().toUpperCase(Locale.ROOT).startsWith("PERSON_IN_"))
+                    salt = io.forgetdm.core.mask.MaskingSemantics.canonicalSalt(rule.function(), null);
+                if ("ADDRESS_IN".equalsIgnoreCase(rule.function())) salt = "addr.in";
+                if ("ADDRESS_US".equalsIgnoreCase(rule.function()) && rule.param2() != null && rule.param2().toUpperCase(Locale.ROOT).contains("KEY=")) salt = "addr.us";
+                String replacement = engine.mask(parseFunction(rule.function()), salt,
+                        value, blankToNull(rule.param1()), blankToNull(rule.param2()), context);
                 String replacementValue = replacement == null ? "" : replacement;
                 if (valueGroup == 0) {
                     matcher.appendReplacement(out, Matcher.quoteReplacement(replacementValue));
@@ -530,6 +677,8 @@ public class UnstructuredMaskingService {
             } catch (ApiException e) { throw e; }
             catch (Exception e) { throw ApiException.bad(rule.name() + " has an invalid pattern: " + e.getMessage()); }
             parseFunction(rule.function());
+            if (Set.of("ADDRESS_IN", "ADDRESS_US", "NATIONAL_ID", "MIDDLE_NAME").contains(rule.function().toUpperCase(Locale.ROOT)))
+                io.forgetdm.core.mask.MaskingRuleValidator.validate(parseFunction(rule.function()), blankToNull(rule.param1()), blankToNull(rule.param2()));
         }
     }
 

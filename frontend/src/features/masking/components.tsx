@@ -75,6 +75,39 @@ export function ParamControl({
   size?: 'xs' | 'sm';
 }) {
   const label = maskParamLabel(functionName, index);
+  if (['FIRST_NAME', 'MIDDLE_NAME', 'LAST_NAME', 'FULL_NAME'].includes(functionName) && index === 2) {
+    const parts = value.split(';');
+    const mode = parts[0] || '';
+    const settings = Object.fromEntries(parts.slice(1).map(part => part.split('=', 2)));
+    const setPerson = (nextMode: string, key: string, group: string) => onChange(nextMode.startsWith('PERSON_IN_')
+      ? `${nextMode};KEY=${key}${group ? `;GROUP=${group}` : ''}` : nextMode);
+    return <Stack gap="xs"><Select size={size} searchable clearable label="Name locale / output case" value={mode || null}
+      data={[{ value: 'PERSON_IN_HI', label: 'Hindi · shared person identity' }, { value: 'PERSON_IN_LATIN', label: 'Latin companion · shared person identity' },
+        { value: 'LOCALE_IN', label: 'Indian Latin names · source-value mapping' }, ...['PROPER', 'UPPER', 'LOWER', 'AS_IS']]}
+      onChange={next => setPerson(next || '', settings.KEY || '', settings.GROUP || '')} />
+      {mode.startsWith('PERSON_IN_') && <><Autocomplete size={size} label="Shared person identity column" value={settings.KEY || ''} data={columns || []}
+        onChange={key => setPerson(mode, key, settings.GROUP || '')} />
+        <TextInput size={size} label="Person group (optional)" value={settings.GROUP || ''} onChange={event => setPerson(mode, settings.KEY || '', event.currentTarget.value)} />
+        <Text size="xs" c="dimmed">Hindi and Latin companion names use paired fictional spellings. Share the same identity, group and seed across tables. This does not transliterate arbitrary source names or guarantee unique names.</Text></>}
+    </Stack>;
+  }
+  if (functionName === 'NATIONAL_ID' && index === 2) {
+    const linked = value.includes('=');
+    const links = Object.fromEntries(value.split(';').map(part => part.split('=', 2)));
+    const updateLinks = (surname: string, state: string) => onChange([surname ? `SURNAME=${surname}` : '', state ? `GST_STATE=${state}` : ''].filter(Boolean).join(';') || 'SURNAME=');
+    return <Stack gap="xs"><Select size={size} label="Identifier handling" value={linked ? 'LINKED' : value || 'PRESERVE_FORMAT'}
+      data={['PRESERVE_FORMAT', 'DASHED', 'DIGITS_ONLY', { value: 'LINKED', label: 'Link masked surname / GST state' }]}
+      onChange={next => onChange(next === 'LINKED' ? 'SURNAME=' : next || 'PRESERVE_FORMAT')} />
+      {linked && <><Autocomplete size={size} label="Masked Latin surname column (PAN / GSTIN)" data={columns || []} value={links.SURNAME || ''}
+        onChange={surname => updateLinks(surname, links.GST_STATE || '')} />
+        <Autocomplete size={size} label="Masked two-digit state-code column (GSTIN only)" data={columns || []} value={links.GST_STATE || ''}
+          onChange={state => updateLinks(links.SURNAME || '', state)} />
+        <Text size="xs" c="dimmed">Linked columns run first. Derive the GST state code from the same masked address using a reviewed state-code lookup. Missing values fail the run.</Text></>}
+    </Stack>;
+  }
+  if (functionName === 'ADDRESS_IN' && index === 2) {
+    return <IndianAddressOptionsControl value={value} onChange={onChange} columns={columns || []} size={size} />;
+  }
   if (label && label.startsWith('Template')) {
     return <DerivedTemplateControl label={shortLabel(label)} value={value} onChange={onChange} columns={columns || []} size={size} />;
   }
@@ -781,6 +814,25 @@ export function DerivedTemplateControl({ label, value, onChange, columns, size =
  * ADDRESS_US / CITY_STATE_ZIP options: keep the source state, and a key column so that every address
  * column keyed on it (street, city, state, ZIP, full address, in any table) gets the same fake address.
  */
+function IndianAddressOptionsControl({ value, onChange, columns, size }: {
+  value: string; onChange: (value: string) => void; columns: string[]; size: 'xs' | 'sm';
+}) {
+  const options = Object.fromEntries(value.split(';').map(t => t.split('=')).filter(p => p.length === 2).map(([k, v]) => [k.trim().toUpperCase(), v.trim()]));
+  const change = (key: string, next: string) => {
+    const updated = { ...options, [key]: next };
+    onChange(Object.entries(updated).filter(([, v]) => v.trim()).map(([k, v]) => `${k}=${v}`).join(';'));
+  };
+  return <Stack gap={4}>
+    <Autocomplete size={size} label="Shared address identity column" required data={columns} value={options.KEY || ''} onChange={v => change('KEY', v)} placeholder="address_id" />
+    <TextInput size={size} label="Address group" value={options.GROUP || ''} onChange={e => change('GROUP', e.currentTarget.value)} placeholder="home (same in both tables)" />
+    <TextInput size={size} label="Restrict to state (optional full name)" value={options.STATE || ''} onChange={e => change('STATE', e.currentTarget.value)} placeholder="Karnataka" />
+    <Select size={size} label="Address language / catalogue" value={options.SCRIPT || 'LATIN'} onChange={script => change('SCRIPT', script || 'LATIN')}
+      data={[{ value: 'LATIN', label: 'Latin · broad postal catalogue' }, { value: 'HI', label: 'Hindi · paired demo geography' }, { value: 'LATIN_PAIRED', label: 'Latin companion · paired demo geography' }]} />
+    {options.SCRIPT && options.SCRIPT !== 'LATIN' && <Text size="xs" c="dimmed">Paired geography currently covers New Delhi GPO, Lucknow GPO and Jaipur GPO. Use HI and LATIN_PAIRED with the same key, group and seed. Premises are fictional; no all-India Hindi coverage or delivery certification is claimed.</Text>}
+    <Text size="xs" c="dimmed">Same identity value, group, salt and seed give the same full/split address across tables. Missing identity stops the run. Empty components are filled. CITY is postal locality; premises are fictional.</Text>
+  </Stack>;
+}
+
 export function AddressOptionsControl({ value, onChange, columns, size = 'xs' }: {
   value: string;
   onChange: (value: string) => void;

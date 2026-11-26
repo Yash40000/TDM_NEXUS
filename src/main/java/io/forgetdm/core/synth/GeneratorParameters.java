@@ -202,7 +202,7 @@ public final class GeneratorParameters {
         m.put("PASSWORD", List.of(integer(1, "Length", "12", 4d, 128d),
                 choice(2, "Style", List.of("STRONG", "ALNUM", "LETTERS", "PIN"), "STRONG",
                         "STRONG has upper- and lower-case letters, a digit and a symbol · ALNUM letters and digits · LETTERS only · PIN digits only. For a hash column use TEMPLATE ${password | sha256}.")));
-        m.put("NATIONAL_ID", List.of(choice(1, "Type", List.of("UK_NINO", "CA_SIN", "IN_PAN", "IN_AADHAAR"), "UK_NINO",
+        m.put("NATIONAL_ID", List.of(choice(1, "Type", List.of("UK_NINO", "CA_SIN", "IN_PAN", "IN_AADHAAR", "IN_GSTIN", "IN_UPI", "IN_MICR", "IN_VID", "IN_PASSPORT", "IN_VOTER_ID", "IN_DRIVING_LICENCE"), "UK_NINO",
                         "UK National Insurance number · Canadian SIN (Luhn) · Indian PAN · Indian Aadhaar (Verhoeff). US SSN has its own generator."),
                 choice(2, "Format", List.of("PLAIN", "SPACED"), "PLAIN", "SPACED groups the digits, e.g. AB 12 34 56 C or 1234 5678 9012.")));
         m.put("PHONE_BY_COUNTRY", List.of(choice(1, "Country", List.of("US", "UK", "IN"), "US",
@@ -215,6 +215,7 @@ public final class GeneratorParameters {
         m.put("BUSINESS_HOURS_TIMESTAMP", List.of(date(1, "Start date", "2024-01-01", null), date(2, "End date", "2024-12-31", null)));
         m.put("CVV", List.of(choice(1, "Digits", List.of("3", "4"), "3", "3 for Visa, Mastercard and most cards; 4 for Amex.")));
         m.put("IFSC", List.of(text(1, "Bank code", "", "Random, or e.g. HDFC", "Four letters of the bank; leave empty for a random bank.")));
+        m.put("FAX", List.of(choice(1, "Country", List.of("US", "IN"), "US", "Fictional endpoint shape, never dial."), choice(2, "Format", List.of("E164", "DIGITS", "NATIONAL"), "E164", "Not a verified fax service.")));
         m.put("SORT_CODE", List.of(choice(1, "Format", List.of("DASHED", "DIGITS"), "DASHED", "DASHED 20-45-77 · DIGITS 204577.")));
         m.put("EIN", List.of(choice(1, "Format", List.of("DASHED", "DIGITS"), "DASHED", "DASHED 27-1234567 · DIGITS 271234567.")));
         m.put("DURATION_ISO", List.of(integer(1, "Minimum seconds", "0", 0d, 1_000_000_000d), integer(2, "Maximum seconds", "86400", 0d, 1_000_000_000d)));

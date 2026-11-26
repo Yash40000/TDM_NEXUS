@@ -27,6 +27,8 @@ export const maskParamMeta: Record<string, [string | null, string | null]> = {
   COMPANY: [null, 'Output case'],
   ADDRESS_STREET: [null, 'Output case'],
   ADDRESS_US: ['Address part', 'Address options'],
+  ADDRESS_IN: ['Indian address part', 'Indian address options'],
+  MIDDLE_NAME: ['Output case', 'Output case'],
   FORMAT_PRESERVE: [null, 'Output case'],
   CHARACTER_MAP: ['Preserve characters', 'Output case'],
   TOKENIZE: ['Token prefix', 'Token length'],
@@ -93,6 +95,9 @@ const optionSets: Record<string, Array<string | [string, string]>> = {
     ['DIGITS_ONLY', 'Generate digits only']
   ],
   'Phone handling': [
+    ['COUNTRY_IN', 'India (+91 or local digits)'],
+    ['COUNTRY_IN_FAX', 'India landline / fax (explicit STD handling)'],
+    ['COUNTRY_US', 'US (+1 or local digits)'],
     ['PRESERVE_COUNTRY', 'Preserve country code'],
     ['OBFUSCATE_ALL', 'Obfuscate all digits']
   ],
@@ -121,6 +126,7 @@ const optionSets: Record<string, Array<string | [string, string]>> = {
     ['DIGITS_ONLY', 'Digits only']
   ],
   'Address part': ['FULL', 'LINE1', 'LINE2', 'CITY', 'STATE', 'ZIP', 'COUNTRY'],
+  'Indian address part': ['FULL', 'LINE1', 'LINE2', 'CITY', 'STATE', 'PIN', 'COUNTRY'],
   'State handling': [
     ['PRESERVE_STATE', 'Preserve source state'],
     ['', 'Obfuscate state']
@@ -164,7 +170,7 @@ const optionSets: Record<string, Array<string | [string, string]>> = {
     ['PRESERVE_FED_DISTRICT', 'Preserve valid Federal Reserve district'],
     ['RANDOM_DISTRICT', 'Use another valid district']
   ],
-  Country: ['GENERIC', 'US', 'CA', 'UK'],
+  Country: ['GENERIC', 'US', 'CA', 'UK', 'IN_PAN', 'IN_AADHAAR', 'IN_IFSC', 'IN_GSTIN', 'IN_UPI', 'IN_MICR', 'IN_VID', 'IN_PASSPORT', 'IN_VOTER_ID', 'IN_DRIVING_LICENCE'],
   'ID format': [
     ['PRESERVE_FORMAT', 'Preserve source separators'],
     ['DASHED', 'Use standard separators'],

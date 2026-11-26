@@ -101,7 +101,8 @@ public class DataScopeMaskPreviewService {
         List<PreviewColumn> ordered = MaskingSemantics.evaluationOrder(cols,
                 c -> { MaskingRuleEntity r = ruleFor(c, ruleByCol); return r == null || !"USE_POLICY".equals(normAction(c.action())) ? null : r.getFunction(); },
                 PreviewColumn::targetColumn,
-                c -> { MaskingRuleEntity r = ruleFor(c, ruleByCol); return r == null ? null : r.getParam1(); });
+                c -> { MaskingRuleEntity r = ruleFor(c, ruleByCol); return r == null ? null : r.getParam1(); },
+                c -> { MaskingRuleEntity r = ruleFor(c, ruleByCol); return r == null ? null : r.getParam2(); });
 
         int limit = Math.min(MAX_PREVIEW_ROWS, req.rows() == null || req.rows() <= 0 ? 5 : req.rows());
         MaskingEngine eng = engine.withSeed(req.seed());

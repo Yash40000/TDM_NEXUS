@@ -2179,7 +2179,8 @@ public class ProvisioningService {
         return MaskingSemantics.evaluationOrder(indexes,
                 i -> ruleFunction(plans.get(i), ruleByCol),
                 i -> plans.get(i).targetColumn(),
-                i -> { MaskingRuleEntity rule = ruleFor(plans.get(i), ruleByCol); return rule == null ? null : rule.getParam1(); });
+                i -> { MaskingRuleEntity rule = ruleFor(plans.get(i), ruleByCol); return rule == null ? null : rule.getParam1(); },
+                i -> { MaskingRuleEntity rule = ruleFor(plans.get(i), ruleByCol); return rule == null ? null : rule.getParam2(); });
     }
 
     private static MaskingRuleEntity ruleFor(ColumnPlan plan, Map<String, MaskingRuleEntity> ruleByCol) {

@@ -1098,7 +1098,8 @@ public class BusinessEntityCapsuleService {
         List<String> evaluationOrder = MaskingSemantics.evaluationOrder(new ArrayList<>(columnNames),
                 col -> ruleByCol.containsKey(col) ? ruleByCol.get(col).getFunction() : null,
                 col -> col,
-                col -> ruleByCol.containsKey(col) ? ruleByCol.get(col).getParam1() : null);
+                col -> ruleByCol.containsKey(col) ? ruleByCol.get(col).getParam1() : null,
+                col -> ruleByCol.containsKey(col) ? ruleByCol.get(col).getParam2() : null);
         for (int i = 0; i < rows.size(); i++) {
             Map<String, String> text = textRows.get(i);
             MaskContext ctx = new MaskContext(i);
@@ -1113,7 +1114,10 @@ public class BusinessEntityCapsuleService {
                     if (value != null) ctx.masked.put(col, value);
                     continue;
                 }
-                if (value == null && !MaskingSemantics.isDerived(rule.getFunction())) continue;
+                if (value == null && !MaskingSemantics.isDerived(rule.getFunction())
+                        && !"ADDRESS_IN".equalsIgnoreCase(rule.getFunction())
+                        && !"ADDRESS_US".equalsIgnoreCase(rule.getFunction())
+                        && !(rule.getParam2() != null && rule.getParam2().startsWith("PERSON_IN_"))) continue;
                 outRow.put(col, applyRule(rule, table, col, value, ctx));
             }
             out.add(outRow);
@@ -1128,8 +1132,14 @@ public class BusinessEntityCapsuleService {
                     ? maskingEngine.maskStructured(rule.getStructuredConfig(), value, ctx)
                     : maskingEngine.mask(fn, saltFor(rule, table, col), value, rule.getParam1(), rule.getParam2(), ctx);
             ctx.masked.put(col, masked);
+            String alias = MaskingSemantics.contextAlias(rule.getFunction());
+            if (alias != null) ctx.masked.put(alias, masked);
             return masked;
         } catch (Exception e) {
+            if ("NATIONAL_ID".equalsIgnoreCase(rule.getFunction()) || (rule.getParam2() != null && rule.getParam2().startsWith("PERSON_IN_")))
+                throw ApiException.bad("Identity masking failed: check identifier shape and required person/surname context");
+            if ("ADDRESS_IN".equalsIgnoreCase(rule.getFunction()) || "ADDRESS_US".equalsIgnoreCase(rule.getFunction()))
+                throw ApiException.bad("Address masking failed: check identity key and address options");
             return "***MASK_ERROR***";
         }
     }
@@ -1138,6 +1148,7 @@ public class BusinessEntityCapsuleService {
         if (rule.getSemanticSalt() != null && !rule.getSemanticSalt().isBlank()) return rule.getSemanticSalt().trim();
         return switch (rule.getFunction().toUpperCase(Locale.ROOT)) {
             case "FIRST_NAME" -> "name.first";
+            case "MIDDLE_NAME" -> "name.middle";
             case "LAST_NAME" -> "name.last";
             case "FULL_NAME" -> "name.full";
             case "EMAIL" -> "email";
@@ -1147,6 +1158,7 @@ public class BusinessEntityCapsuleService {
             case "CITY_STATE_ZIP" -> "geo";
             case "ADDRESS_STREET" -> "addr";
             case "ADDRESS_US" -> "addr.us";
+            case "ADDRESS_IN" -> "addr.in";
             case "COMPANY" -> "company";
             case "DOB_AGE_BAND" -> "dob";
             case "BANK_ACCOUNT" -> "bank.account";

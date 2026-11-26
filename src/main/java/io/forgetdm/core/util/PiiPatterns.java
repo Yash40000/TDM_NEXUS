@@ -2,6 +2,7 @@ package io.forgetdm.core.util;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.List;
 import java.util.regex.Pattern;
 
 /**
@@ -35,6 +36,7 @@ public final class PiiPatterns {
         name("SSN", "(^|_)(ssn|social_sec|social_security)(_|$)");
         name("CREDIT_CARD", "(^|_)(card_?num(ber)?|card_?no|cc_?num(ber)?|ccn|credit_?card(_?(num|number|no))?|pan)(_|$)");
         name("FIRST_NAME", "(^|_)(first_?name|fname|given_?name)(_|$)");
+        name("MIDDLE_NAME", "(^|_)(middle_?name|mname)(_|$)");
         name("LAST_NAME", "(^|_)(last_?name|lname|sur_?name|family_?name)(_|$)");
         name("FULL_NAME", "(^|_)(full_?name|customer_?name|name)($)");
         name("DOB", "(^|_)(dob|birth_?date|date_of_birth|birthdate)(_|$)");
@@ -51,11 +53,19 @@ public final class PiiPatterns {
         name("IBAN", "(^|_)iban(_|$)");
         name("SWIFT_BIC", "(^|_)(swift|bic|swift_?code|bic_?code)(_|$)");
         name("BANK_ACCOUNT", "(^|_)(account_?no|account_?num|acct_?no|acct_?num|bank_?account|account_?number|iban)(_|$)");
-        name("ROUTING", "(^|_)(routing|aba|sort_?code|ifsc)(_|$)");
+        name("ROUTING", "(^|_)(routing|aba|sort_?code)(_|$)");
+        name("IN_IFSC", "(^|_)(ifsc|ifsc_?code)(_|$)");
         name("TAX_ID", "(^|_)(national_?id|tax_?id|tin|ein|vat_?(id|no|number)|tax_?(no|number))(_|$)");
         // Country-specific national identifiers. Each has a value validator below, so a column of real
         // Aadhaar, PAN, NINO or SIN values is found even when its name says nothing.
-        name("AADHAAR", "(^|_)(aadhaar(_?(no|number|id))?|uid_?(no|number)|uidai)(_|$)");
+        name("AADHAAR", "(^|_)((aadhaar|aadhar|adhar)(_?(no|number|id))?|uid_?(no|number)|uidai)(_|$)");
+        name("IN_GSTIN", "(^|_)(gstin|gst_?(no|number|id))(_|$)");
+        name("IN_UPI", "(^|_)(upi_?(id|vpa|address)|vpa)(_|$)");
+        name("IN_MICR", "(^|_)(micr|micr_?code)(_|$)");
+        name("IN_VID", "(^|_)(aadhaar_?vid|virtual_?aadhaar_?id)(_|$)");
+        name("IN_PASSPORT", "(^|_)(indian_?passport)(_?(no|number))?(_|$)");
+        name("IN_VOTER_ID", "(^|_)(voter_?id|epic_?(no|number))(_|$)");
+        name("IN_DRIVING_LICENCE", "(^|_)(indian_?(driving_?licen[cs]e|dl))(_|$)");
         name("IN_PAN", "(^|_)(pan_?(no|number|card|id)|permanent_?account_?number|income_?tax_?pan)(_|$)");
         name("UK_NINO", "(^|_)(nino|ni_?(no|number)|national_?insurance(_?(no|number))?)(_|$)");
         name("CA_SIN", "(^|_)(sin_?(no|number)|social_?insurance(_?(no|number))?)(_|$)");
@@ -198,6 +208,10 @@ public final class PiiPatterns {
         SUGGESTED.put("EDUCATION_RECORD", "REDACT");
         SUGGESTED.put("EMPLOYMENT_DATA", "REDACT");
         SUGGESTED.put("AADHAAR", "NATIONAL_ID");
+        SUGGESTED.put("IN_IFSC", "NATIONAL_ID");
+        for (String type : List.of("IN_GSTIN", "IN_UPI", "IN_MICR", "IN_VID", "IN_PASSPORT", "IN_VOTER_ID", "IN_DRIVING_LICENCE"))
+            SUGGESTED.put(type, "NATIONAL_ID");
+        SUGGESTED.put("MIDDLE_NAME", "MIDDLE_NAME");
         SUGGESTED.put("IN_PAN", "NATIONAL_ID");
         SUGGESTED.put("UK_NINO", "NATIONAL_ID");
         SUGGESTED.put("CA_SIN", "NATIONAL_ID");
@@ -262,7 +276,7 @@ public final class PiiPatterns {
             {9, 8, 7, 6, 5, 4, 3, 2, 1, 0}};
     private static final int[][] VERHOEFF_P = {
             {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, {1, 5, 7, 6, 2, 8, 3, 0, 9, 4}, {5, 8, 0, 3, 7, 9, 6, 1, 4, 2},
-            {8, 9, 1, 6, 0, 4, 3, 5, 2, 7}, {9, 4, 5, 3, 1, 2, 8, 7, 6, 0}, {4, 2, 8, 6, 5, 7, 3, 9, 0, 1},
+            {8, 9, 1, 6, 0, 4, 3, 5, 2, 7}, {9, 4, 5, 3, 1, 2, 6, 8, 7, 0}, {4, 2, 8, 6, 5, 7, 3, 9, 0, 1},
             {2, 7, 9, 3, 8, 0, 6, 4, 1, 5}, {7, 0, 4, 6, 9, 1, 3, 2, 5, 8}};
 
     /** Verhoeff check digit, used by Aadhaar. */

@@ -550,7 +550,8 @@ public class MappingExecutionService {
                 order = io.forgetdm.core.mask.MaskingSemantics.evaluationOrder(all,
                         c -> "MASK".equalsIgnoreCase(c.path("action").asText("COPY")) ? c.path("maskFunction").asText(null) : null,
                         c -> c.path("target").asText(),
-                        c -> textOrNull(c, "param1"));
+                        c -> textOrNull(c, "param1"),
+                        c -> textOrNull(c, "param2"));
             }
             return order;
         }

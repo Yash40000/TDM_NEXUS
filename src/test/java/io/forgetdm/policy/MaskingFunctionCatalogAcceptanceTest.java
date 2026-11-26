@@ -55,6 +55,7 @@ class MaskingFunctionCatalogAcceptanceTest {
     void everyFunctionHasAnExplicitNullAndEmptyInputContract() {
         EnumSet<MaskFunction> sourceCreating = EnumSet.of(
                 MaskFunction.FIXED,
+                MaskFunction.ADDRESS_IN,
                 MaskFunction.NULLIFY,
                 MaskFunction.SEQUENCE,
                 MaskFunction.SCRIPT,
@@ -112,6 +113,7 @@ class MaskingFunctionCatalogAcceptanceTest {
     private Map<MaskFunction, ValidCase> validCases() {
         Map<MaskFunction, ValidCase> cases = new EnumMap<>(MaskFunction.class);
         add(cases, MaskFunction.FIRST_NAME, "Jane", null, "PROPER");
+        add(cases, MaskFunction.MIDDLE_NAME, "Anand", null, "PROPER");
         add(cases, MaskFunction.LAST_NAME, "Doe", null, "UPPER");
         add(cases, MaskFunction.FULL_NAME, "Jane Q Doe", "FIRST MIDDLE LAST", "PROPER");
         add(cases, MaskFunction.EMAIL, "jane.doe@example.com", "NAME_SAFE", "SAFE_DOMAIN");
@@ -122,6 +124,7 @@ class MaskingFunctionCatalogAcceptanceTest {
         add(cases, MaskFunction.DOB_AGE_BAND, "1987-04-12", "5", "yyyy-MM-dd");
         add(cases, MaskFunction.ADDRESS_STREET, "12 Rosewood Ave", null, "PROPER");
         add(cases, MaskFunction.ADDRESS_US, "12 Rosewood Ave, Austin, TX 73301, USA", "FULL", "PRESERVE_STATE");
+        add(cases, MaskFunction.ADDRESS_IN, "Fictional original", "FULL", "KEY=type_ind");
         add(cases, MaskFunction.CITY_STATE_ZIP, "Austin, TX 73301", "FULL", "PRESERVE_STATE");
         add(cases, MaskFunction.COMPANY, "Forge Bank", null, "PROPER");
         add(cases, MaskFunction.FORMAT_PRESERVE, "AB-1234", null, "AS_IS");
@@ -178,6 +181,7 @@ class MaskingFunctionCatalogAcceptanceTest {
     private Map<MaskFunction, Runnable> invalidCases() {
         Map<MaskFunction, Runnable> cases = new EnumMap<>(MaskFunction.class);
         invalidRule(cases, MaskFunction.FIRST_NAME, null, "SIDEWAYS");
+        invalidRule(cases, MaskFunction.MIDDLE_NAME, null, "SIDEWAYS");
         invalidRule(cases, MaskFunction.LAST_NAME, null, "SIDEWAYS");
         invalidRule(cases, MaskFunction.FULL_NAME, "FIRST UNKNOWN", "PROPER");
         invalidRule(cases, MaskFunction.EMAIL, "BOGUS", "SAFE_DOMAIN");
@@ -188,6 +192,7 @@ class MaskingFunctionCatalogAcceptanceTest {
         invalidRule(cases, MaskFunction.DOB_AGE_BAND, "zero", null);
         invalidRule(cases, MaskFunction.ADDRESS_STREET, null, "SIDEWAYS");
         invalidRule(cases, MaskFunction.ADDRESS_US, "PLANET", null);
+        invalidRule(cases, MaskFunction.ADDRESS_IN, "FULL", "KEY=");
         invalidRule(cases, MaskFunction.CITY_STATE_ZIP, "PLANET", null);
         invalidRule(cases, MaskFunction.COMPANY, null, "SIDEWAYS");
         invalidRule(cases, MaskFunction.FORMAT_PRESERVE, null, "SIDEWAYS");

@@ -33,6 +33,15 @@ public final class GeneratorPacks {
     }
     private static Map<String, Definition> build() {
         Map<String, Definition> m = new LinkedHashMap<>();
+        add(m, "FAX", "Contact", "Fictional fax endpoint shape, not a verified fax line. IN numbers may coincide with real numbers; never dial. US uses 555-01xx.", "country: US or IN", "format: E164, DIGITS or NATIONAL", "string", (a,b) -> {
+            String country = option(a,"US","US","IN"), format = option(b,"E164","E164","DIGITS","NATIONAL");
+            return (i,r) -> {
+                if (country.equals("US")) return phone(r,"US",format);
+                String[] std = {"11", "22", "33", "44", "80", "40"};
+                String area = std[r.nextInt(std.length)], subscriber = "2" + digits(r,7);
+                return switch(format) { case "E164" -> "+91" + area + subscriber; case "DIGITS" -> area + subscriber; default -> "0" + area + "-" + subscriber; };
+            };
+        });
         for (String field : CountryGeneratorPack.FIELDS) {
             add(m, "LOCALE_" + field, "Locale fixtures", "Small illustrative locale fixture (two rows per country). Postcodes are example shapes, not verified city/postcode assignments or deliverable addresses. Matching country/offset and row select the same tuple across LOCALE_* fields. Repeats every two rows. AE/QA postcode is empty. Countries: " + CountryGeneratorPack.supported(),
                     "country (US)", "profile offset (0)", "string", (a,b) -> CountryGeneratorPack.compile(field,a,b));
@@ -141,7 +150,7 @@ public final class GeneratorPacks {
             return (i,r) -> password(r,length,style);
         });
         add(m, "NATIONAL_ID", "Person", "Format-valid national identifier: UK_NINO (never-allocated prefixes excluded, suffix A-D), CA_SIN (Luhn-valid), IN_PAN (individual, 4th letter P), IN_AADHAAR (Verhoeff-valid, starts 2-9). Values may coincide with real identifiers; use only in test environments.", "type: UK_NINO, CA_SIN, IN_PAN or IN_AADHAAR", "format: PLAIN or SPACED", "string", "AB123456C", (a,b) -> {
-            String type=option(a,"UK_NINO","UK_NINO","CA_SIN","IN_PAN","IN_AADHAAR"); boolean spaced=option(b,"PLAIN","PLAIN","SPACED").equals("SPACED");
+            String type=option(a,"UK_NINO","UK_NINO","CA_SIN","IN_PAN","IN_AADHAAR","IN_GSTIN","IN_UPI","IN_MICR","IN_VID","IN_PASSPORT","IN_VOTER_ID","IN_DRIVING_LICENCE"); boolean spaced=option(b,"PLAIN","PLAIN","SPACED").equals("SPACED");
             return (i,r) -> nationalId(r,type,spaced);
         });
         add(m, "PHONE_BY_COUNTRY", "Person", "Phone number by country. US uses the fictional 555-01xx exchange and UK the Ofcom drama range 07700 900xxx, so neither reaches a real person; IN is a format-valid mobile number (6-9 then 9 digits) that may be in use.", "country: US, UK or IN", "format: NATIONAL, E164 or DIGITS", "string", "+447700900123", (a,b) -> {
@@ -279,7 +288,9 @@ public final class GeneratorPacks {
         return new String(out);
     }
 
-    static String nationalId(Random r, String type, boolean spaced) {
+    public static String nationalId(Random r, String type, boolean spaced) {
+        if (Set.of("IN_GSTIN","IN_UPI","IN_MICR","IN_VID","IN_PASSPORT","IN_VOTER_ID","IN_DRIVING_LICENCE").contains(type))
+            return IndianIdentifiers.generate(r, type);
         switch (type) {
             case "CA_SIN" -> {
                 String body = (1 + r.nextInt(7)) + digits(r, 7);

@@ -318,6 +318,7 @@ public class PolicyController {
     private static String previewSalt(MaskFunction fn) {
         return switch (fn) {
             case FIRST_NAME -> "name.first";
+            case MIDDLE_NAME -> "name.middle";
             case LAST_NAME -> "name.last";
             case FULL_NAME -> "name.full";
             case EMAIL -> "email";
@@ -327,6 +328,7 @@ public class PolicyController {
             case CITY_STATE_ZIP -> "geo";
             case ADDRESS_STREET -> "addr";
             case ADDRESS_US -> "addr.us";
+            case ADDRESS_IN -> "addr.in";
             case COMPANY -> "company";
             case DOB_AGE_BAND -> "dob";
             case BANK_ACCOUNT -> "bank.account";

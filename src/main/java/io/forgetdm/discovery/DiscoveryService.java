@@ -2096,6 +2096,10 @@ public class DiscoveryService {
             case "SSN" -> "US";
             case "UK_NINO" -> "UK";
             case "CA_SIN" -> "CA";
+            case "AADHAAR" -> "IN_AADHAAR";
+            case "IN_PAN" -> "IN_PAN";
+            case "IN_IFSC" -> "IN_IFSC";
+            case "IN_GSTIN", "IN_UPI", "IN_MICR", "IN_VID", "IN_PASSPORT", "IN_VOTER_ID", "IN_DRIVING_LICENCE" -> pii;
             default -> "GENERIC";
         };
         if ("PARTIAL_MASK".equals(fn) && PiiPatterns.FREE_TEXT_PII.equals(pii)) return FreeTextPiiScanner.ALL_TYPES_MASK_REGEX;

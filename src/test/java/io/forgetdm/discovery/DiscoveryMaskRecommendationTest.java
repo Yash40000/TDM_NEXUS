@@ -42,6 +42,9 @@ class DiscoveryMaskRecommendationTest {
     }
 
     @Test void regulatedIdentifiersUseDedicatedMaskers() {
+        assertEquals("NATIONAL_ID", PiiPatterns.SUGGESTED.get("IN_IFSC"));
+        assertTrue(PiiPatterns.NAME_HINTS.get("IN_IFSC").matcher("ifsc_code").find());
+        assertFalse(PiiPatterns.NAME_HINTS.get("ROUTING").matcher("ifsc_code").find());
         assertEquals("IBAN", PiiPatterns.SUGGESTED.get("IBAN"));
         assertEquals("SWIFT_BIC", PiiPatterns.SUGGESTED.get("SWIFT_BIC"));
         assertEquals("BANK_ACCOUNT", PiiPatterns.SUGGESTED.get("BANK_ACCOUNT"));

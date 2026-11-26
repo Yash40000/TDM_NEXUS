@@ -105,6 +105,18 @@ public class MaskingEngine {
         if (fn == MaskFunction.SCRIPT) return script(salt, value, param1, param2, ctx);
         // DERIVED fills a column from masked siblings, so an empty source value is still rebuilt.
         if (fn == MaskFunction.DERIVED) return derived(param1, param2, ctx);
+        if (fn == MaskFunction.ADDRESS_IN) return IndianAddressMask.mask(secret, salt, param1, param2, ctx);
+        // A keyed address is one group: fill empty components too, otherwise FULL and LINE2 diverge.
+        if (fn == MaskFunction.ADDRESS_US && addressMode(param2).keyColumn() != null)
+            return usAddress(salt, value, param1, param2, ctx);
+        if (IndianPersonNameMask.configured(param2) && Set.of(MaskFunction.FIRST_NAME, MaskFunction.MIDDLE_NAME, MaskFunction.LAST_NAME, MaskFunction.FULL_NAME).contains(fn)) {
+            if (fn == MaskFunction.FULL_NAME) return formatName(param1,
+                    IndianPersonNameMask.part(secret,"name.first",param2,ctx,"first"),
+                    IndianPersonNameMask.part(secret,"name.middle",param2,ctx,"middle"),
+                    IndianPersonNameMask.part(secret,"name.last",param2,ctx,"last"));
+            String part = fn == MaskFunction.LAST_NAME ? "last" : fn == MaskFunction.MIDDLE_NAME ? "middle" : "first";
+            return applyCase(IndianPersonNameMask.part(secret,salt,param2,ctx,part),caseMode(param1,null));
+        }
         if (value == null || value.isEmpty()) return value;
 
         // Temenos T24 multi-value fields store nested arrays in one column, delimited by VM (253) /
@@ -120,8 +132,9 @@ public class MaskingEngine {
     /** Mask a single scalar leaf value (no Temenos structure). */
     private String maskScalar(MaskFunction fn, String salt, String value, String param1, String param2, MaskContext ctx) {
         switch (fn) {
-            case FIRST_NAME: return applyCase(pick("first_names.txt", salt, value), caseMode(param1, param2));
-            case LAST_NAME:  return applyCase(pick("last_names.txt", salt, value), caseMode(param1, param2));
+            case FIRST_NAME: return applyCase(pickName("first_names.txt", salt, value, param2), caseMode(param1, param2));
+            case MIDDLE_NAME: return applyCase(pickName("first_names.txt", salt, value, param2), caseMode(param1, param2));
+            case LAST_NAME:  return applyCase(pickName("last_names.txt", salt, value, param2), caseMode(param1, param2));
             case COMPANY:    return applyCase(pick("companies.txt", salt, value), caseMode(param1, param2));
             case FULL_NAME:  return fullName(salt, value, param1, param2, ctx);
             case EMAIL:      return email(salt, value, param1, param2, ctx);
@@ -147,7 +160,7 @@ public class MaskingEngine {
             case IBAN: return iban(salt, value, param1, param2);
             case SWIFT_BIC: return swiftBic(salt, value, param1);
             case ABA_ROUTING: return abaRouting(salt, value, param1);
-            case NATIONAL_ID: return nationalId(salt, value, param1, param2);
+            case NATIONAL_ID: return nationalId(salt, value, param1, param2, ctx);
             case IP_ADDRESS: return ipAddress(salt, value, param1);
             case MAC_ADDRESS: return macAddress(salt, value, param1);
             case UUID: return uuid(salt, value);
@@ -366,6 +379,7 @@ public class MaskingEngine {
     private static String branchSalt(MaskFunction fn, String fallback) {
         return switch (fn) {
             case FIRST_NAME -> "name.first";
+            case MIDDLE_NAME -> "name.middle";
             case LAST_NAME -> "name.last";
             case FULL_NAME -> "name.full";
             case EMAIL -> "email";
@@ -375,6 +389,7 @@ public class MaskingEngine {
             case CITY_STATE_ZIP -> "geo";
             case ADDRESS_STREET -> "addr";
             case ADDRESS_US -> "addr.us";
+            case ADDRESS_IN -> "addr.in";
             case COMPANY -> "company";
             case DOB_AGE_BAND -> "dob";
             case BANK_ACCOUNT -> "bank.account";
@@ -391,6 +406,14 @@ public class MaskingEngine {
     private String pick(String seedlist, String salt, String value) {
         List<String> list = substitutionList(seedlist);
         return list.get(Determinism.pick(secret, salt + "|" + seedlist, normalize(value), list.size()));
+    }
+
+    private String pickName(String seedlist, String salt, String value, String localeOption) {
+        if (!"LOCALE_IN".equalsIgnoreCase(localeOption)) return pick(seedlist, salt, value);
+        List<String> names = "last_names.txt".equals(seedlist)
+                ? io.forgetdm.core.synth.SyntheticNameCatalog.lastNames("IN")
+                : io.forgetdm.core.synth.SyntheticNameCatalog.firstNames("IN", "ANY");
+        return names.get(Determinism.pick(secret, salt + "|" + seedlist + "|IN", normalize(value), names.size()));
     }
 
     /**
@@ -416,11 +439,12 @@ public class MaskingEngine {
         String contextualFirst = ctx == null ? null : ctx.maskedFirstName();
         String contextualLast = ctx == null ? null : ctx.maskedLastName();
         boolean deriveFromSiblings = contextualFirst != null && contextualLast != null;
-        String first = deriveFromSiblings ? contextualFirst : pick("first_names.txt", "name.first", firstRaw);
-        String last  = deriveFromSiblings ? contextualLast : pick("last_names.txt", "name.last", lastRaw);
+        String first = deriveFromSiblings ? contextualFirst : pickName("first_names.txt", "name.first", firstRaw, outputCase);
+        String last  = deriveFromSiblings ? contextualLast : pickName("last_names.txt", "name.last", lastRaw, outputCase);
         String middleSeed = middleRaw.isBlank() ? firstRaw + "|" + lastRaw : middleRaw;
-        String middle = pick("first_names.txt", "name.middle", middleSeed);
-        String out = formatName(format, first, middleRaw.isBlank() ? "" : middle, last);
+        String contextualMiddle = ctx == null ? null : ctx.maskedOf("middle_name");
+        String middle = contextualMiddle != null ? contextualMiddle : pickName("first_names.txt", "name.middle", middleSeed, outputCase);
+        String out = formatName(format, first, contextualMiddle == null && middleRaw.isBlank() ? "" : middle, last);
         return applyCase(out, caseMode(null, outputCase));
     }
 
@@ -486,6 +510,13 @@ public class MaskingEngine {
         String m = mode == null || mode.isBlank() ? "FORMAT_PRESERVE" : mode.trim().toUpperCase(Locale.ROOT);
         if ("REDACT".equals(m)) return value.replaceAll("\\d", "*");
         if ("KEEP_LAST4".equals(m)) return maskDigitsExceptLast(value, 4, "X");
+        if ("COUNTRY_IN".equalsIgnoreCase(handling) || "COUNTRY_IN_FAX".equalsIgnoreCase(handling))
+            return indianPhone(salt, value, m, "COUNTRY_IN_FAX".equalsIgnoreCase(handling));
+        if ("COUNTRY_US".equalsIgnoreCase(handling)) {
+            String masked = maskNanpPhone(salt, value, "PRESERVE_AREA".equals(m));
+            if (masked == null) throw new IllegalArgumentException("US phone requires 10 digits or country code 1 plus 10 digits");
+            return "DIGITS_ONLY".equals(m) ? masked.replaceAll("\\D", "") : masked;
+        }
         if ("DIGITS_ONLY".equals(m)) {
             String masked = maskNanpPhone(salt, value, false);
             return masked == null
@@ -497,6 +528,31 @@ public class MaskingEngine {
         if (nanp != null) return nanp;
         boolean preserveCountry = handling == null || handling.isBlank() || handling.equalsIgnoreCase("PRESERVE_COUNTRY");
         return formatPreserve(salt, value, preserveCountry);
+    }
+
+    private String indianPhone(String salt, String value, String mode, boolean fax) {
+        String digits = value.replaceAll("\\D", "");
+        String prefix = "";
+        if (digits.length() == 12 && digits.startsWith("91")) { prefix = "91"; digits = digits.substring(2); }
+        else if (digits.length() == 11 && digits.startsWith("0")) { prefix = "0"; digits = digits.substring(1); }
+        if (!digits.matches("[1-9][0-9]{9}") || (value.stripLeading().startsWith("+") && !prefix.equals("91")))
+            throw new IllegalArgumentException("Indian phone requires 10 national digits, optional trunk 0 or +91; extensions must be separate");
+        Random random = Determinism.rng(secret, salt + "|phone.in", digits);
+        // Keep mobile/landline classification; explicit area preservation is limited to known two-digit STD codes.
+        boolean mobile = !fax && digits.charAt(0) >= '6';
+        String[] stdCodes = {"11", "22", "33", "44", "80", "40"};
+        String keep = mobile ? String.valueOf((char) ('6' + random.nextInt(4))) : stdCodes[random.nextInt(stdCodes.length)] + "2";
+        if ("PRESERVE_AREA".equals(mode) && !mobile) {
+            String std = digits.substring(0, 2);
+            if (!Set.of("11", "22", "33", "44", "80", "40").contains(std))
+                throw new IllegalArgumentException("Preserve area needs a supported STD code; use format-preserving mode otherwise");
+            keep = std + "2";
+        }
+        StringBuilder body = new StringBuilder(keep);
+        while (body.length() < 10) body.append(random.nextInt(10));
+        if (body.toString().equals(digits)) body.setCharAt(9, (char) ('0' + (digits.charAt(9) - '0' + 1) % 10));
+        String replacement = prefix + body;
+        return "DIGITS_ONLY".equals(mode) ? replacement : reinsertDigits(value, replacement);
     }
 
     private String preservePhoneArea(String salt, String value) {
@@ -877,9 +933,11 @@ public class MaskingEngine {
 
     /** The value that decides which fake address a row gets: the key column's original value when one is set. */
     private static String addressSource(String value, AddressMode mode, MaskContext ctx) {
-        if (mode.keyColumn() == null || ctx == null) return value;
+        if (mode.keyColumn() == null) return value;
+        if (ctx == null) throw new IllegalArgumentException("Address KEY requires row context");
         String key = ctx.original(mode.keyColumn());
-        return key == null || key.isBlank() ? value : "key|" + key.trim();
+        if (key == null || key.isBlank()) throw new IllegalArgumentException("Address KEY column is missing or blank");
+        return "key|" + key.trim();
     }
 
     private String street(String salt, String value) {
@@ -1472,11 +1530,47 @@ public class MaskingEngine {
         return value <= 12 || (value >= 21 && value <= 32) || (value >= 61 && value <= 72) || value == 80;
     }
 
-    private String nationalId(String salt, String value, String countrySpec, String formatSpec) {
+    private String nationalId(String salt, String value, String countrySpec, String formatSpec, MaskContext context) {
         String country = countrySpec == null || countrySpec.isBlank() ? "GENERIC" : countrySpec.trim().toUpperCase(Locale.ROOT);
         if ("US".equals(country)) return ssn(salt + "|nid.us", value, "VALID_RANDOM_AREA", formatSpec);
         String compact = value.replaceAll("[^A-Za-z0-9]", "").toUpperCase(Locale.ROOT);
         Random random = Determinism.rng(secret, salt + "|nid." + country.toLowerCase(Locale.ROOT), compact);
+        if ("IN_GSTIN".equals(country)) {
+            if (!compact.matches("[0-9]{2}[A-Z]{3}[PCHABGJLFT][A-Z][0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]"))
+                throw new IllegalArgumentException("GSTIN requires a recognizable state/PAN/entity structure; malformed values need an explicit redaction rule");
+            Map<String,String> links = io.forgetdm.core.synth.IndianIdentifiers.links(formatSpec);
+            String panFormat = links.containsKey("SURNAME") ? "SURNAME=" + links.get("SURNAME") : null;
+            String pan = nationalId(salt, compact.substring(2, 12), "IN_PAN", panFormat, context);
+            String state = compact.substring(0, 2);
+            if (links.containsKey("GST_STATE")) {
+                state = context == null ? null : context.maskedOf(links.get("GST_STATE"));
+                if (state == null || !state.matches("(?:0[1-9]|[12][0-9]|3[0-8])"))
+                    throw new IllegalArgumentException("GST_STATE needs an already-masked two-digit state code from a reviewed address/state mapping");
+            }
+            return io.forgetdm.core.synth.IndianIdentifiers.gstin(state, pan, compact.substring(12, 13));
+        }
+        if (Set.of("IN_UPI", "IN_MICR", "IN_VID", "IN_PASSPORT", "IN_VOTER_ID", "IN_DRIVING_LICENCE").contains(country))
+            return io.forgetdm.core.synth.IndianIdentifiers.generate(random, country);
+        if (Set.of("IN_PAN", "IN_AADHAAR").contains(country)) {
+            String generated = io.forgetdm.core.synth.GeneratorPacks.nationalId(random, country, false);
+            if ("IN_PAN".equals(country) && compact.matches("[A-Z]{3}[PCHABGJLFT][A-Z][0-9]{4}[A-Z]"))
+                generated = generated.substring(0, 3) + compact.charAt(3) + generated.substring(4);
+            if ("IN_PAN".equals(country) && formatSpec != null && formatSpec.toUpperCase(Locale.ROOT).startsWith("SURNAME=")) {
+                if (generated.charAt(3) != 'P') throw new IllegalArgumentException("SURNAME linking applies to individual PAN only");
+                String column = formatSpec.substring(8).trim();
+                String surname = context == null ? null : context.maskedOf(column);
+                if (surname == null || !surname.strip().matches("(?i)[a-z].*"))
+                    throw new IllegalArgumentException("PAN requires an already-masked Latin surname in " + column);
+                generated = generated.substring(0, 4) + Character.toUpperCase(surname.strip().charAt(0)) + generated.substring(5);
+            }
+            if ("IN_AADHAAR".equals(country) && "DASHED".equalsIgnoreCase(formatSpec))
+                return generated.substring(0,4) + "-" + generated.substring(4,8) + "-" + generated.substring(8);
+            if ("IN_AADHAAR".equals(country) && "PRESERVE_FORMAT".equalsIgnoreCase(formatSpec)
+                    && value.matches("[0-9]{4}[ -][0-9]{4}[ -][0-9]{4}")) return reinsertDigits(value, generated);
+            return generated;
+        }
+        if ("IN_IFSC".equals(country))
+            return io.forgetdm.core.synth.GeneratorPacks.compile("IFSC", "", "").apply(1L, random);
         if ("CA".equals(country) && compact.matches("\\d{9}")) {
             StringBuilder body = new StringBuilder();
             for (int i = 0; i < 8; i++) body.append((char) ('0' + random.nextInt(10)));

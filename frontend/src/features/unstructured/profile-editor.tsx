@@ -7,9 +7,11 @@ import { apiPost } from '@/lib/api';
 import { usePermissions } from '@/lib/use-permissions';
 import { QueryErrorBanner } from '@/components/query-error-banner';
 import { maskParamMeta } from '@/features/masking/utils';
+import { ParamControl } from '@/features/masking/components';
 import { useUnstructuredFunctions } from './hooks';
 import type { UnstructuredProfile, UnstructuredRule } from './types';
 import styles from './unstructured-workspace.module.css';
+import { indianConsistencyDemoRules, downloadIndianConsistencyDemo } from './indian-consistency-demo';
 
 const empty = (): UnstructuredProfile => ({ name: '', description: '', rulesJson: '[]', status: 'DRAFT', versionNo: 1 });
 const newRule = (): UnstructuredRule => ({ name: 'New rule', piiType: 'CUSTOM', pattern: '', function: 'REDACT', param1: '', param2: '', selector: '', enabled: true, valueGroup: 0 });
@@ -113,6 +115,16 @@ export function ProfileEditor({ profiles, loading, editable, active, onSaved, on
         {editable && <Button size="xs" variant="light" leftSection={<IconPlus size={14} />} disabled={saving} onClick={() => { changeRules([...rules, newRule()]); setRuleIndex(rules.length); }}>Add rule</Button>}
       </Group>
       {!rules.length && <Text className={styles.empty}>Open a saved profile or add your first detection rule.</Text>}
+      {editable && !draft.id && !rules.length && <Button size="xs" variant="light" disabled={saving} onClick={() => {
+        setDraft({ ...empty(), name: 'Scenara Indian consistency demo', description: 'Fictional two-person fixture: Hindi/Latin names, linked PAN/GSTIN and Maharashtra address. No issuance or deliverability certification.' });
+        changeRules(indianConsistencyDemoRules.map(rule => ({ ...rule })));
+      }}>Use Indian consistency demo</Button>}
+      {draft.name.startsWith('Scenara Indian consistency demo') && <Button size="xs" variant="subtle" onClick={downloadIndianConsistencyDemo}>Download fictional demo JSON</Button>}
+      {editable && <Button size="xs" variant="subtle" disabled={saving} onClick={() => changeRules([...rules,
+        { ...newRule(), name: 'Indian PAN', piiType: 'IN_PAN', pattern: '\\b[A-Z]{3}[PCHABGJLFT][A-Z][0-9]{4}[A-Z]\\b', function: 'NATIONAL_ID', param1: 'IN_PAN' },
+        { ...newRule(), name: 'Labelled Aadhaar', piiType: 'AADHAAR', pattern: '(?:aadhaar|aadhar)\\s*[:=]\\s*([2-9][0-9]{3}[ -]?[0-9]{4}[ -]?[0-9]{4})', valueGroup: 1, function: 'NATIONAL_ID', param1: 'IN_AADHAAR', param2: 'PRESERVE_FORMAT' },
+        { ...newRule(), name: 'Indian IFSC', piiType: 'IN_IFSC', pattern: '\\b[A-Z]{4}0[A-Z0-9]{6}\\b', function: 'NATIONAL_ID', param1: 'IN_IFSC' }
+      ])}>Add Indian identifier rules to draft</Button>}
       {rules.map((rule, index) => <div key={index} className={styles.rule}>
         <Switch aria-label={'Enable rule ' + (index + 1) + ': ' + rule.name} checked={rule.enabled} disabled={!editable || saving} onChange={e => { const enabled = e.currentTarget.checked; changeRules(rules.map((r, i) => i === index ? { ...r, enabled } : r)); }} />
         <div className={styles.ruleSummary}><Text size="sm" fw={600}>{index + 1}. {rule.name}</Text><Text size="xs" c="dimmed">{rule.piiType} → {rule.function} · {rule.selector || 'All content'}</Text></div>
@@ -131,13 +143,14 @@ export function ProfileEditor({ profiles, loading, editable, active, onSaved, on
         <Textarea label="Detection regular expression" description="Java regular expression; validated by the backend when saved." autosize minRows={2} maxRows={6} maxLength={1000} spellCheck={false} value={selectedRule.pattern} disabled={!editable || saving} onChange={e => patchRule({ pattern: e.currentTarget.value })} />
         <QueryErrorBanner title="Function catalog could not load" errors={[catalog.error]} onRetry={() => catalog.refetch()} />
         <Select label="Masking function" placeholder="Search a masking function" searchable nothingFoundMessage="No matching function" data={catalog.data?.functions || []} value={selectedRule.function} disabled={!editable || saving || !catalog.data} onChange={value => value && patchRule({ function: value, param1: '', param2: '' })} />
-        <Text size="xs" c="dimmed">Uses TDM Nexus’s shared masking engine. Row-dependent functions are excluded: file matches do not provide sibling columns.</Text>
+        <Text size="xs" c="dimmed">CSV columns, scalar fields in the same JSON object, and unique XML sibling elements provide original identity context for KEY=column. Nested objects and repeated XML elements are not guessed. For free text, capture the identity in the same regex match, e.g. (?&lt;addressid&gt;...), and select only the address capture to mask. Text preview needs that explicit capture; it does not parse a structured file.</Text>
+        {['ADDRESS_IN', 'ADDRESS_US', 'NATIONAL_ID', 'FIRST_NAME', 'MIDDLE_NAME', 'LAST_NAME', 'FULL_NAME', 'PHONE'].includes(selectedRule.function) && <fieldset disabled={!editable || saving} style={{ border: 0, padding: 0 }}><Stack gap="xs">{([1, 2] as const).map(index => <ParamControl key={index} functionName={selectedRule.function} index={index} value={index === 1 ? selectedRule.param1 : selectedRule.param2} columns={[]} onChange={value => patchRule(index === 1 ? { param1: value } : { param2: value })} />)}</Stack></fieldset>}
         {selectedRule.function === 'SCRIPT' ? <>
           <Select label="Job-ready custom script" searchable clearable placeholder="Search saved scripts" nothingFoundMessage="No job-ready scripts found" data={(catalog.data?.scripts || []).map(s => ({ value: s.name, label: s.name + (s.description ? ' — ' + s.description : '') }))} value={selectedRule.param1 || null} disabled={!editable || saving} onChange={value => patchRule({ param1: value || '' })} />
           <TextInput label="Script parameter (optional)" value={selectedRule.param2} disabled={!editable || saving} onChange={e => patchRule({ param2: e.currentTarget.value })} />
           <Text size="xs" c="dimmed">The script receives the matched value and parameter, not a database row. Nil removes the matched text. Save scripts as Job-ready (GLOBAL) before selecting them here.</Text>
           <Group gap={6}>{can('policy.manage') && can('policy.read') && <Button component="a" href="/masking?tab=scripts" target="_blank" rel="noopener noreferrer" size="xs" variant="light">Build or edit custom script ↗</Button>}<Button size="xs" variant="default" onClick={() => catalog.refetch()}>Refresh scripts</Button></Group>
-        </> : <SimpleGrid cols={{ base: 1, sm: 2 }}>{(maskParamMeta[selectedRule.function] || ['Parameter 1 (optional)', 'Parameter 2 (optional)']).map((label, index) => label && <TextInput key={index} label={label} value={index === 0 ? selectedRule.param1 : selectedRule.param2} disabled={!editable || saving} onChange={e => patchRule(index === 0 ? { param1: e.currentTarget.value } : { param2: e.currentTarget.value })} />)}</SimpleGrid>}
+        </> : !['ADDRESS_IN', 'ADDRESS_US', 'NATIONAL_ID', 'FIRST_NAME', 'MIDDLE_NAME', 'LAST_NAME', 'FULL_NAME', 'PHONE'].includes(selectedRule.function) && <SimpleGrid cols={{ base: 1, sm: 2 }}>{(maskParamMeta[selectedRule.function] || ['Parameter 1 (optional)', 'Parameter 2 (optional)']).map((label, index) => label && <TextInput key={index} label={label} value={index === 0 ? selectedRule.param1 : selectedRule.param2} disabled={!editable || saving} onChange={e => patchRule(index === 0 ? { param1: e.currentTarget.value } : { param2: e.currentTarget.value })} />)}</SimpleGrid>}
         {selectedRule.function !== 'SCRIPT' && can('policy.manage') && can('policy.read') && <Button size="xs" variant="subtle" onClick={() => patchRule({ function: 'SCRIPT', param1: '', param2: '' })}>Use or build a custom function</Button>}
         {['PASSTHROUGH', 'SEQUENCE', 'NULLIFY'].includes(selectedRule.function) && <Alert color="yellow">{selectedRule.function === 'PASSTHROUGH' ? 'Passthrough does not mask the matched value.' : selectedRule.function === 'SEQUENCE' ? 'The index restarts for each text value. Do not use it to guarantee unique identifiers across a file.' : 'Null output removes the matched text; it does not set the entire file field to database NULL.'}</Alert>}
         <TextInput label="Selector contains (optional)" description="Case-insensitive substring match against the column or path (CSV: header; Excel: Sheet.header). Start with = for an exact column, e.g. =Customers.ssn. Blank applies to all content." value={selectedRule.selector} disabled={!editable || saving} onChange={e => patchRule({ selector: e.currentTarget.value })} />

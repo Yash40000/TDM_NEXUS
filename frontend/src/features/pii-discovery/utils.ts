@@ -20,6 +20,12 @@ export const PII_DEFAULT_FUNCTIONS: Record<string, string> = {
   SWIFT_BIC: 'SWIFT_BIC',
   ROUTING: 'ABA_ROUTING',
   TAX_ID: 'NATIONAL_ID',
+  AADHAAR: 'NATIONAL_ID',
+  IN_PAN: 'NATIONAL_ID',
+  IN_IFSC: 'NATIONAL_ID',
+  IN_GSTIN: 'NATIONAL_ID', IN_UPI: 'NATIONAL_ID', IN_MICR: 'NATIONAL_ID', IN_VID: 'NATIONAL_ID',
+  IN_PASSPORT: 'NATIONAL_ID', IN_VOTER_ID: 'NATIONAL_ID', IN_DRIVING_LICENCE: 'NATIONAL_ID',
+  MIDDLE_NAME: 'MIDDLE_NAME',
   IP_ADDRESS: 'IP_ADDRESS',
   PASSPORT: 'CHARACTER_MAP',
   DRIVER_LICENSE: 'CHARACTER_MAP',
@@ -127,6 +133,7 @@ export const FALLBACK_PII_TYPES = [
 
 export const DISCOVERY_SCAN_PROFILES = [
   { value: 'GENERIC', label: 'Generic sensitive data', detail: 'All built-in and custom detection types', types: [] },
+  { value: 'INDIA', label: 'Indian personal & financial data', detail: 'Indian identifiers, names, fax and addresses. Review address findings and choose ADDRESS_IN with a shared identity key before creating the policy; no country is inferred from address text.', types: ['IN_PAN', 'AADHAAR', 'IN_IFSC', 'IN_GSTIN', 'IN_UPI', 'IN_MICR', 'IN_VID', 'IN_PASSPORT', 'IN_VOTER_ID', 'IN_DRIVING_LICENCE', 'FIRST_NAME', 'MIDDLE_NAME', 'LAST_NAME', 'FULL_NAME', 'EMAIL', 'PHONE', 'FAX', 'FULL_ADDRESS', 'ADDRESS', 'CITY', 'STATE', 'ZIP', 'COUNTRY', 'BANK_ACCOUNT', 'DOB'] },
   {
     value: 'HIPAA',
     label: 'HIPAA / PHI',
@@ -222,6 +229,8 @@ export const MASK_PARAM_META: Record<string, Array<string | null>> = {
   COMPANY: [null, 'Output case'],
   ADDRESS_STREET: [null, 'Output case'],
   ADDRESS_US: ['Address part', 'Address options'],
+  ADDRESS_IN: ['Indian address part', 'Indian address options'],
+  MIDDLE_NAME: ['Output case', 'Output case'],
   FORMAT_PRESERVE: [null, 'Output case'],
   CHARACTER_MAP: ['Preserve characters', 'Output case'],
   TOKENIZE: ['Token prefix', 'Token length'],

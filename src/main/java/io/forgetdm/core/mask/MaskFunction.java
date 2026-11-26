@@ -7,6 +7,7 @@ package io.forgetdm.core.mask;
  */
 public enum MaskFunction {
     FIRST_NAME,        // seedlist substitution (locale pack)
+    MIDDLE_NAME,
     LAST_NAME,
     FULL_NAME,         // composed masked first + last
     EMAIL,             // rebuilt from masked name parts @ safe test domain (never deliverable)
@@ -17,6 +18,7 @@ public enum MaskFunction {
     DOB_AGE_BAND,      // random date keeping the same age band (param1 = band years, default 5)
     ADDRESS_STREET,    // deterministic house number + street seedlist
     ADDRESS_US,        // coherent US address, optional state preservation
+    ADDRESS_IN,        // keyed Indian postal locality + fictional street/building
     CITY_STATE_ZIP,    // coherent triplet from cities_us.csv (semantic integrity)
     COMPANY,
     FORMAT_PRESERVE,   // digit->digit, letter->letter (case kept), punctuation untouched (FPE-style)

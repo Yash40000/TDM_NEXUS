@@ -14,6 +14,7 @@ import java.util.function.Function;
 public final class MaskingSemantics {
     private static final Map<String, String> DEFAULT_SALTS = Map.ofEntries(
             Map.entry("FIRST_NAME", "name.first"),
+            Map.entry("MIDDLE_NAME", "name.middle"),
             Map.entry("LAST_NAME", "name.last"),
             Map.entry("FULL_NAME", "name.full"),
             Map.entry("EMAIL", "email"),
@@ -23,6 +24,7 @@ public final class MaskingSemantics {
             Map.entry("CITY_STATE_ZIP", "geo"),
             Map.entry("ADDRESS_STREET", "addr"),
             Map.entry("ADDRESS_US", "addr.us"),
+            Map.entry("ADDRESS_IN", "addr.in"),
             Map.entry("COMPANY", "company"),
             Map.entry("DOB_AGE_BAND", "dob"),
             Map.entry("BANK_ACCOUNT", "bank.account"),
@@ -53,6 +55,7 @@ public final class MaskingSemantics {
         if (function == null) return null;
         return switch (function.trim().toUpperCase(Locale.ROOT)) {
             case "FIRST_NAME" -> "first_name";
+            case "MIDDLE_NAME" -> "middle_name";
             case "LAST_NAME" -> "last_name";
             default -> null;
         };
@@ -61,7 +64,7 @@ public final class MaskingSemantics {
     public static int evaluationPriority(String function) {
         if (function == null) return 1;
         return switch (function.trim().toUpperCase(Locale.ROOT)) {
-            case "FIRST_NAME", "LAST_NAME" -> 0;
+            case "FIRST_NAME", "MIDDLE_NAME", "LAST_NAME" -> 0;
             case "FULL_NAME", "EMAIL", "SCRIPT" -> 2;
             case "DERIVED" -> 3;   // reads other masked fields of the row, so it runs last
             default -> 1;
@@ -120,6 +123,36 @@ public final class MaskingSemantics {
 
     public static boolean isDerived(String function) {
         return function != null && function.trim().equalsIgnoreCase("DERIVED");
+    }
+
+    /** Explicit identifier links may depend on derived state codes; sort the complete dependency graph. */
+    public static <T> List<T> evaluationOrder(List<T> items, Function<T,String> function,
+                                             Function<T,String> target, Function<T,String> template,
+                                             Function<T,String> options) {
+        List<T> pending = new ArrayList<>(evaluationOrder(items, function, target, template));
+        boolean linkedIdentifiers = pending.stream().anyMatch(item -> "NATIONAL_ID".equalsIgnoreCase(function.apply(item))
+                && !io.forgetdm.core.synth.IndianIdentifiers.links(options.apply(item)).isEmpty());
+        if (!linkedIdentifiers) return pending; // Preserve the existing DERIVED-only execution contract.
+        Set<String> targets = new HashSet<>();
+        for (T item : pending) targets.add(lower(target.apply(item)));
+        Map<T,Set<String>> dependencies = new HashMap<>();
+        for (T item : pending) {
+            Set<String> refs = new HashSet<>();
+            if ("NATIONAL_ID".equalsIgnoreCase(function.apply(item)))
+                io.forgetdm.core.synth.IndianIdentifiers.links(options.apply(item)).values().forEach(v -> refs.add(lower(v)));
+            if (isDerived(function.apply(item)))
+                io.forgetdm.core.expr.FieldTemplate.compile(template.apply(item)).fields().forEach(v -> refs.add(lower(v)));
+            refs.retainAll(targets);
+            dependencies.put(item, refs);
+        }
+        List<T> result = new ArrayList<>(); Set<String> done = new HashSet<>();
+        while (!pending.isEmpty()) {
+            T ready = null;
+            for (T item : pending) if (done.containsAll(dependencies.get(item))) { ready = item; break; }
+            if (ready == null) throw new IllegalArgumentException("Cyclic masking column dependencies");
+            pending.remove(ready); result.add(ready); done.add(lower(target.apply(ready)));
+        }
+        return result;
     }
 
     private static String lower(String s) { return s == null ? "" : s.toLowerCase(Locale.ROOT); }

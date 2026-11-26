@@ -6,6 +6,7 @@ import { IconAlertCircle, IconCheck, IconSearch } from '@tabler/icons-react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 
 import { apiFetch, apiPost } from '@/lib/api';
+import { ParamControl } from '@/features/masking/components';
 import { findSpec, GeneratorParamFields, paramErrors, paramFields, summarizeParams } from '@/features/synthetic/components/generator-params';
 import type { GeneratorSpec } from '@/features/synthetic/types';
 import type { CatalogEntry } from '@/features/synthetic/types';
@@ -235,7 +236,9 @@ export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2
                   <Text size="xs" c="dimmed">If this field is a foreign key, the referenced records must also exist in the destination database. A unique target column cannot repeat an original value.</Text>
                 </> : rowDerived ? <Text size="sm" c="dimmed">Configured in a Synthetic data design, where the other fields of the row exist.</Text> : typedFields ? <GeneratorParamFields fields={typedFields} param1={parameters.param1} param2={parameters.param2}
                   onChange={(patch) => setParameters((current) => ({ ...current, ...patch }))} /> : <>
-                  {supportedParameters.map((parameter) => <TextInput key={parameter.key} label={parameter.label} required={parameter.required} description={parameter.required ? 'Required' : 'Optional'} placeholder={parameter.placeholder || ''} value={parameters[parameter.key as keyof typeof parameters]} onChange={(event) => { const next = event.currentTarget.value; setParameters((current) => ({ ...current, [parameter.key]: next })); }} />)}
+                  {supportedParameters.map((parameter) => kind === 'MASK' && ['ADDRESS_IN', 'ADDRESS_US', 'NATIONAL_ID', 'FIRST_NAME', 'MIDDLE_NAME', 'LAST_NAME', 'FULL_NAME', 'PHONE'].includes(selected.name)
+                    ? <ParamControl key={parameter.key} functionName={selected.name} index={parameter.key === 'param1' ? 1 : 2} value={parameters[parameter.key as keyof typeof parameters]} columns={availableColumns} onChange={next => setParameters(current => ({ ...current, [parameter.key]: next }))} />
+                    : <TextInput key={parameter.key} label={parameter.label} required={parameter.required} description={parameter.required ? 'Required' : 'Optional'} placeholder={parameter.placeholder || ''} value={parameters[parameter.key as keyof typeof parameters]} onChange={(event) => { const next = event.currentTarget.value; setParameters((current) => ({ ...current, [parameter.key]: next })); }} />)}
                   {!supportedParameters.length ? <Text size="sm" c="dimmed">No configurable parameters are listed for this rule.</Text> : null}
                 </>}
                 {missingRequired && !rowDerived ? <Text size="xs" c="red">{typedFields ? 'Fix the settings above before applying.' : 'Complete the required parameters before applying.'}</Text> : null}

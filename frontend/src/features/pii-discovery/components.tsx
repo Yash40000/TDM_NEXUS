@@ -1084,6 +1084,18 @@ export function ColumnReviewWorkspace({
   revealSample?: (tableName: string, columnName: string) => Promise<string | null>;
 }) {
   const [editing, setEditing] = useState<{ key: string; row: DiscoveryColumnReviewRow; draft: ManualDraft; hasFinding: boolean } | null>(null);
+  const [addressCountry, setAddressCountry] = useState<string | null>(null);
+  const [addressKey, setAddressKey] = useState<string | null>(null);
+  const addressSuggestions = rows.flatMap((row, index) => {
+    if (row.contentFormat || row.pathReviewRequired) return [];
+    const match = row.columnName.toLowerCase().match(/^(?:(home|billing|shipping|mailing|residential)_)?(full_address|fulladdress|address|address_line_?1|address_?line1|line1|street_address|address_line_?2|address_?line2|line2|city|state|pin|pincode|pin_code|zip|zipcode|postal_code|country)$/);
+    if (!match) return [];
+    const name = match[2];
+    const part = /line_?2|line2/.test(name) ? 'LINE2' : /line_?1|line1|street/.test(name) ? 'LINE1'
+      : /^(pin|zip|postal)/.test(name) ? (addressCountry === 'IN' ? 'PIN' : 'ZIP')
+      : ['city', 'state', 'country'].includes(name) ? name.toUpperCase() : 'FULL';
+    return [{ row, index, part, group: match[1] || 'address' }];
+  });
   const piiOptions = piiTypes.map((type) => ({ value: type, label: type }));
 
   const openEditor = (row: DiscoveryColumnReviewRow, index: number) => {
@@ -1111,6 +1123,21 @@ export function ColumnReviewWorkspace({
       <div><Text fw={760}>Full column review</Text><Text size="sm" c="dimmed">Review every column in one table. Detailed PII and masking parameters open only when needed.</Text></div>
       <Select aria-label="Column review table" placeholder="Pick one table" data={tableOptions} value={selectedTable} onChange={onTableChange} searchable clearable w={280} />
     </div>
+    {canManage && !loading && addressSuggestions.length > 0 && <details style={{ padding: '8px 16px' }}>
+      <summary>Suggested address groups · {addressSuggestions.length} fields</summary>
+      <Stack gap="xs" mt="xs">
+        <Text size="xs" c="dimmed">Suggestions use column names only. Confirm the country and a shared address identity; customer ID is unsuitable when a customer has several addresses. Review each rule before saving. Use identical key values and group names in related tables.</Text>
+        <Group grow><Select label="Address country" data={[{ value: 'IN', label: 'India' }, { value: 'US', label: 'United States' }]} value={addressCountry} onChange={setAddressCountry} />
+          <Select label="Shared address identity" searchable clearable data={rows.map(row => row.columnName)} value={addressKey} onChange={setAddressKey} /></Group>
+        <Group gap="xs">{addressSuggestions.map(({ row, index, part, group }) => <Button key={row.columnName} size="compact-xs" variant="light"
+          disabled={!addressCountry || !addressKey || !rows.some(candidate => candidate.columnName === addressKey) || manualPending}
+          onClick={() => setEditing({ key: reviewKey(row, index), row, hasFinding: Boolean(row.classificationId), draft: {
+            piiType: row.piiType || 'ADDRESS', suggestedFunction: addressCountry === 'IN' ? 'ADDRESS_IN' : 'ADDRESS_US',
+            suggestedParam1: part, suggestedParam2: `KEY=${addressKey}${addressCountry === 'IN' ? `;GROUP=${group}` : ''}`
+          } })}>Review {row.columnName} · {part} · {group}</Button>)}</Group>
+        {addressCountry === 'US' && <Text size="xs" c="dimmed">For separate US home/billing groups, choose distinct address identity values or configure separate policy salts.</Text>}
+      </Stack>
+    </details>}
     {!selectedTable ? <div className="pii-empty-state"><ThemeIcon variant="light" color="gray" size={40}><IconDatabase size={22} /></ThemeIcon><div><Text fw={760}>Pick a table</Text><Text c="dimmed" size="sm">Choose one table to review all columns and add precise manual classifications.</Text></div></div>
       : loading ? <div className="pii-empty-state"><Loader size="sm" /><Text>Loading columns...</Text></div>
         : <div className="pii-review-list pii-column-review-list">

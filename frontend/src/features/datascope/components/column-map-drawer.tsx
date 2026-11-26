@@ -458,6 +458,7 @@ export function ColumnMapDrawer({
                               <Text size="sm" c={rule ? undefined : 'dimmed'}>
                                 {policyRuleHint(row, rule, selectedPolicyNumber)}
                               </Text>
+                              <Button component="a" href="/masking?tab=policies" target="_blank" rel="noopener noreferrer" size="compact-xs" variant="subtle">Configure address / name / Indian ID policy ↗</Button>
                               {rule && structuredRule ? (
                                 <Button
                                   mt={4}

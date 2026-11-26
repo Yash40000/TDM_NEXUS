@@ -266,7 +266,10 @@ public final class FieldTemplate {
             case "first" -> { String t = value.trim(); int sp = t.indexOf(' '); yield sp < 0 ? t : t.substring(0, sp); }
             case "last" -> { String t = value.trim(); int sp = t.lastIndexOf(' '); yield sp < 0 ? t : t.substring(sp + 1); }
             case "rest" -> { String t = value.trim(); int sp = t.indexOf(' '); yield sp < 0 ? "" : t.substring(sp + 1).trim(); }
-            case "initial" -> value.isBlank() ? value : value.trim().substring(0, 1).toUpperCase(Locale.ROOT);
+            case "initial" -> {
+                var grapheme = java.util.regex.Pattern.compile("\\X").matcher(value.strip());
+                yield grapheme.find() ? grapheme.group().toUpperCase(Locale.ROOT) : value;
+            }
             case "slug" -> value.toLowerCase(Locale.ROOT).trim().replaceAll("[^a-z0-9]+", ".").replaceAll("^\\.|\\.$", "");
             case "nospace" -> value.replaceAll("\\s+", "");
             case "mask" -> mask(value, Integer.parseInt(a.get(0)), a.size() > 1 && !a.get(1).isEmpty() ? a.get(1).charAt(0) : '*');
