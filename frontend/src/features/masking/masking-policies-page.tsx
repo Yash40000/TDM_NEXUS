@@ -15,6 +15,7 @@ import { keys } from '@/lib/keys';
 import { studioHandoffKey, useStudioHandoff } from './studio-handoff';
 import { useMaskingWorkspace } from './workspace-context';
 import type { MaskingPolicy, MaskingRule } from '@/lib/types';
+import { AddressGroupBuilder } from './address-group-builder';
 import { EmptyPanel, InlineDanger, isLookupOptionsFunction, LookupOptionsBuilder, MaskingHeader, ParamControl } from './components';
 import { useDataSources, useDiscoveryFindings, useMaskingFunctions, useMaskingLookupReferences, useMaskingScripts, useMaskingValueLists, usePolicies, usePolicyRules } from './hooks';
 import type { DiscoveryFinding, PolicyDraft, RuleDraft } from './types';
@@ -517,10 +518,14 @@ export function MaskingPoliciesPage({ embedded = false }: { embedded?: boolean }
                     </div>
                   ) : (
                     <SimpleGrid cols={{ base: 1, md: 2 }} spacing="sm" mt="sm">
-                      <ParamControl functionName={effectiveRuleFunction} index={1} value={ruleDraft.param1} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} columns={siblingColumns(rules, ruleDraft.tableName, ruleDraft.columnName)} onChange={(value) => setRuleDraft({ ...ruleDraft, param1: value })} />
-                      <ParamControl functionName={effectiveRuleFunction} index={2} value={ruleDraft.param2} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} columns={siblingColumns(rules, ruleDraft.tableName, ruleDraft.columnName)} onChange={(value) => setRuleDraft({ ...ruleDraft, param2: value })} />
+                      <ParamControl functionName={effectiveRuleFunction} index={1} value={ruleDraft.param1} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} columns={siblingColumns(rules, ruleDraft.tableName, effectiveRuleFunction === 'ADDRESS_IN' ? undefined : ruleDraft.columnName)} onChange={(value) => setRuleDraft({ ...ruleDraft, param1: value })} />
+                      <ParamControl functionName={effectiveRuleFunction} index={2} value={ruleDraft.param2} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} columns={siblingColumns(rules, ruleDraft.tableName, effectiveRuleFunction === 'ADDRESS_IN' ? undefined : ruleDraft.columnName)} onChange={(value) => setRuleDraft({ ...ruleDraft, param2: value })} />
                     </SimpleGrid>
                   )}
+                  <AddressGroupBuilder allowCustom columns={siblingColumns(rules,ruleDraft.tableName)} disabled={!canManage || !ruleDraft.tableName.trim()} saveLabel="Save group to policy" context="Choose a table above, then map its address columns. Existing policy columns are suggested; you can enter exact additional column names. Saving changes this shared policy for future runs." onApply={async group=>{
+                    await apiPost(`/api/policies/${effectivePolicyId}/address-group`,{...group,schemaName:effectiveRuleSchema.trim()||null,tableName:ruleDraft.tableName.trim()});
+                    await queryClient.invalidateQueries({queryKey:keys.policies.rules(effectivePolicyId)});
+                  }}/>
                   <Group justify="flex-end" mt="sm">
                     <Button leftSection={<IconPlus size={16} />} loading={addRule.isPending} disabled={!canManage || !selectedRuleReady} onClick={() => {
                       if (canManage) addRule.mutate();
@@ -574,7 +579,7 @@ export function MaskingPoliciesPage({ embedded = false }: { embedded?: boolean }
                                 ) : isLookupOptionsFunction(rule.function) ? (
                                   <Text size="xs" c="dimmed">Configured below</Text>
                                 ) : canManage ? (
-                                  <ParamControl functionName={rule.function} index={1} value={rule.param1 || ''} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} columns={siblingColumns(rules, rule.tableName, rule.columnName)} onChange={(value) => void patchRule(rule, { param1: value || null })} />
+                                  <ParamControl functionName={rule.function} index={1} value={rule.param1 || ''} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} columns={siblingColumns(rules, rule.tableName, rule.function === 'ADDRESS_IN' ? undefined : rule.columnName)} onChange={(value) => void patchRule(rule, { param1: value || null })} />
                                 ) : (
                                   <TextInput size="xs" label="Param 1" value={rule.param1 || ''} readOnly {...technicalInputProps} />
                                 )}
@@ -585,7 +590,7 @@ export function MaskingPoliciesPage({ embedded = false }: { embedded?: boolean }
                                 ) : isLookupOptionsFunction(rule.function) ? (
                                   <Text size="xs" c="dimmed">Optim-style source/hash/options</Text>
                                 ) : canManage ? (
-                                  <ParamControl functionName={rule.function} index={2} value={rule.param2 || ''} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} columns={siblingColumns(rules, rule.tableName, rule.columnName)} onChange={(value) => void patchRule(rule, { param2: value || null })} />
+                                  <ParamControl functionName={rule.function} index={2} value={rule.param2 || ''} scripts={scripts} valueLists={valueLists} lookupReferences={lookupReferences} columns={siblingColumns(rules, rule.tableName, rule.function === 'ADDRESS_IN' ? undefined : rule.columnName)} onChange={(value) => void patchRule(rule, { param2: value || null })} />
                                 ) : (
                                   <TextInput size="xs" label="Param 2" value={rule.param2 || ''} readOnly {...technicalInputProps} />
                                 )}

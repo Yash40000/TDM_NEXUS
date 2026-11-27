@@ -11,6 +11,7 @@ import { ParamControl } from '@/features/masking/components';
 import { useUnstructuredFunctions } from './hooks';
 import type { UnstructuredProfile, UnstructuredRule } from './types';
 import styles from './unstructured-workspace.module.css';
+import { AddressGroupBuilder } from '@/features/masking/address-group-builder';
 import { indianConsistencyDemoRules, downloadIndianConsistencyDemo } from './indian-consistency-demo';
 
 const empty = (): UnstructuredProfile => ({ name: '', description: '', rulesJson: '[]', status: 'DRAFT', versionNo: 1 });
@@ -114,6 +115,11 @@ export function ProfileEditor({ profiles, loading, editable, active, onSaved, on
       <Group justify="space-between" my="sm"><div><Text fw={700}>Detection & masking rules</Text><Text size="xs" c="dimmed">Applied in order. Open a rule to edit its pattern, scope and masking function.</Text></div>
         {editable && <Button size="xs" variant="light" leftSection={<IconPlus size={14} />} disabled={saving} onClick={() => { changeRules([...rules, newRule()]); setRuleIndex(rules.length); }}>Add rule</Button>}
       </Group>
+      {editable && <AddressGroupBuilder allowCustom columns={rules.map(rule=>rule.selector).filter((selector):selector is string=>Boolean(selector)&&/^[A-Za-z_][A-Za-z0-9_$#]*$/.test(selector!))} disabled={saving} context="For structured CSV columns or simple JSON/XML sibling field names. Enter exact selectors and original matching field names. This is not for arbitrary free text. Apply, then save the profile version." onApply={({options,columns})=>{
+        if(Object.keys(columns).some(column=>!/^[A-Za-z_][A-Za-z0-9_$#]*$/.test(column)))throw new Error('Use simple field names here; configure nested paths individually.');
+        const replacement=Object.entries(columns).map(([column,part]):UnstructuredRule=>({name:`Address ${part}: ${column}`,selector:column,function:'ADDRESS_IN',param1:part,param2:options,piiType:'FULL_ADDRESS',pattern:'^[\\s\\S]*$',enabled:true,valueGroup:0}));
+        changeRules([...rules.filter(rule=>!Object.hasOwn(columns,rule.selector||'')),...replacement]);
+      }}/>}
       {!rules.length && <Text className={styles.empty}>Open a saved profile or add your first detection rule.</Text>}
       {editable && !draft.id && !rules.length && <Button size="xs" variant="light" disabled={saving} onClick={() => {
         setDraft({ ...empty(), name: 'Scenara Indian consistency demo', description: 'Fictional two-person fixture: Hindi/Latin names, linked PAN/GSTIN and Maharashtra address. No issuance or deliverability certification.' });
@@ -143,7 +149,7 @@ export function ProfileEditor({ profiles, loading, editable, active, onSaved, on
         <Textarea label="Detection regular expression" description="Java regular expression; validated by the backend when saved." autosize minRows={2} maxRows={6} maxLength={1000} spellCheck={false} value={selectedRule.pattern} disabled={!editable || saving} onChange={e => patchRule({ pattern: e.currentTarget.value })} />
         <QueryErrorBanner title="Function catalog could not load" errors={[catalog.error]} onRetry={() => catalog.refetch()} />
         <Select label="Masking function" placeholder="Search a masking function" searchable nothingFoundMessage="No matching function" data={catalog.data?.functions || []} value={selectedRule.function} disabled={!editable || saving || !catalog.data} onChange={value => value && patchRule({ function: value, param1: '', param2: '' })} />
-        <Text size="xs" c="dimmed">CSV columns, scalar fields in the same JSON object, and unique XML sibling elements provide original identity context for KEY=column. Nested objects and repeated XML elements are not guessed. For free text, capture the identity in the same regex match, e.g. (?&lt;addressid&gt;...), and select only the address capture to mask. Text preview needs that explicit capture; it does not parse a structured file.</Text>
+        <Text size="xs" c="dimmed">CSV columns, scalar fields in the same JSON object, and unique XML sibling elements provide original address context. Choose a full-address column or ordered split columns; no ID is required. Existing KEY-based profiles remain supported. Nested objects and repeated XML elements are not guessed. For free text, capture the identity in the same regex match, e.g. (?&lt;addressid&gt;...), and select only the address capture to mask. Text preview needs that explicit capture; it does not parse a structured file.</Text>
         {['ADDRESS_IN', 'ADDRESS_US', 'NATIONAL_ID', 'FIRST_NAME', 'MIDDLE_NAME', 'LAST_NAME', 'FULL_NAME', 'PHONE'].includes(selectedRule.function) && <fieldset disabled={!editable || saving} style={{ border: 0, padding: 0 }}><Stack gap="xs">{([1, 2] as const).map(index => <ParamControl key={index} functionName={selectedRule.function} index={index} value={index === 1 ? selectedRule.param1 : selectedRule.param2} columns={[]} onChange={value => patchRule(index === 1 ? { param1: value } : { param2: value })} />)}</Stack></fieldset>}
         {selectedRule.function === 'SCRIPT' ? <>
           <Select label="Job-ready custom script" searchable clearable placeholder="Search saved scripts" nothingFoundMessage="No job-ready scripts found" data={(catalog.data?.scripts || []).map(s => ({ value: s.name, label: s.name + (s.description ? ' — ' + s.description : '') }))} value={selectedRule.param1 || null} disabled={!editable || saving} onChange={value => patchRule({ param1: value || '' })} />

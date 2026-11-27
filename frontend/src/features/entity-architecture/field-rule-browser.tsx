@@ -6,7 +6,7 @@ import { IconAlertCircle, IconCheck, IconSearch } from '@tabler/icons-react';
 import { useMutation, useQuery } from '@tanstack/react-query';
 
 import { apiFetch, apiPost } from '@/lib/api';
-import { ParamControl } from '@/features/masking/components';
+import { ParamControl, suggestIndianAddressPart, IndianAddressPreview } from '@/features/masking/components';
 import { findSpec, GeneratorParamFields, paramErrors, paramFields, summarizeParams } from '@/features/synthetic/components/generator-params';
 import type { GeneratorSpec } from '@/features/synthetic/types';
 import type { CatalogEntry } from '@/features/synthetic/types';
@@ -148,7 +148,7 @@ export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2
   function inspect(name: string) {
     preview.reset();
     setCandidate(name);
-    setParameters(name === value ? { param1: param1 || '', param2: param2 || '' } : { param1: '', param2: '' });
+    setParameters(name === value ? { param1: param1 || (name === 'ADDRESS_IN' ? suggestIndianAddressPart(column) : ''), param2: param2 || (name === 'ADDRESS_IN' ? `SOURCE=${column}` : '') } : name === 'ADDRESS_IN' ? {param1:suggestIndianAddressPart(column),param2:`SOURCE=${column}`} : { param1: '', param2: '' });
     setReference(name === value && name === 'REFERENCE_TABLE' ? parseReferenceBinding(param1) : emptyReference());
   }
 
@@ -171,7 +171,7 @@ export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2
         setCategory('All');
         setCompatibleOnly(true);
         setCandidate(value);
-        setParameters({ param1: param1 || '', param2: param2 || '' });
+        setParameters({ param1: param1 || (value === 'ADDRESS_IN' ? suggestIndianAddressPart(column) : ''), param2: param2 || (value === 'ADDRESS_IN' ? `SOURCE=${column}` : '') });
         setReference(value === 'REFERENCE_TABLE' ? parseReferenceBinding(param1) : emptyReference());
         preview.reset();
         setOpened(true);
@@ -237,7 +237,7 @@ export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2
                 </> : rowDerived ? <Text size="sm" c="dimmed">Configured in a Synthetic data design, where the other fields of the row exist.</Text> : typedFields ? <GeneratorParamFields fields={typedFields} param1={parameters.param1} param2={parameters.param2}
                   onChange={(patch) => setParameters((current) => ({ ...current, ...patch }))} /> : <>
                   {supportedParameters.map((parameter) => kind === 'MASK' && ['ADDRESS_IN', 'ADDRESS_US', 'NATIONAL_ID', 'FIRST_NAME', 'MIDDLE_NAME', 'LAST_NAME', 'FULL_NAME', 'PHONE'].includes(selected.name)
-                    ? <ParamControl key={parameter.key} functionName={selected.name} index={parameter.key === 'param1' ? 1 : 2} value={parameters[parameter.key as keyof typeof parameters]} columns={availableColumns} onChange={next => setParameters(current => ({ ...current, [parameter.key]: next }))} />
+                    ? <ParamControl key={parameter.key} functionName={selected.name} index={parameter.key === 'param1' ? 1 : 2} value={parameters[parameter.key as keyof typeof parameters]} columns={[...new Set([...availableColumns, column])]} onChange={next => setParameters(current => ({ ...current, [parameter.key]: next }))} />
                     : <TextInput key={parameter.key} label={parameter.label} required={parameter.required} description={parameter.required ? 'Required' : 'Optional'} placeholder={parameter.placeholder || ''} value={parameters[parameter.key as keyof typeof parameters]} onChange={(event) => { const next = event.currentTarget.value; setParameters((current) => ({ ...current, [parameter.key]: next })); }} />)}
                   {!supportedParameters.length ? <Text size="sm" c="dimmed">No configurable parameters are listed for this rule.</Text> : null}
                 </>}
@@ -245,7 +245,8 @@ export function FieldRuleBrowser({ kind, column, dataType, value, param1, param2
                 {unsupportedRequired.length ? <Text size="xs" c="red">This rule requires configuration not supported in this field editor: {unsupportedRequired.map((parameter) => parameter.label).join(', ')}. Configure it through its governed design instead.</Text> : null}
               </div>
               <div ref={samplesRef} className="field-rule-browser-samples">
-                <Group justify="space-between"><Text fw={700} size="sm">Test the rule</Text><Button size="xs" variant="light" disabled={selected.compatibility === 'INCOMPATIBLE' || rowDerived || referenceMode || Boolean(missingRequired)} loading={preview.isPending && previewCurrent} onClick={() => preview.mutate({ kind, name: selected.name, ...parameters, dataType, count: 3 })}>Try with sample data</Button></Group>
+                {kind === 'MASK' && selected.name === 'ADDRESS_IN' ? <IndianAddressPreview part={parameters.param1} options={parameters.param2} /> : null}
+                <Group justify="space-between"><Text fw={700} size="sm">Test the rule</Text><Button size="xs" variant="light" disabled={selected.name === 'ADDRESS_IN' || selected.compatibility === 'INCOMPATIBLE' || rowDerived || referenceMode || Boolean(missingRequired)} loading={preview.isPending && previewCurrent} onClick={() => preview.mutate({ kind, name: selected.name, ...parameters, dataType, count: 3 })}>Try with sample data</Button></Group>
                 <Text size="xs" c="dimmed">Uses fabricated values only. No source database reads, hosted AI, or saved data changes.</Text>
                 {previewCurrent && preview.isError ? <Alert color="yellow" py="xs">Preview is unavailable. Your mapping has not changed. {preview.error instanceof Error ? preview.error.message : 'Try again later.'}</Alert> : null}
                 {previewCurrent && preview.data ? <div aria-live="polite">

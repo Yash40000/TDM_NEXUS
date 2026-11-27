@@ -133,6 +133,13 @@ public class DiscoveryController {
 
     public record BulkClassificationRequest(List<Long> ids, String status) {}
 
+    public record AddressGroupRequest(String options, Map<String,String> columns) {}
+
+    @PostMapping("/classifications/{id}/address-group")
+    public List<ClassificationEntity> addressGroup(@PathVariable Long id, @RequestBody AddressGroupRequest body) {
+        return svc.configureAddressGroup(id, body.options(), body.columns());
+    }
+
     @PostMapping("/classifications/bulk")
     public Map<String, Object> bulkUpdateClassifications(@RequestBody BulkClassificationRequest body) {
         return Map.of("count", svc.bulkUpdateClassifications(body.ids(), body.status()));

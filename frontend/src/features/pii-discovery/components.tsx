@@ -2,7 +2,8 @@
 
 import { Fragment, useMemo, useState, type ReactNode } from 'react';
 import { catalogCycleLabel, coverageColumns, coverageCounts, coverageLabel } from './coverage';
-import { apiPost } from '@/lib/api';
+import { apiFetch, apiPost } from '@/lib/api';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   ActionIcon,
   Badge,
@@ -64,7 +65,7 @@ import {
   maskParamLabel,
   siblingColumns
 } from '@/features/masking/utils';
-import { AddressOptionsControl, DerivedTemplateControl, isLookupOptionsFunction, LookupOptionsBuilder } from '@/features/masking/components';
+import { AddressOptionsControl, DerivedTemplateControl, isLookupOptionsFunction, LookupOptionsBuilder, ParamControl, suggestIndianAddressPart, IndianAddressPreview, IndianAddressOptionsControl, indianAddressParts } from '@/features/masking/components';
 
 function MaskingFunctionPicker({
   functions,
@@ -654,7 +655,7 @@ export function ColumnReviewPanel({
                             }
                             else {
                               const params = defaultMaskParamsForMap(value, draft.piiType);
-                              setDraft({ suggestedFunction: value, suggestedParam1: params.param1 || '', suggestedParam2: params.param2 || '' });
+                              setDraft({ suggestedFunction: value, suggestedParam1: value === 'ADDRESS_IN' ? suggestIndianAddressPart(row.columnName) : params.param1 || '', suggestedParam2: value === 'ADDRESS_IN' ? `SOURCE=${row.columnName}` : params.param2 || '' });
                             }
                           }}
                           searchable
@@ -807,8 +808,8 @@ export function FindingsWorkspaceTable({
       row,
       piiType: row.piiType,
       fn: row.suggestedFunction || defaultFunctionForPii(row.piiType),
-      param1: row.suggestedParam1 || '',
-      param2: row.suggestedParam2 || ''
+      param1: row.suggestedParam1 || (row.suggestedFunction === 'ADDRESS_IN' ? suggestIndianAddressPart(row.columnName) : ''),
+      param2: row.suggestedParam2 || (row.suggestedFunction === 'ADDRESS_IN' ? `SOURCE=${row.columnName}` : '')
     });
   };
 
@@ -943,22 +944,23 @@ export function FindingsWorkspaceTable({
           value={editing.fn}
           onChange={(value) => {
             const params = defaultMaskParamsForMap(value, editing.piiType);
-            setEditing((current) => current ? { ...current, fn: value, param1: params.param1 || '', param2: params.param2 || '' } : current);
+            setEditing((current) => current ? { ...current, fn: value, param1: value === 'ADDRESS_IN' ? suggestIndianAddressPart(current.row.columnName) : params.param1 || '', param2: value === 'ADDRESS_IN' ? `SOURCE=${current.row.columnName}` : params.param2 || '' } : current);
           }}
         />
+        {editing.fn === 'ADDRESS_IN' && !editing.structuredSelector && <AddressGroupEditor anchor={editing.row} onSaved={()=>setEditing(null)} />}
         <ParamEditors
-          columns={siblingColumns(rows, editing.row.tableName, editing.row.columnName)}
+          columns={siblingColumns(rows, editing.row.tableName, editing.fn === 'ADDRESS_IN' ? undefined : editing.row.columnName)}
           fn={editing.fn}
           param1={editing.param1}
           param2={editing.param2}
           onParam={(n, value) => setEditing((current) => current ? { ...current, [n === 1 ? 'param1' : 'param2']: value } : current)}
         />
-        <Group justify="flex-end"><Button variant="default" onClick={() => setEditing(null)}>Discard</Button><Button loading={updating} disabled={!canManage} onClick={() => {
+        <Group justify="flex-end"><Button variant="default" onClick={() => setEditing(null)}>Discard</Button><Button loading={updating} disabled={!canManage || invalidIndianAddressKey(editing.fn, editing.param2)} onClick={() => {
           if (!canManage) return;
           onUpdate(editing.row.id, {
             ...(editing.structuredSelector ? { structuredSelector: editing.structuredSelector } : {}),
             suggestedFunction: editing.fn,
-            suggestedParam1: editing.param1 || null,
+            suggestedParam1: editing.param1 || (editing.fn === 'ADDRESS_IN' ? suggestIndianAddressPart(editing.row.columnName) : null),
             suggestedParam2: editing.param2 || null
           });
           setEditing(null);
@@ -1112,8 +1114,8 @@ export function ColumnReviewWorkspace({
       draft: manualDrafts[key] || {
         piiType,
         suggestedFunction: fn,
-        suggestedParam1: row.suggestedParam1 ?? params.param1 ?? '',
-        suggestedParam2: row.suggestedParam2 ?? params.param2 ?? ''
+        suggestedParam1: row.suggestedParam1 || (fn === 'ADDRESS_IN' ? suggestIndianAddressPart(row.columnName) : params.param1 || ''),
+        suggestedParam2: row.suggestedParam2 || (fn === 'ADDRESS_IN' ? `SOURCE=${row.columnName}` : params.param2 || '')
       }
     });
   };
@@ -1189,17 +1191,17 @@ export function ColumnReviewWorkspace({
           value={editing.draft.suggestedFunction}
           onChange={(value) => {
             const params = defaultMaskParamsForMap(value, editing.draft.piiType);
-            setEditing((current) => current ? { ...current, draft: { ...current.draft, suggestedFunction: value, suggestedParam1: params.param1 || '', suggestedParam2: params.param2 || '' } } : current);
+            setEditing((current) => current ? { ...current, draft: { ...current.draft, suggestedFunction: value, suggestedParam1: value === 'ADDRESS_IN' ? suggestIndianAddressPart(current.row.columnName) : params.param1 || '', suggestedParam2: value === 'ADDRESS_IN' ? `SOURCE=${current.row.columnName}` : params.param2 || '' } } : current);
           }}
         />
         <ParamEditors
-          columns={siblingColumns(rows, editing.row.tableName, editing.row.columnName)}
+          columns={siblingColumns(rows, editing.row.tableName, editing.draft.suggestedFunction === 'ADDRESS_IN' ? undefined : editing.row.columnName)}
           fn={editing.draft.suggestedFunction}
           param1={editing.draft.suggestedParam1}
           param2={editing.draft.suggestedParam2}
           onParam={(n, value) => setEditing((current) => current ? { ...current, draft: { ...current.draft, [n === 1 ? 'suggestedParam1' : 'suggestedParam2']: value } } : current)}
         />
-        <Group justify="flex-end"><Button variant="default" onClick={() => setEditing(null)}>Discard</Button><Button loading={manualPending} disabled={!canManage} onClick={() => {
+        <Group justify="flex-end"><Button variant="default" onClick={() => setEditing(null)}>Discard</Button><Button loading={manualPending} disabled={!canManage || invalidIndianAddressKey(editing.draft.suggestedFunction, editing.draft.suggestedParam2)} onClick={() => {
           if (!canManage) return;
           if (editing.hasFinding && editing.row.classificationId) onUpdate(editing.row.classificationId, { suggestedFunction: editing.draft.suggestedFunction, suggestedParam1: editing.draft.suggestedParam1 || null, suggestedParam2: editing.draft.suggestedParam2 || null });
           else {
@@ -1721,6 +1723,15 @@ function LiveStat({ label, value, mono }: { label: string; value: string | numbe
   );
 }
 
+function invalidIndianAddressKey(fn: string | null | undefined, options: string) {
+  if (fn !== 'ADDRESS_IN') return false;
+  const parsed = Object.fromEntries(options.split(';').map(part => part.split('=',2)).map(([key,value])=>[key.trim().toUpperCase(),value?.trim() || '']));
+  const sources = ['KEY','SOURCE','PARTS'].filter(key=>parsed[key]);
+  if (sources.length !== 1) return true;
+  const columns = sources[0] === 'PARTS' ? parsed.PARTS.split(',') : [parsed[sources[0]]];
+  return columns.some(column=>!/^[A-Za-z_][A-Za-z0-9_$#.]{0,127}$/.test(column.trim())) || new Set(columns).size !== columns.length;
+}
+
 function ParamEditors({
   fn,
   param1,
@@ -1736,6 +1747,11 @@ function ParamEditors({
   columns?: string[];
 }) {
   const [lookupOpen, setLookupOpen] = useState(false);
+  if (fn === 'ADDRESS_IN') return <Stack gap="sm" style={{ width: '100%', minWidth: 240 }}>
+    <ParamControl functionName={fn} index={1} value={param1} onChange={value => onParam(1, value)} size="sm" />
+    <ParamControl functionName={fn} index={2} value={param2} onChange={value => onParam(2, value)} columns={columns} size="sm" />
+    <IndianAddressPreview part={param1} options={param2} />
+  </Stack>;
   if (isLookupOptionsFunction(fn || '')) {
     const configured = Boolean(param1.trim() || param2.trim());
     const summary = param1.trim()
@@ -1873,4 +1889,61 @@ function dateTime(value?: string | null) {
   } catch {
     return value;
   }
+}
+
+
+function AddressGroupEditor({anchor,onSaved}:{anchor:DiscoveryFinding;onSaved:()=>void}) {
+  const client=useQueryClient();
+  const [opened,setOpened]=useState(false);
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState('');
+  const [columns,setColumns]=useState<string[]>([]);
+  const [mapping,setMapping]=useState<Record<string,string>>({});
+  const [options,setOptions]=useState('');
+  const load=async()=>{
+    setOpened(true);setBusy(true);setError('');setColumns([]);setMapping({});
+    try {
+      const query=new URLSearchParams({table:anchor.tableName,...(anchor.schemaName?{schema:anchor.schemaName}:{})});
+      const rows=await apiFetch<{columnName:string}[]>(`/api/discovery/table-columns/${anchor.dataSourceId}?${query}`);
+      const names=rows.map(row=>row.columnName);setColumns(names);
+      const suggested:Record<string,string>={};
+      for(const name of names) {
+        const part=suggestIndianAddressPart(name);
+        if(part!=='FULL' || /full.*addr|addr.*full|^address$/i.test(name)) {
+          if(!suggested[part]) suggested[part]=name;
+        }
+      }
+      setMapping(suggested);
+      setOptions(`SOURCE=${suggested.LINE1 || suggested.FULL || anchor.columnName}`);
+    } catch(e) {setError(e instanceof Error?e.message:'Could not browse table columns');}
+    finally {setBusy(false);}
+  };
+  const selected=Object.values(mapping).filter(Boolean);
+  const duplicate=new Set(selected).size!==selected.length;
+  return <>
+    <Button variant="light" onClick={load}>Address multi-column lookup…</Button>
+    <Modal opened={opened} onClose={()=>{if(!busy)setOpened(false);}} title="Address multi-column lookup" size="lg" zIndex={530}>
+      <Stack gap="sm">
+        <Text size="sm">One original value selects a complete fictional address. Map its components below; no primary key or lookup table is needed.</Text>
+        {error && <Text c="red" role="alert">{error}</Text>}
+        {!columns.length ? <Button loading={busy} onClick={load}>Browse table columns</Button> : <>
+          <IndianAddressOptionsControl value={options} onChange={setOptions} columns={columns} size="sm" />
+          <Text fw={700}>Map replacement components to {anchor.tableName}</Text>
+          <Text size="xs" c="dimmed">Suggestions are based on column names. Review each mapping. Leave a component blank to keep that column's existing rule. Selected columns' rules will be replaced.</Text>
+          {indianAddressParts.map(part=><Select key={part.value} searchable clearable label={part.label} placeholder="Do not map" data={columns} value={mapping[part.value] || null} onChange={column=>setMapping({...mapping,[part.value]:column || ''})} comboboxProps={{withinPortal:true,zIndex:560}} />)}
+          {duplicate && <Text c="red">Choose a different destination column for each component.</Text>}
+          <IndianAddressPreview part="FULL" options={options}/>
+          <Text size="xs">This saves rules only. Existing approval decisions stay unchanged; new findings require review. No source data is changed.</Text>
+          <Group justify="flex-end"><Button variant="default" disabled={busy} onClick={()=>setOpened(false)}>Cancel</Button><Button loading={busy} disabled={!selected.length || duplicate || invalidIndianAddressKey('ADDRESS_IN',options)} onClick={async()=>{
+            setBusy(true);setError('');
+            try {
+              await apiPost(`/api/discovery/classifications/${anchor.id}/address-group`,{options,columns:Object.fromEntries(Object.entries(mapping).filter(([,column])=>column).map(([part,column])=>[column,part]))});
+              await client.invalidateQueries();setOpened(false);onSaved();
+            } catch(e) {setError(e instanceof Error?e.message:'Address group could not be saved');}
+            finally {setBusy(false);}
+          }}>Save {selected.length} column rules together</Button></Group>
+        </>}
+      </Stack>
+    </Modal>
+  </>;
 }

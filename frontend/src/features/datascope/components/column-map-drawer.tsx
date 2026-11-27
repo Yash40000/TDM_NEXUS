@@ -21,6 +21,7 @@ import { notifications } from '@mantine/notifications';
 import { IconAlertTriangle, IconChevronDown, IconChevronRight } from '@tabler/icons-react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 
+import { AddressGroupBuilder } from '@/features/masking/address-group-builder';
 import { apiPost, apiPut } from '@/lib/api';
 import { useConfirm } from '@/components/confirm';
 import { keys } from '@/lib/keys';
@@ -294,6 +295,10 @@ export function ColumnMapDrawer({
                   </Badge>
                 </Group>
               </Group>
+              <AddressGroupBuilder columns={(sourceColumnsQuery.data||[]).map(column=>column.column)} disabled={!selectedPolicyNumber || !canManage || !can('policy.manage')} saveLabel="Save to selected policy" context="Select a masking policy first. Map SOURCE column names here; the column map routes their masked values to the target. Saving updates this shared policy for future runs. Columns must use Map / policy to consume these rules." onApply={async group=>{
+                await apiPost(`/api/policies/${selectedPolicyNumber}/address-group`,{...group,schemaName:sourceSchema||null,tableName:sourceTable});
+                await queryClient.invalidateQueries({queryKey:keys.policies.rules(selectedPolicyNumber)});await policyRulesQuery.refetch();setPreviewResult(null);
+              }}/>
               <SimpleGrid cols={{ base: 1, md: 4 }}>
                 <Select
                   label="Masking mode"

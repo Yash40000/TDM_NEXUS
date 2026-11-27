@@ -147,6 +147,31 @@ class DiscoveryManualMarkUndoTest {
         return out;
     }
 
+    @Test void addressGroupBrowsesRealColumnsAndCreatesSuggestedRulesWithoutWritingSource() throws Exception {
+        var anchor = row(501L,"external_ref","FULL_ADDRESS","SUGGESTED",ClassificationEntity.ORIGIN_SCAN);
+        when(classifications.findById(501L)).thenReturn(Optional.of(anchor));
+        var result = discovery.configureAddressGroup(501L,"SOURCE=external_ref",Map.of("external_ref","LINE1","email","FULL"));
+        assertEquals(2,result.size());
+        for(var rule:result) {
+            assertEquals("ADDRESS_IN",rule.getSuggestedFunction());
+            assertEquals("SOURCE=external_ref",rule.getSuggestedParam2());
+            assertEquals("SUGGESTED",rule.getStatus());
+        }
+        try(var c=connections.openPooled(sources.get(SOURCE_ID));var s=c.createStatement();var r=s.executeQuery("SELECT \"external_ref\",\"email\" FROM BANK.\"accounts\"")) {
+            assertTrue(r.next());assertEquals("EXT-0001",r.getString(1));assertEquals("jane@example.com",r.getString(2));
+        }
+    }
+
+    @Test void addressGroupRejectsUnknownMatchingOrDestinationColumnsBeforeSaving() {
+        var anchor = row(501L,"external_ref","FULL_ADDRESS","SUGGESTED",ClassificationEntity.ORIGIN_SCAN);
+        when(classifications.findById(501L)).thenReturn(Optional.of(anchor));
+        org.junit.jupiter.api.Assertions.assertThrows(io.forgetdm.common.ApiException.class,
+                ()->discovery.configureAddressGroup(501L,"SOURCE=missing",Map.of("email","FULL")));
+        org.junit.jupiter.api.Assertions.assertThrows(io.forgetdm.common.ApiException.class,
+                ()->discovery.configureAddressGroup(501L,"SOURCE=external_ref",Map.of("missing","FULL")));
+        verify(classifications,never()).save(any());
+    }
+
     private static ClassificationEntity row(long id, String column, String piiType, String status, String origin) {
         ClassificationEntity e = new ClassificationEntity();
         try {

@@ -2,6 +2,31 @@
 
 ## Configuration shared by DataScope and Entity Architecture
 
+### Address content matching without a key (ADDRESS_IN)
+
+The guided editor supports **Full-address column** (`SOURCE=full_address`) and
+**Combine split columns** (`PARTS=line1,line2,city,state,pin,country`). No primary
+key, customer ID or address ID is required. Configure every output component of
+the same address with the same source-column selection. Column names may differ
+across tables: original content, order, group, seed and secret must agree.
+
+The engine joins nonblank source components and normalizes Unicode NFKC, case,
+commas and whitespace. For example `12 Lotus Road, Pune, Maharashtra 411001`
+matches parts `12 LOTUS ROAD`, `Pune`, `Maharashtra`, `411001` in that order.
+The resulting full masked address is exactly the concatenation of its masked
+components. Original source values are used even if another column was already masked.
+
+Missing mapped columns and entirely blank addresses fail rather than using a row
+number or unrelated key. Optional blank components can be omitted from the matching
+content. Abbreviations, reordered components, omitted countries and fuzzy matches
+are not resolved automatically. Normalize those through a reviewed mapping before
+claiming they represent the same address. This is deterministic content matching,
+not a postal address parser or a guarantee that different addresses never collide.
+
+`IndianAddressSourceTest` covers same-table full/split output, different-table
+full/split input without IDs, formatting normalization and invalid configurations.
+The key-based configuration below remains supported for existing jobs.
+
 Select `ADDRESS_IN` for Indian addresses, or `ADDRESS_US` for US addresses.
 Configure all fields of one logical address with the same seed and semantic salt.
 Both workflows must use the same project masking secret for cross-workflow equality.
@@ -20,8 +45,9 @@ The two identity columns may have different names but must carry the same origin
 address identity value. Do not use customer_id alone if one customer has multiple
 addresses. Use a stable address ID or a precomputed shared composite identity.
 No fuzzy matching or extraction of identity from free-form address text is performed.
-If the full-address-only table has no shared identity column, join in that identity
-before masking; the engine cannot safely infer it from the other table.
+If the full-address-only table has no shared identity column, use the Indian
+address-content matching method above. It requires matching address content rather
+than an inferred relationship. The US key-based method still requires shared identity.
 
 India supports `GROUP=home` / `GROUP=billing` in options. Use the same group on all
 columns representing the same address, including across tables. US groups can use
@@ -83,3 +109,16 @@ mvn '-Dtest=AddressGroupSampleTableTest,MaskingDerivedFieldsTest,MaskingCrossTab
 These are isolated adapter/engine tests, not proof of a live DataScope or coordinated
 architecture job. They do not create tables in a registered client database or in
 the application UI. A live demo requires choosing a non-production demo connection.
+
+## Guided address multi-column lookup
+
+The ADDRESS_IN editor can match on one original column such as ADDRESS_LINE1. All mapped outputs use the same normalized matching value, group, language, state restriction, and run seed. Equal line 1 values intentionally select the same address even if their source cities differ. Select combined columns when city must distinguish them. No primary key or user-maintained lookup table is required; this is deterministic catalogue substitution, not IBM Optim's HASH_LOOKUP implementation.
+
+Entry points:
+- PII Discovery: Configure ADDRESS_IN → Address multi-column lookup. Browse actual table metadata; review seven output mappings; save the group in one transaction. Existing approval decisions remain unchanged. New findings are SUGGESTED.
+- Entity Architecture: Field intelligence → Address multi-column lookup. Applies the group to the editable current-table draft. Save field intelligence afterward. Linked key fields are excluded.
+- DataScope: Column map → select a masking policy → Address multi-column lookup. Uses source column names. Saving modifies the shared policy; columns must use Map / policy to consume it.
+- Masking policies: Add-rule area → enter table/schema → Address multi-column lookup. Existing rule columns are suggestions; exact additional column names can be entered. Normal execution metadata validation still applies.
+- File & Text Masking: Profile editor → Address multi-column lookup. Adds/replaces simple structured field-selector rules in the draft. Save the profile version afterward. Arbitrary free text and nested paths require individual rules.
+
+Destination suggestions are editable and optional. Duplicate destinations are refused. Blank destinations leave existing rules untouched. Preview shows full address, line 1, line 2, city, state, PIN and country together using fictional inputs. Preview does not apply masking, approve findings or change application data. This group wizard currently covers Indian addresses; it does not add a name-group or US-address-group implementation.

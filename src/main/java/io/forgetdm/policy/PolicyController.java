@@ -136,6 +136,48 @@ public class PolicyController {
         return policy;
     }
 
+    public record AddressGroupRequest(String schemaName, String tableName, String options, Map<String,String> columns) {}
+
+    @PostMapping("/{id}/address-group")
+    @Transactional
+    public List<MaskingRuleEntity> addressGroup(@PathVariable Long id, @RequestBody AddressGroupRequest body) {
+        requireVisiblePolicy(id);
+        if (body.tableName() == null || !body.tableName().matches("[A-Za-z_][A-Za-z0-9_$#]{0,127}")
+                || body.columns() == null || body.columns().isEmpty() || body.columns().size() > 32)
+            throw ApiException.bad("Choose a table and 1–32 address output columns");
+        if (body.options() == null || body.options().isBlank()) throw ApiException.bad("Choose an address matching column");
+        var sample = new MaskContext(1);
+        for (String token : body.options().split(";")) {
+            String[] pair=token.split("=",2);
+            if(pair.length==2 && Set.of("SOURCE","KEY","PARTS").contains(pair[0].trim().toUpperCase(Locale.ROOT)))
+                for(String column:pair[1].split(",")) sample.row.put(column.trim().toLowerCase(Locale.ROOT),"Fictional address");
+        }
+        try { engine.mask(MaskFunction.ADDRESS_IN,"addr.in","fictional","FULL",body.options(),sample); }
+        catch(IllegalArgumentException ex) { throw ApiException.bad(ex.getMessage()); }
+        var existing = rules.findByPolicyId(id);
+        var saved = new java.util.ArrayList<MaskingRuleEntity>();
+        var seen = new java.util.HashSet<String>();
+        for (var output : body.columns().entrySet()) {
+            if (output.getKey() == null || !output.getKey().matches("[A-Za-z_][A-Za-z0-9_$#]{0,127}")
+                    || !seen.add(output.getKey().toLowerCase(Locale.ROOT)) || output.getValue() == null
+                    || !Set.of("FULL","LINE1","LINE2","CITY","STATE","PIN","COUNTRY").contains(output.getValue()))
+                throw ApiException.bad("Choose valid, distinct output columns and address components");
+            validateRuleConfig(MaskFunction.ADDRESS_IN,output.getValue(),body.options());
+            var matches = existing.stream().filter(rule -> java.util.Objects.equals(emptyToNull(rule.getSchemaName()),emptyToNull(body.schemaName()))
+                    && rule.getTableName().equalsIgnoreCase(body.tableName()) && rule.getColumnName().equalsIgnoreCase(output.getKey())).toList();
+            if (matches.size()>1) throw ApiException.bad("Remove duplicate policy rules for " + output.getKey() + " first");
+            if (!matches.isEmpty()) {
+                if (matches.get(0).getStructuredConfig()!=null) throw ApiException.bad("Cannot replace a structured-container rule with an address component");
+                saved.add(updateRule(matches.get(0).getId(),Map.of("function","ADDRESS_IN","param1",output.getValue(),"param2",body.options(),"semanticSalt","addr.in")));
+            } else {
+                var rule = new MaskingRuleEntity(); rule.setSchemaName(body.schemaName());rule.setTableName(body.tableName());rule.setColumnName(output.getKey());
+                rule.setFunction("ADDRESS_IN");rule.setParam1(output.getValue());rule.setParam2(body.options());rule.setSemanticSalt("addr.in");
+                saved.add(addRule(id,rule));
+            }
+        }
+        return saved;
+    }
+
     @PostMapping("/{id}/rules") public MaskingRuleEntity addRule(@PathVariable Long id, @RequestBody MaskingRuleEntity r) {
         MaskingPolicyEntity policy = requireVisiblePolicy(id);
         MaskFunction fn = parseFunction(r.getFunction());
@@ -259,6 +301,12 @@ public class PolicyController {
         validateLookupConfiguration(fn, param1, param2);
         try {
             MaskContext context = new MaskContext(1);
+            if (fn == MaskFunction.ADDRESS_IN || fn == MaskFunction.ADDRESS_US) {
+                // Explicit fictional context supplied by the preview form; never query a source row.
+                body.forEach((key, sample) -> {
+                    if (key.startsWith("field.")) context.row.put(key.substring(6).toLowerCase(java.util.Locale.ROOT), sample);
+                });
+            }
             if (fn == MaskFunction.DERIVED) {
                 // A single-value preview has no row: show each referenced field as a sample value
                 // ("field.<name>" in the body) or as a [name] placeholder, so the shape is visible.

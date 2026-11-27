@@ -75,6 +75,11 @@ export function ParamControl({
   size?: 'xs' | 'sm';
 }) {
   const label = maskParamLabel(functionName, index);
+  if (functionName === 'ADDRESS_IN' && index === 1) {
+    return <Select size={size} label="Address component" placeholder="Choose the part stored in this column" searchable allowDeselect={false}
+      data={indianAddressParts} value={value || 'FULL'} onChange={part => onChange(part || 'FULL')}
+      description="Full address combines line 1, line 2, locality, state, PIN and country." />;
+  }
   if (['FIRST_NAME', 'MIDDLE_NAME', 'LAST_NAME', 'FULL_NAME'].includes(functionName) && index === 2) {
     const parts = value.split(';');
     const mode = parts[0] || '';
@@ -814,7 +819,53 @@ export function DerivedTemplateControl({ label, value, onChange, columns, size =
  * ADDRESS_US / CITY_STATE_ZIP options: keep the source state, and a key column so that every address
  * column keyed on it (street, city, state, ZIP, full address, in any table) gets the same fake address.
  */
-function IndianAddressOptionsControl({ value, onChange, columns, size }: {
+export const indianAddressParts = [
+  { value: 'FULL', label: 'Full address' }, { value: 'LINE1', label: 'Address line 1' },
+  { value: 'LINE2', label: 'Address line 2' }, { value: 'CITY', label: 'City / postal locality' },
+  { value: 'STATE', label: 'State' }, { value: 'PIN', label: 'PIN code' }, { value: 'COUNTRY', label: 'Country' }
+];
+
+export function IndianAddressPreview({part, options}: {part:string; options:string}) {
+  const [samples,setSamples] = useState<Record<string,string>>({});
+  const [result,setResult] = useState<{config:string; rows?:{label:string; value:string}[]; error?:string} | null>(null);
+  const [pending,setPending] = useState(false);
+  const parsed: Record<string,string> = Object.fromEntries(options.split(';').map(token=>token.split('=',2)).map(([key,value])=>[key.trim().toUpperCase(),value?.trim() || '']));
+  const columns = [...new Set((parsed.PARTS ? parsed.PARTS.split(',') : [parsed.SOURCE || parsed.KEY || '']).map(column=>column.trim()).filter(Boolean))];
+  const config = JSON.stringify([part,options,samples]);
+  return <details><summary>Preview the complete replacement address</summary><Stack gap="xs" mt="xs">
+    <Text size="xs" c="dimmed">Only these fictional samples are sent to the backend. No database rows are read or changed.</Text>
+    {columns.map(column=><TextInput key={column} size="sm" label={`Fictional value · ${column}`} value={samples[column] || ''} onChange={event=>setSamples({...samples,[column]:event.currentTarget.value})} />)}
+    <Button size="xs" variant="light" loading={pending} disabled={!columns.length || !columns.some(column=>samples[column]?.trim())} onClick={async()=>{
+      setPending(true); setResult(null);
+      try {
+        const rows=[];
+        for (const component of indianAddressParts) {
+          const response=await apiPost<{masked?:string}>('/api/policies/preview',{function:'ADDRESS_IN',param1:component.value,param2:options,value:'Fictional address',seed:'address-preview',...Object.fromEntries(columns.map(column=>[`field.${column}`,samples[column] || '']))});
+          rows.push({label:component.label,value:response.masked || ''});
+        }
+        setResult({config,rows});
+      } catch(error) { setResult({config,error:error instanceof Error ? error.message : 'Preview failed'}); }
+      finally { setPending(false); }
+    }}>Preview all address components</Button>
+    {result?.config === config && (result.error ? <Text size="sm" c="red">{result.error}</Text> : <Stack gap={4}>
+      {result.rows?.map(row=><div key={row.label}><Text size="xs" fw={600}>{row.label}</Text><Text size="sm">{row.value}</Text></div>)}
+      <Text size="xs" c="dimmed">Preview only. Save the reviewed mappings before running masking. Actual runs use their configured seed.</Text>
+    </Stack>)}
+  </Stack></details>;
+}
+
+export function suggestIndianAddressPart(column = '') {
+  const name = column.replace(/[^a-z0-9]/gi, '').toLowerCase();
+  if (/line2|address2|addr2/.test(name)) return 'LINE2';
+  if (/line1|address1|addr1|street/.test(name)) return 'LINE1';
+  if (/pincode|postalcode|zipcode/.test(name) || name === 'pin' || name === 'zip') return 'PIN';
+  if (/country/.test(name)) return 'COUNTRY';
+  if (/state/.test(name)) return 'STATE';
+  if (/city|locality|town/.test(name)) return 'CITY';
+  return 'FULL';
+}
+
+export function IndianAddressOptionsControl({ value, onChange, columns, size }: {
   value: string; onChange: (value: string) => void; columns: string[]; size: 'xs' | 'sm';
 }) {
   const options = Object.fromEntries(value.split(';').map(t => t.split('=')).filter(p => p.length === 2).map(([k, v]) => [k.trim().toUpperCase(), v.trim()]));
@@ -822,14 +873,51 @@ function IndianAddressOptionsControl({ value, onChange, columns, size }: {
     const updated = { ...options, [key]: next };
     onChange(Object.entries(updated).filter(([, v]) => v.trim()).map(([k, v]) => `${k}=${v}`).join(';'));
   };
-  return <Stack gap={4}>
-    <Autocomplete size={size} label="Shared address identity column" required data={columns} value={options.KEY || ''} onChange={v => change('KEY', v)} placeholder="address_id" />
-    <TextInput size={size} label="Address group" value={options.GROUP || ''} onChange={e => change('GROUP', e.currentTarget.value)} placeholder="home (same in both tables)" />
+  const mode = options.SOURCE ? 'SOURCE' : options.PARTS !== undefined ? 'PARTS' : options.KEY ? 'KEY' : 'SOURCE';
+  const [method, setMethod] = useState(mode);
+  const activeMethod = options.KEY ? 'KEY' : options.SOURCE ? 'SOURCE' : options.PARTS ? 'PARTS' : method;
+  const columnInput = (label: string, selected: string, update: (next: string) => void) => <Autocomplete size={size}
+    label={label} data={[...new Set(columns)]} value={selected} onChange={update} placeholder="Search or enter the exact column name"
+    comboboxProps={{ withinPortal: true, zIndex: 500 }} />;
+  return <Stack gap="xs">
+    <Select size={size} label="Match the original address using" value={activeMethod} allowDeselect={false}
+      comboboxProps={{ withinPortal: true, zIndex: 500 }}
+      data={[{value:'SOURCE',label:'One address column · no ID needed'}, {value:'PARTS',label:'Combine split columns · no ID needed'}, {value:'KEY',label:'Existing shared identifier'}]}
+      onChange={next => { const selected = next || 'SOURCE'; setMethod(selected); const rest = Object.entries(options).filter(([key]) => !['KEY','SOURCE','PARTS'].includes(key)); onChange(rest.map(([key,val]) => `${key}=${val}`).join(';')); }} />
+    {activeMethod === 'KEY' && <>
+      {columnInput('Shared address identifier (not necessarily a primary key)', options.KEY || '', v => change('KEY',v))}
+      <Text size="xs" c="dimmed">Use the same address identity values across tables. Customer ID works only when each customer has one address.</Text>
+    </>}
+    {activeMethod === 'SOURCE' && <>
+      {columnInput('Matching column (for example ADDRESS_LINE1)', options.SOURCE || '', v => change('SOURCE',v))}
+      <Text size="xs" c="dimmed">Use address line 1 or a full-address column. Equal original values get the same complete replacement address.</Text>
+    </>}
+    <details><summary>How matching works</summary><Stack gap="xs" mt="xs">
+    {activeMethod === 'SOURCE' && <Text size="xs">Example: every original “12 Lotus Road” gets the same replacement line 1, line 2, city, state and PIN. Matching on line 1 alone also groups identical streets in different cities. Choose combined columns if city should distinguish them.</Text>}
+    <Text size="xs" c="dimmed">Available columns come from the current review. You can enter an exact column name if it is not listed. Across tables, use identical address content and component order. Case, commas and spaces are normalized; abbreviations, missing parts and different ordering are not automatically matched.</Text>
+    </Stack></details>
+    {activeMethod === 'PARTS' && <AddressSourceParts value={options.PARTS || ''} columns={columns} size={size} onChange={v => change('PARTS',v)} />}
+    <details><summary>Advanced: consistency group, state and language</summary><Stack gap="xs" mt="xs">
+    <TextInput size={size} label="Consistency group (optional)" value={options.GROUP || ''} onChange={e => change('GROUP', e.currentTarget.value)} placeholder="Default group — or enter home / work" />
     <TextInput size={size} label="Restrict to state (optional full name)" value={options.STATE || ''} onChange={e => change('STATE', e.currentTarget.value)} placeholder="Karnataka" />
     <Select size={size} label="Address language / catalogue" value={options.SCRIPT || 'LATIN'} onChange={script => change('SCRIPT', script || 'LATIN')}
       data={[{ value: 'LATIN', label: 'Latin · broad postal catalogue' }, { value: 'HI', label: 'Hindi · paired demo geography' }, { value: 'LATIN_PAIRED', label: 'Latin companion · paired demo geography' }]} />
     {options.SCRIPT && options.SCRIPT !== 'LATIN' && <Text size="xs" c="dimmed">Paired geography currently covers New Delhi GPO, Lucknow GPO and Jaipur GPO. Use HI and LATIN_PAIRED with the same key, group and seed. Premises are fictional; no all-India Hindi coverage or delivery certification is claimed.</Text>}
-    <Text size="xs" c="dimmed">Same identity value, group, salt and seed give the same full/split address across tables. Missing identity stops the run. Empty components are filled. CITY is postal locality; premises are fictional.</Text>
+    </Stack></details>
+    <Text size="xs" c="dimmed">Use the same matching settings and seed across tables. Missing or entirely blank matching values stop the run.</Text>
+  </Stack>;
+}
+
+function AddressSourceParts({value, onChange, columns, size}: {value:string; onChange:(value:string)=>void; columns:string[]; size:'xs'|'sm'}) {
+  const parts = value ? value.split(',') : [''];
+  return <Stack gap={4}>
+    <Text size="xs">Add source columns in the order they appear in the full address, for example line 1 → line 2 → city → state → PIN → country. Omit a part only if it is also absent in the full address.</Text>
+    {parts.map((part,index) => <Group key={index} wrap="nowrap" align="end">
+      <Autocomplete style={{flex:1}} size={size} label={`Source part ${index+1}`} value={part} data={[...new Set(columns)]}
+        comboboxProps={{withinPortal:true,zIndex:500}} onChange={next => onChange(parts.map((old,i)=>i===index?next:old).join(','))} />
+      <ActionIcon aria-label={`Remove source part ${index+1}`} onClick={()=>onChange(parts.filter((_,i)=>i!==index).join(','))}><IconTrash size={14}/></ActionIcon>
+    </Group>)}
+    <Button size="compact-xs" variant="light" onClick={()=>onChange(parts.join(',')+',')}>Add source column</Button>
   </Stack>;
 }
 

@@ -364,6 +364,7 @@ export function functionSummary(fn: string) {
   if (fn.includes('NAME')) return 'Deterministic semantic substitution with reusable salts.';
   if (fn === 'EMAIL') return 'Safe email output with domain and local-part modes.';
   if (fn === 'SSN' || fn === 'CREDIT_CARD') return 'Valid-looking protected identifier with format controls.';
+  if (fn === 'ADDRESS_IN') return 'Choose one original address column to keep full and split addresses consistent. No primary key is required.';
   if (fn.includes('ADDRESS') || fn.includes('CITY')) return 'Geographic substitution with state/part controls; a key column keeps street, city, state, ZIP and full address on one fake address.';
   if (fn.includes('DATE') || fn.includes('AGE')) return 'Date-safe masking with shift or age-band behavior.';
   if (fn.includes('HASH')) return 'Deterministic tokenization / lookup style masking.';
@@ -373,6 +374,7 @@ export function functionSummary(fn: string) {
 export function functionCategory(fn: string) {
   if (['BANK_ACCOUNT', 'IBAN', 'SWIFT_BIC', 'SWIFT_MT', 'ABA_ROUTING', 'CREDIT_CARD', 'NUMERIC_NOISE', 'MIN_MAX'].includes(fn)) return 'Financial';
   if (['FIRST_NAME', 'LAST_NAME', 'FULL_NAME', 'EMAIL', 'PHONE', 'SSN', 'NATIONAL_ID', 'COMPANY'].includes(fn)) return 'Identity';
+  if (fn === 'ADDRESS_IN') return 'Choose one original address column to keep full and split addresses consistent. No primary key is required.';
   if (fn.includes('ADDRESS') || fn.includes('CITY')) return 'Location';
   if (fn.includes('DATE') || fn === 'AGE') return 'Date';
   if (['IP_ADDRESS', 'MAC_ADDRESS', 'UUID'].includes(fn)) return 'Network';

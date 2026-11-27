@@ -45,6 +45,7 @@ import { apiPatch, apiPost } from '@/lib/api';
 import { keys } from '@/lib/keys';
 import type { DataColumn, MaskPreview } from '@/lib/types';
 import { ArchitectureSearchChoice } from './architecture-search-choice';
+import { AddressGroupBuilder } from '@/features/masking/address-group-builder';
 import { FieldRuleBrowser, type FieldRuleCatalogItem } from './field-rule-browser';
 import type { ArchitectureFieldRule, CrossDatabaseLink, LoadedApplication } from './types';
 
@@ -662,6 +663,19 @@ export function FieldIntelligenceWorkspace({
           </div> : null}
         </section> : null}
 
+        {!readOnly && selectedApplication && effectiveTable && <Group px="md" py="xs">
+          <AddressGroupBuilder columns={fieldViews.filter(field=>!field.rule.dependencyGroup).map(field=>field.column)} disabled={columnQuery.isPending || Boolean(columnQuery.error)} context={`Configure address outputs for ${effectiveTable}. Relationship keys are excluded. Save field intelligence after applying.`} onApply={({options,columns})=>{
+            if(!selectedApplication || readOnly) return;
+            const targets=fieldViews.filter(field=>Object.hasOwn(columns,field.column));
+            if(targets.some(field=>field.rule.dependencyGroup)) throw new Error('Relationship keys cannot be changed by this address group.');
+            setBulkPreview(null);setBulkPreviewApplied(false);
+            setDraftRules(current=>targets.reduce((next,field)=>upsertRule(next,{
+              ...field.rule, id:ruleId(selectedApplication.id,effectiveTable,field.column), sliceId:selectedApplication.id, table:effectiveTable, column:field.column,
+              executionAction:'MASK', maskFunction:'ADDRESS_IN', maskParam1:columns[field.column], maskParam2:options,
+              generator:null,generatorParam1:null,generatorParam2:null,recommendationSource:'MANUAL',updatedAt:new Date().toISOString()
+            }),current));
+          }}/>
+        </Group>}
         <section className="entity-field-workspace-content">
           {columnQuery.isPending || reviewQuery.isPending ? (
             <div className="entity-field-workspace-state"><Loader size="sm" /><Text size="sm">Loading field metadata...</Text></div>
@@ -779,6 +793,7 @@ export function FieldIntelligenceWorkspace({
                           />
                           {['MASK', 'LOOKUP'].includes(field.rule.executionAction || '') ? <FieldRuleBrowser
                             kind="MASK"
+                            availableColumns={fieldViews.map(candidate=>candidate.column)}
                             column={field.column}
                             dataType={field.dataType}
                             fallbackItems={maskCatalog}

@@ -1138,6 +1138,52 @@ public class DiscoveryService {
         return sampleColumn(c, SqlDialect.fromConnection(c), schema, table, column, rows, null).values();
     }
 
+    /** Saves all reviewed scalar address outputs together; never changes source data or approves findings. */
+    @Transactional
+    public List<ClassificationEntity> configureAddressGroup(Long anchorId, String options, Map<String,String> outputs) {
+        ClassificationEntity anchor = classifications.findById(anchorId)
+                .orElseThrow(() -> ApiException.notFound("Classification not found"));
+        dataSources.get(anchor.getDataSourceId());
+        if (outputs == null || outputs.isEmpty() || outputs.size() > 32)
+            throw ApiException.bad("Map between 1 and 32 address output columns");
+        if (anchor.getObjectType() != null && !"TABLE".equals(anchor.getObjectType())) throw ApiException.bad("Address groups require a base table");
+        List<Map<String,Object>> metadata = tableColumns(anchor.getDataSourceId(), anchor.getSchemaName(), anchor.getTableName());
+        Map<String,String> actual = new HashMap<>();
+        io.forgetdm.core.mask.MaskContext sample = new io.forgetdm.core.mask.MaskContext(1);
+        for (Map<String,Object> column : metadata) {
+            String name = String.valueOf(column.get("columnName"));
+            actual.put(name.toLowerCase(Locale.ROOT), name);
+            sample.row.put(name.toLowerCase(Locale.ROOT), "Fictional address");
+        }
+        Set<String> seen = new HashSet<>();
+        var engine = new io.forgetdm.core.mask.MaskingEngine("address-group-validation");
+        for (var output : outputs.entrySet()) {
+            if (output.getKey() == null || !actual.containsKey(output.getKey().toLowerCase(Locale.ROOT))
+                    || !seen.add(output.getKey().toLowerCase(Locale.ROOT))) throw ApiException.bad("Unknown or repeated output column");
+            if (output.getValue() == null || !Set.of("FULL","LINE1","LINE2","CITY","STATE","PIN","COUNTRY").contains(output.getValue()))
+                throw ApiException.bad("Choose a supported address component for each output");
+            try { engine.mask(io.forgetdm.core.mask.MaskFunction.ADDRESS_IN,"addr.in","fictional",output.getValue(),options,sample); }
+            catch (IllegalArgumentException ex) { throw ApiException.bad(ex.getMessage()); }
+        }
+        List<ClassificationEntity> saved = new ArrayList<>();
+        for (var output : outputs.entrySet()) {
+            String column = actual.get(output.getKey().toLowerCase(Locale.ROOT));
+            var existing = classifications.findByDataSourceIdAndSchemaNameAndTableNameAndColumnName(
+                    anchor.getDataSourceId(), anchor.getSchemaName(), anchor.getTableName(), column);
+            if (existing.isPresent()) {
+                if (existing.get().getContentFormat() != null) throw ApiException.bad("Map scalar address columns, not structured containers");
+                saved.add(updateClassification(existing.get().getId(),null,"ADDRESS_IN",output.getValue(),options));
+            } else {
+                Map<String,String> body = new HashMap<>();
+                body.put("schemaName",anchor.getSchemaName()); body.put("tableName",anchor.getTableName()); body.put("columnName",column);
+                body.put("piiType","FULL_ADDRESS"); body.put("status","SUGGESTED"); body.put("suggestedFunction","ADDRESS_IN");
+                body.put("suggestedParam1",output.getValue()); body.put("suggestedParam2",options);
+                saved.add(markManual(anchor.getDataSourceId(),body));
+            }
+        }
+        return saved;
+    }
+
     @Transactional
     public ClassificationEntity setStatus(Long id, String status) {
         return updateClassification(id, status, null, null, null);
