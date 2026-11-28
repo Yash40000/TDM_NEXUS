@@ -19,6 +19,9 @@ export type DiscoveryFinding = {
   objectType?: string | null;
   /** Why the scanner flagged the column. */
   evidence?: string | null;
+  reviewNote?: string | null;
+  reviewedBy?: string | null;
+  reviewedAt?: string | null;
   contentFormat?: string | null;
   logicalPaths?: string | null;
   structuredReview?: string | null;

@@ -7,6 +7,10 @@ import java.time.Instant;
 @Table(name = "classifications")
 public class ClassificationEntity {
     @Id @GeneratedValue(strategy = GenerationType.IDENTITY) private Long id;
+    @Version @Column(name = "review_version", nullable = false) private long reviewVersion;
+    @Column(name = "review_note", length = 2000) private String reviewNote;
+    @Column(name = "reviewed_by", length = 255) private String reviewedBy;
+    @Column(name = "reviewed_at") private Instant reviewedAt;
     @Column(name = "data_source_id", nullable = false) private Long dataSourceId;
     @Column(name = "schema_name") private String schemaName;
     @Column(name = "table_name", nullable = false) private String tableName;
@@ -35,6 +39,13 @@ public class ClassificationEntity {
     @Column(name = "evidence", length = 2000) private String evidence;
 
     public Long getId() { return id; }
+    public long getReviewVersion() { return reviewVersion; }
+    public String getReviewNote() { return reviewNote; }
+    public void setReviewNote(String v) { reviewNote = v; }
+    public String getReviewedBy() { return reviewedBy; }
+    public void setReviewedBy(String v) { reviewedBy = v; }
+    public Instant getReviewedAt() { return reviewedAt; }
+    public void setReviewedAt(Instant v) { reviewedAt = v; }
     public Long getDataSourceId() { return dataSourceId; }
     public void setDataSourceId(Long v) { dataSourceId = v; }
     public String getSchemaName() { return schemaName; }

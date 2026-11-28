@@ -35,6 +35,7 @@ import {
   IconTransferIn
 } from '@tabler/icons-react';
 
+import { MaskedSyncPanel } from './masked-sync-panel';
 import { usePermissions } from '@/lib/use-permissions';
 import type { DataSource } from '@/lib/types';
 import {
@@ -176,6 +177,7 @@ export function CdcPage() {
         </Paper>
       ) : (
         <Stack gap="md">
+          <MaskedSyncPanel key={selectedId} sourceId={selectedId} sources={allSourcesQuery.data || []} canManage={canManage && perms.can('policy.read')} active={Boolean(status?.active)} />
           {isDb2 && (
             <Paper withBorder p="md" radius="md">
               <Group justify="space-between" align="flex-end" wrap="wrap">

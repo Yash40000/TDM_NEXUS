@@ -1,0 +1,414 @@
+{
+  "EMAIL": [
+    "alice@example.test",
+    "bob@example.test",
+    "carol@example.test"
+  ],
+  "SSN": [
+    "123-45-6789",
+    "234-56-7891",
+    "345-67-8902"
+  ],
+  "CREDIT_CARD": [
+    "4111111111111111",
+    "5555555555554444",
+    "378282246310005"
+  ],
+  "FIRST_NAME": [
+    "James",
+    "Priya",
+    "Maria",
+    "Ahmed",
+    "Olivia",
+    "Rahul"
+  ],
+  "MIDDLE_NAME": [
+    "James",
+    "Priya",
+    "Maria",
+    "Ahmed",
+    "Olivia",
+    "Rahul"
+  ],
+  "LAST_NAME": [
+    "Sharma",
+    "Garcia",
+    "Nguyen",
+    "Muller",
+    "Kowalczyk",
+    "Okafor"
+  ],
+  "FULL_NAME": [
+    "James Smith",
+    "Priya Sharma",
+    "Maria Garcia",
+    "Ahmed Khan",
+    "Olivia Brown",
+    "Rahul Patel"
+  ],
+  "DOB": [
+    "1980-02-11",
+    "1975-07-30",
+    "1990-12-01"
+  ],
+  "PHONE": [
+    "+91 90000 00001",
+    "+91 90000 00002",
+    "+91 90000 00003"
+  ],
+  "FULL_ADDRESS": [
+    "12 Baker Street, London, NW1 6XE",
+    "4500 Oak Ave, Cincinnati, OH 45202",
+    "77 MG Road, Bengaluru, 560001"
+  ],
+  "ADDRESS": [
+    "12 Baker Street",
+    "4500 Oak Ave Apt 3",
+    "77 MG Road"
+  ],
+  "CITY": [
+    "Mumbai",
+    "Delhi",
+    "Bengaluru"
+  ],
+  "ZIP": [
+    "45202-1234",
+    "10001-1234",
+    "90210-1234"
+  ],
+  "STATE": [
+    "Maharashtra",
+    "Karnataka",
+    "Gujarat"
+  ],
+  "COMPANY": [
+    "Example Test Labs",
+    "Fictional Widget Company",
+    "Demo Manufacturing Ltd"
+  ],
+  "IBAN": [
+    "GB82WEST12345698765432",
+    "DE89370400440532013000",
+    "FR1420041010050500013M02606"
+  ],
+  "SWIFT_BIC": [
+    "DEUTDEFF",
+    "NWBKGB2L",
+    "CHASUS33"
+  ],
+  "BANK_ACCOUNT": [
+    "100000000001",
+    "100000000002",
+    "100000000003"
+  ],
+  "ROUTING": [
+    "021000021",
+    "011000015",
+    "091000019"
+  ],
+  "IN_IFSC": [
+    "SBIN0001234",
+    "HDFC0001234",
+    "ICIC0001234"
+  ],
+  "TAX_ID": [
+    "12-3456789",
+    "23-4567890",
+    "34-5678901"
+  ],
+  "IN_GSTIN": [
+    "27AAPFU0939F1ZV",
+    "27AAPFU0939F1ZV",
+    "27AAPFU0939F1ZV"
+  ],
+  "IN_UPI": [
+    "demo.one@upi",
+    "demo.two@upi",
+    "demo.three@upi"
+  ],
+  "IN_MICR": [
+    "400002001",
+    "560002002",
+    "110002003"
+  ],
+  "IN_VID": [
+    "1234567890123456",
+    "2345678901234567",
+    "3456789012345678"
+  ],
+  "IN_PASSPORT": [
+    "A1234567",
+    "B2345678",
+    "C3456789"
+  ],
+  "IN_VOTER_ID": [
+    "ABC1234567",
+    "DEF2345678",
+    "GHI3456789"
+  ],
+  "IN_DRIVING_LICENCE": [
+    "MH1420110012345",
+    "KA0520120023456",
+    "DL0120130034567"
+  ],
+  "IN_PAN": [
+    "ABCPK1234Z",
+    "DEFPL2345X",
+    "GHIPM3456Y"
+  ],
+  "UK_NINO": [
+    "AB123456C",
+    "CE123456A",
+    "JG103759A"
+  ],
+  "CA_SIN": [
+    "046454286",
+    "130692544",
+    "046454286"
+  ],
+  "IP_ADDRESS": [
+    "192.0.2.1",
+    "198.51.100.2",
+    "203.0.113.3"
+  ],
+  "PASSPORT": [
+    "A1234567",
+    "B2345678",
+    "C3456789"
+  ],
+  "DRIVER_LICENSE": [
+    "D12345678",
+    "D23456789",
+    "D34567890"
+  ],
+  "USERNAME": [
+    "demo_alice",
+    "demo_bob",
+    "demo_carol"
+  ],
+  "PASSWORD": [
+    "FakeSecret!123",
+    "FakeSecret!456",
+    "FakeSecret!789"
+  ],
+  "MAC_ADDRESS": [
+    "02:00:00:00:00:01",
+    "02:00:00:00:00:02",
+    "02:00:00:00:00:03"
+  ],
+  "GENDER": [
+    "Female",
+    "Male",
+    "Other"
+  ],
+  "MEDICAL_RECORD_NUMBER": [
+    "MRN-00001",
+    "MRN-00002",
+    "MRN-00003"
+  ],
+  "HEALTH_PLAN_ID": [
+    "PLAN-00001",
+    "PLAN-00002",
+    "PLAN-00003"
+  ],
+  "DIAGNOSIS_CODE": [
+    "E11.9",
+    "I10",
+    "J45.909"
+  ],
+  "PRESCRIPTION_ID": [
+    "RX-00001",
+    "RX-00002",
+    "RX-00003"
+  ],
+  "BIOMETRIC_ID": [
+    "FAKE-BIOMETRIC-001",
+    "FAKE-BIOMETRIC-002",
+    "FAKE-BIOMETRIC-003"
+  ],
+  "GENETIC_DATA": [
+    "ATCGATCGATCG",
+    "GCTAGCTAGCTA",
+    "TTAGTTAGTTAG"
+  ],
+  "CVV": [
+    "123",
+    "234",
+    "345"
+  ],
+  "CARD_EXPIRY": [
+    "12/28",
+    "11/29",
+    "10/30"
+  ],
+  "DEVICE_ID": [
+    "demo-device-001",
+    "demo-device-002",
+    "demo-device-003"
+  ],
+  "COOKIE_ID": [
+    "demo-cookie-001",
+    "demo-cookie-002",
+    "demo-cookie-003"
+  ],
+  "GEOLOCATION": [
+    "19.0760,72.8777",
+    "28.6139,77.2090",
+    "12.9716,77.5946"
+  ],
+  "RACE_ETHNICITY": [
+    "Asian",
+    "Black",
+    "White"
+  ],
+  "RELIGION": [
+    "Hindu",
+    "Christian",
+    "Muslim"
+  ],
+  "FAX": [
+    "+1 (212) 555-0101",
+    "+1 (212) 555-0102",
+    "+1 (212) 555-0103"
+  ],
+  "AGE": [
+    "28",
+    "45",
+    "67"
+  ],
+  "HEALTH_DATE": [
+    "2024-02-11",
+    "2024-07-30",
+    "2024-12-01"
+  ],
+  "HEALTH_DATA": [
+    "Fictional patient has asthma",
+    "Fictional patient has diabetes",
+    "Fictional patient has hypertension"
+  ],
+  "PERSON_ID": [
+    "P00001",
+    "P00002",
+    "P00003"
+  ],
+  "CERTIFICATE_LICENSE": [
+    "CERT00001",
+    "CERT00002",
+    "CERT00003"
+  ],
+  "VEHICLE_ID": [
+    "1M8GDM9AXKP042788",
+    "1HGCM82633A004352",
+    "1M8GDM9AXKP042788"
+  ],
+  "URL": [
+    "https://example.test/alice",
+    "https://example.test/bob",
+    "https://example.test/carol"
+  ],
+  "PHOTO_IMAGE": [
+    "FAKE_IMAGE_BYTES_A",
+    "FAKE_IMAGE_BYTES_B",
+    "FAKE_IMAGE_BYTES_C"
+  ],
+  "SIGNATURE": [
+    "FAKE_SIGNATURE_A",
+    "FAKE_SIGNATURE_B",
+    "FAKE_SIGNATURE_C"
+  ],
+  "CARD_SERVICE_CODE": [
+    "101",
+    "201",
+    "220"
+  ],
+  "FULL_TRACK_DATA": [
+    ";4111111111111111=28121010000000000000?",
+    ";5555555555554444=29121010000000000000?",
+    ";4111111111111111=30121010000000000000?"
+  ],
+  "PIN_BLOCK": [
+    "0123456789ABCDEF",
+    "1123456789ABCDEF",
+    "2123456789ABCDEF"
+  ],
+  "ACCOUNT_CREDENTIAL": [
+    "demo_login:fake123",
+    "demo_login:fake456",
+    "demo_login:fake789"
+  ],
+  "POLITICAL_OPINION": [
+    "Supports fictional Party A",
+    "Supports fictional Party B",
+    "Undecided"
+  ],
+  "UNION_MEMBERSHIP": [
+    "Fictional union A",
+    "Fictional union B",
+    "No membership"
+  ],
+  "SEXUAL_ORIENTATION": [
+    "Heterosexual",
+    "Homosexual",
+    "Bisexual"
+  ],
+  "CRIMINAL_RECORD": [
+    "Fictional conviction theft",
+    "Fictional conviction fraud",
+    "No convictions"
+  ],
+  "EDUCATION_RECORD": [
+    "Fictional student grade A",
+    "Fictional student grade B",
+    "Fictional student grade C"
+  ],
+  "EMPLOYMENT_DATA": [
+    "Fictional employee salary 50000",
+    "Fictional employee salary 60000",
+    "Fictional employee salary 70000"
+  ],
+  "POSTCODE": [
+    "NW1 6XE",
+    "SW1A 1AA",
+    "K1A 0B1"
+  ],
+  "FREE_TEXT_PII": [
+    "Contact demo.one@example.test for details",
+    "Contact demo.two@example.test for details",
+    "Contact demo.three@example.test for details"
+  ],
+  "CONTROL_STATUS": [
+    "ACTIVE",
+    "PENDING",
+    "CLOSED"
+  ],
+  "CONTROL_DATE": [
+    "2024-02-11",
+    "2024-07-30",
+    "2024-12-01"
+  ],
+  "CONTROL_CODE": [
+    "123",
+    "234",
+    "345"
+  ],
+  "CONTROL_PRODUCT": [
+    "Widget Pro",
+    "Gadget Max",
+    "Flange Kit"
+  ],
+  "PHONE_BARE_IN": [
+    "9000000001",
+    "9000000002",
+    "9000000003"
+  ],
+  "ZIP_IN": [
+    "560001",
+    "400001",
+    "110001"
+  ],
+  "FULL_NAME_HINDI": [
+    "आरव शर्मा",
+    "प्रिया पटेल",
+    "राहुल वर्मा"
+  ]
+}

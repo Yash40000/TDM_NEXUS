@@ -6,6 +6,7 @@ import io.forgetdm.audit.AuditService;
 import io.forgetdm.businessentity.BusinessEntityExecutionOutputService;
 import io.forgetdm.businessentity.BusinessEntityExecutionLogService;
 import io.forgetdm.common.ApiException;
+import io.forgetdm.core.synth.GeneratorPacks;
 import io.forgetdm.core.synth.Generators;
 import io.forgetdm.core.synth.ReferenceTableSpec;
 import io.forgetdm.datasource.ConnectionFactory;
@@ -246,17 +247,41 @@ public class SyntheticGenService {
 
     // ----------------------------------------------------------------- model
 
+    /**
+     * One generated column. fkMin/fkMax = children-per-parent cardinality.
+     * <p>keyColumn (optional) names another column of the same table: rows with the same value there get the same
+     * value here, in this table and in any other table or run that uses the same seed and generator settings
+     * (for example PAN_NUMBER keyed by CUSTOMER_ID).
+     * <p>sequenceOffset is the internal append offset, resolved while the target lease is held and kept in the
+     * plan so partitions and retries agree. SEQUENCE and PADDED_SEQUENCE continue after the largest value already
+     * stored; any other unique column continues its row numbering after the rows already in the table, so
+     * row-derived values (PAN slots, email numbers, numbers that make a repeated value unique) do not repeat them.
+     */
     public record GenColumn(String name, String generator, String param1, String param2,
                             Boolean primaryKey, String fkTable, String fkColumn, String sqlType,
-                            Integer fkMin, Integer fkMax, Long sequenceOffset) {
+                            Integer fkMin, Integer fkMax, Long sequenceOffset, String keyColumn) {
         // Source-compatible constructor for mappings and saved plans created before append-range materialization.
         public GenColumn(String name, String generator, String param1, String param2,
                          Boolean primaryKey, String fkTable, String fkColumn, String sqlType,
                          Integer fkMin, Integer fkMax) {
             this(name, generator, param1, param2, primaryKey, fkTable, fkColumn, sqlType,
-                    fkMin, fkMax, null);
+                    fkMin, fkMax, null, null);
         }
-    }   // fkMin/fkMax = children-per-parent cardinality
+
+        // Source-compatible constructor for plans created before key columns.
+        public GenColumn(String name, String generator, String param1, String param2,
+                         Boolean primaryKey, String fkTable, String fkColumn, String sqlType,
+                         Integer fkMin, Integer fkMax, Long sequenceOffset) {
+            this(name, generator, param1, param2, primaryKey, fkTable, fkColumn, sqlType,
+                    fkMin, fkMax, sequenceOffset, null);
+        }
+
+        /** The same column with a resolved append offset. */
+        GenColumn withSequenceOffset(Long offset) {
+            return new GenColumn(name, generator, param1, param2, primaryKey, fkTable, fkColumn, sqlType,
+                    fkMin, fkMax, offset, keyColumn);
+        }
+    }
     public record GenTable(String name, Long rowCount, List<GenColumn> columns) {}
     public record ColumnProjection(String logicalColumn, String physicalColumn, String sqlType) {}
     public record TableProjection(String logicalTable, String physicalTable, List<ColumnProjection> columns) {}
@@ -425,7 +450,7 @@ public class SyntheticGenService {
             // Keep the synchronous endpoint on the same append-safety contract as queued generation.
             // The target leases are already held, so MAX + range materialization cannot race another
             // ForgeTDM generation using the same physical target route.
-            effectivePlan = materializeFreshIdentityRanges(plan);
+            effectivePlan = materializeAppendOffsets(materializeFreshIdentityRanges(plan));
             referenceSnapshot.set(loadReferenceSnapshot(effectivePlan));
             referenceMatches.set(loadReferenceMatches(effectivePlan));
             referenceEachSources.set(loadReferenceEachSources(effectivePlan));
@@ -803,7 +828,7 @@ public class SyntheticGenService {
         boolean handedOff = false;
         try {
         if (executionCorrelation != null) executionCorrelations.put(job.id, executionCorrelation);
-        final GenPlan effectivePlan = materializeFreshIdentityRanges(plan);
+        final GenPlan effectivePlan = materializeAppendOffsets(materializeFreshIdentityRanges(plan));
         final Map<String, List<String>> originalReferenceValues = loadReferenceSnapshot(effectivePlan);
         final Map<String, Map<String, String>> originalReferenceMatches = loadReferenceMatches(effectivePlan);
         final Map<String, DataSourceEntity> originalReferenceEachSources = loadReferenceEachSources(effectivePlan);
@@ -1031,10 +1056,7 @@ public class SyntheticGenService {
                 if (start != null) {
                     validateReservedIdentityRange(table, column, start, rowCount(table, 100_000_000L));
                 }
-                resolvedColumns.add(start == null ? column : new GenColumn(
-                        column.name(), column.generator(), column.param1(), column.param2(),
-                        column.primaryKey(), column.fkTable(), column.fkColumn(), column.sqlType(),
-                        column.fkMin(), column.fkMax(), start));
+                resolvedColumns.add(start == null ? column : column.withSequenceOffset(start));
             }
             resolvedTables.add(new GenTable(table.name(), table.rowCount(), List.copyOf(resolvedColumns)));
         }
@@ -1044,6 +1066,225 @@ public class SyntheticGenService {
                 plan.continueOnError(), plan.maxRejects(), plan.fastLoad(), plan.executionMode(),
                 plan.partitionCount(), plan.partitionSize(), plan.targetSystems(), plan.generationDatasetMode(),
                 plan.generationInstanceId(), plan.referenceInstant());
+    }
+
+    /**
+     * Database INSERT runs that keep the rows already in the target (no target systems): unique columns continue
+     * after those rows instead of starting again at one. SEQUENCE and PADDED_SEQUENCE start after the largest
+     * value already stored. Other unique columns move their row numbering past the number of rows already there,
+     * so row-derived values (PAN slots, email numbers, the number that makes a repeated value unique) do not
+     * repeat an earlier run with the same seed. Keyed columns follow their key instead. Resolved once while the
+     * target lease is held and kept in plan_json, so partitions and retries use the same offsets. Best effort:
+     * values already stored are also checked during generation, so an unreadable target only loses this shortcut.
+     */
+    private GenPlan materializeAppendOffsets(GenPlan plan) {
+        if (plan == null || hasTargetSystems(plan) || plan.targetDataSourceId() == null) return plan;
+        String receiver = plan.receiver() == null ? "DB" : plan.receiver().trim().toUpperCase(Locale.ROOT);
+        if (!"DB".equals(receiver) || !appendsToTarget(plan, loadPlan(plan))) return plan;
+        Map<String, Set<String>> uniqueCols = uniqueColumnsByTable(plan);
+        Map<String, Long> offsets = new HashMap<>();
+        try (Connection connection = connections.open(dataSources.get(plan.targetDataSourceId()))) {
+            String schema = DataSourceService.normalizeSchema(connection, plan.targetSchema());
+            for (GenTable table : safe(plan.tables())) {
+                Set<String> unique = uniqueCols.getOrDefault(table.name().toLowerCase(Locale.ROOT), Set.of());
+                if (!hasUniqueColumn(table, unique)) continue;
+                Map<String, Integer> types = columnTypes(connection, schema, table.name());
+                if (types.isEmpty()) continue;   // created by this run, so nothing is stored yet
+                Long storedRows = null;
+                for (GenColumn column : safe(table.columns())) {
+                    Integer jdbcType = types.get(column.name().toLowerCase(Locale.ROOT));
+                    if (jdbcType == null || notBlank(column.fkTable()) || notBlank(column.keyColumn())
+                            || !mustBeUnique(column, unique)) continue;
+                    String generator = blankOr(column.generator(), "").trim().toUpperCase(Locale.ROOT);
+                    long configured = column.sequenceOffset() != null ? Math.max(0L, column.sequenceOffset())
+                            : "SEQUENCE".equals(generator) ? sequenceOffset(column.param2()) : 0L;
+                    long after;
+                    try {
+                        if (consumesOffset(column)) {
+                            after = storedSequenceMax(connection, schema, table.name(), column, jdbcType);
+                        } else {
+                            if (storedRows == null) storedRows = countRows(connection, schema, table.name());
+                            after = storedRows;
+                        }
+                    } catch (SQLException e) {
+                        continue;   // keep the configured start; stored values are still checked while generating
+                    }
+                    if (after > configured) offsets.put(key(table.name(), column.name()), after);
+                }
+            }
+        } catch (Exception e) {
+            return plan;
+        }
+        if (offsets.isEmpty()) return plan;
+        List<GenTable> tables = new ArrayList<>();
+        for (GenTable table : safe(plan.tables())) {
+            List<GenColumn> columns = new ArrayList<>();
+            for (GenColumn column : safe(table.columns())) {
+                Long offset = offsets.get(key(table.name(), column.name()));
+                columns.add(offset == null ? column : column.withSequenceOffset(offset));
+            }
+            tables.add(new GenTable(table.name(), table.rowCount(), List.copyOf(columns)));
+        }
+        return new GenPlan(plan.dataset(), List.copyOf(tables), plan.seed(), plan.receiver(),
+                plan.targetDataSourceId(), plan.targetSchema(), plan.createTable(), plan.dropTable(), plan.prepMode(),
+                plan.loadAction(), plan.targetPrep(), plan.keyColumns(), plan.batchSize(), plan.commitEveryRows(),
+                plan.continueOnError(), plan.maxRejects(), plan.fastLoad(), plan.executionMode(),
+                plan.partitionCount(), plan.partitionSize(), plan.targetSystems(), plan.generationDatasetMode(),
+                plan.generationInstanceId(), plan.referenceInstant());
+    }
+
+    /** INSERT runs that keep the rows already in the target: the only runs whose new values can repeat stored ones. */
+    private static boolean appendsToTarget(GenPlan plan, LoadPlan load) {
+        if (plan == null || load == null || !"INSERT".equals(load.action()) || load.clearsTarget()) return false;
+        String prep = plan.prepMode() == null ? "" : plan.prepMode().trim().toUpperCase(Locale.ROOT);
+        return !"DROP_RECREATE".equals(prep) && !Boolean.TRUE.equals(plan.dropTable());
+    }
+
+    private static boolean hasUniqueColumn(GenTable table, Set<String> unique) {
+        for (GenColumn column : safe(table.columns())) if (mustBeUnique(column, unique)) return true;
+        return false;
+    }
+
+    /** Largest stored value of a SEQUENCE or PADDED_SEQUENCE column, read the same way as for fresh releases. */
+    private static long storedSequenceMax(Connection connection, String schema, String table, GenColumn column,
+                                          int jdbcType) throws SQLException {
+        if ("PADDED_SEQUENCE".equalsIgnoreCase(blankOr(column.generator(), "").trim())) {
+            String prefix = blankOr(column.param2(), "");
+            if (isJdbcNumericType(jdbcType)) {
+                return notBlank(prefix) ? 0L : maximumNumericValue(connection, schema, table, column.name());
+            }
+            return maximumPrefixedSequenceValue(connection, schema, table, column.name(), prefix,
+                    paddedSequenceWidth(column.param1()), true);
+        }
+        if (notBlank(column.param1())) {
+            return maximumPrefixedSequenceValue(connection, schema, table, column.name(), column.param1(), null, false);
+        }
+        return maximumNumericValue(connection, schema, table, column.name());
+    }
+
+    private static long countRows(Connection connection, String schema, String table) throws SQLException {
+        try (Statement statement = connection.createStatement();
+             ResultSet rs = statement.executeQuery("SELECT COUNT(*) FROM " + q(schema, table))) {
+            return rs.next() ? Math.max(0L, rs.getLong(1)) : 0L;
+        }
+    }
+
+    /**
+     * Lengths of the unique columns this run generates and, for INSERT runs that keep existing rows, the values
+     * those columns already store, so new values are cut to what the database keeps before they are checked and
+     * never repeat a stored value. A table that does not exist yet has nothing to collide with.
+     */
+    private UniqueTarget uniqueTarget(GenPlan plan, LoadPlan load, List<GenTable> tables,
+                                      Map<String, Set<String>> uniqueCols) {
+        if (plan == null || plan.targetDataSourceId() == null) return UniqueTarget.NONE;
+        if (uniqueCols == null) uniqueCols = Map.of();
+        boolean append = appendsToTarget(plan, load);
+        Map<String, SyntheticUniqueValues.Existing> existing = new HashMap<>();
+        Map<String, Integer> maxLength = new HashMap<>();
+        try (Connection c = connections.open(dataSources.get(plan.targetDataSourceId()))) {
+            String schema = DataSourceService.normalizeSchema(c, plan.targetSchema());
+            for (GenTable t : safe(tables)) {
+                Set<String> unique = uniqueCols.getOrDefault(t.name().toLowerCase(Locale.ROOT), Set.of());
+                if (!hasUniqueColumn(t, unique)) continue;
+                Map<String, Integer> types = columnTypes(c, schema, t.name());
+                if (types.isEmpty()) continue;
+                characterLengths(types, columnSizes(c, schema, t.name()))
+                        .forEach((column, length) -> maxLength.put(key(t.name(), column), length));
+                if (append) {
+                    loadExistingUnique(c, schema, t, unique, types)
+                            .forEach((column, values) -> existing.put(key(t.name(), column), values));
+                }
+            }
+        } catch (Exception e) {
+            // Without metadata, values are still cut at bind time as before; real conflicts fail fast with ORA-00001.
+            return new UniqueTarget(existing, maxLength);
+        }
+        return new UniqueTarget(existing, maxLength);
+    }
+
+    /** Values already stored in the unique columns of one table that this run generates, keyed by lower-case column. */
+    private static Map<String, SyntheticUniqueValues.Existing> loadExistingUnique(Connection c, String schema, GenTable t,
+                                                                                 Set<String> unique,
+                                                                                 Map<String, Integer> types) throws SQLException {
+        Map<String, SyntheticUniqueValues.Existing> out = new HashMap<>();
+        for (GenColumn column : safe(t.columns())) {
+            String name = column.name().toLowerCase(Locale.ROOT);
+            if (!mustBeUnique(column, unique) || !types.containsKey(name) || !checksStoredValues(column)) continue;
+            SyntheticUniqueValues.Existing values = new SyntheticUniqueValues.Existing();
+            try (Statement st = c.createStatement()) {
+                st.setFetchSize(10_000);
+                try (ResultSet rs = st.executeQuery("SELECT " + q(column.name()) + " FROM " + q(schema, t.name())
+                        + " WHERE " + q(column.name()) + " IS NOT NULL")) {
+                    while (rs.next()) values.add(rs.getString(1));
+                }
+            }
+            out.put(name, values.seal());
+        }
+        return out;
+    }
+
+    /**
+     * Unique columns whose new values could repeat a stored one. Foreign keys take parent values; sequences start
+     * after the stored maximum; UUIDs do not repeat. Everything else (PAN, email, names, codes) is checked.
+     */
+    private static boolean checksStoredValues(GenColumn c) {
+        if (notBlank(c.fkTable())) return false;
+        String g = blankOr(c.generator(), "").trim().toUpperCase(Locale.ROOT);
+        return !Set.of("SEQUENCE", "PADDED_SEQUENCE", "UUID", "GUID", "ROW_NUMBER", "AUTOINCREMENT").contains(g);
+    }
+
+    /** Character columns' lengths from target metadata (lower-case names); other types keep their full value. */
+    private static Map<String, Integer> characterLengths(Map<String, Integer> types, Map<String, Integer> sizes) {
+        if (types == null || sizes == null || types.isEmpty()) return Map.of();
+        Map<String, Integer> out = new HashMap<>();
+        types.forEach((column, type) -> {
+            Integer size = sizes.get(column);
+            if (size != null && size > 0 && type != null && isCharacterType(type)) out.put(column, size);
+        });
+        return out;
+    }
+
+    private static boolean isCharacterType(int jdbcType) {
+        return switch (jdbcType) {
+            case Types.CHAR, Types.VARCHAR, Types.NCHAR, Types.NVARCHAR, Types.LONGVARCHAR, Types.LONGNVARCHAR -> true;
+            default -> false;
+        };
+    }
+
+    /**
+     * Check keyed and unique columns before anything is written: a key column must be another column of the
+     * same table; a unique column can only follow a key that is itself unique, because rows that share a key
+     * get the same value; a unique PAN column must fit in the PAN number range.
+     */
+    private void validateUniqueRules(List<GenTable> tables, Map<String, Set<String>> uniqueCols, long maxRows) {
+        for (GenTable t : safe(tables)) {
+            Set<String> unique = uniqueCols == null ? Set.of() : uniqueCols.getOrDefault(t.name().toLowerCase(Locale.ROOT), Set.of());
+            Map<String, String> keyOf = keyColumns(t);
+            List<GenColumn> cols = safe(t.columns());
+            for (GenColumn c : cols) {
+                if (!mustBeUnique(c, unique)) continue;
+                String keyName = keyOf.get(c.name());
+                if (keyName != null) {
+                    GenColumn key = cols.stream().filter(k -> k.name().equals(keyName)).findFirst().orElseThrow();
+                    boolean keyUnique = mustBeUnique(key, unique)
+                            || (isInherentlyUnique(key) && !notBlank(key.fkTable()))
+                            || (notBlank(key.fkTable()) && key.fkMax() != null && key.fkMax() == 1);
+                    if (!keyUnique) {
+                        throw ApiException.bad(t.name() + "." + c.name() + " must be unique, but it follows "
+                                + key.name() + ", which can repeat in " + t.name() + ". Rows with the same "
+                                + key.name() + " get the same " + c.name() + ". Key it by a unique column, or "
+                                + "remove the unique rule from " + c.name() + ".");
+                    }
+                } else if (isIndianPan(c)) {
+                    long offset = c.sequenceOffset() == null ? 0L : Math.max(0L, c.sequenceOffset());
+                    long last = offset + rowCount(t, maxRows);
+                    if (last > GeneratorPacks.PAN_UNIQUE_SLOTS) {
+                        throw ApiException.bad("Unique PAN column " + t.name() + "." + c.name() + " can hold at most "
+                                + GeneratorPacks.PAN_UNIQUE_SLOTS + " distinct values; this run would need " + last + ".");
+                    }
+                }
+            }
+        }
     }
 
     private static long sequenceOffset(String value) {
@@ -1498,6 +1739,7 @@ public class SyntheticGenService {
 
         List<GenTable> ordered = topoSort(plan.tables());
         for (GenTable t : ordered) validateApiRowLimit(t, rowCount(t, maxRows));
+        for (GenTable t : ordered) keyColumns(t);   // a key column must be another column of the same table
 
         // which (table.column) are referenced by some FK — only those need a value pool kept
         Set<String> referenced = new HashSet<>();
@@ -1511,16 +1753,18 @@ public class SyntheticGenService {
         }
 
         LoadPlan load = "DB".equals(receiver) ? loadPlan(plan) : null;
+        // Single-column UNIQUE constraints/indexes on the target — enforced during generation, not just the PK.
+        Map<String, Set<String>> uniqueCols = "DB".equals(receiver) ? uniqueColumnsByTable(plan) : Map.of();
+        validateUniqueRules(ordered, uniqueCols, maxRows);
         String executionMode = SyntheticPartitioning.mode(plan.executionMode());
         if (!"SINGLE".equals(executionMode)) {
             if (!"DB".equals(receiver)) {
                 throw ApiException.bad("Partitioned execution currently requires the Database receiver; use Single worker for file output.");
             }
             if (load != null && !load.truncateOnly()) {
-                Map<String, Set<String>> partitionUnique = uniqueColumnsByTable(plan);
                 ConstraintCapture partitionConstraints = captureConstraintRules(plan);
                 return withBankingReadiness(dbLoadPartitioned(plan, ordered, seed, maxRows, referenced,
-                        partitionUnique, rulesByTable(partitionConstraints.rules()), plannedSummaryForPlan(ordered, maxRows), progress), plan);
+                        uniqueCols, rulesByTable(partitionConstraints.rules()), plannedSummaryForPlan(ordered, maxRows), progress), plan);
             }
         }
         // Referential integrity to EXISTING target rows: seed FK pools with real parent keys already in
@@ -1529,10 +1773,11 @@ public class SyntheticGenService {
                 ? loadExistingFkValues(plan, load, referenced) : Map.of();
         // Multi-column foreign keys are kept consistent as tuples (in-memory path).
         Map<String, List<CompositeFk>> composite = "DB".equals(receiver) ? compositeFkGroups(plan) : Map.of();
-        // Single-column UNIQUE constraints/indexes on the target — enforced during generation, not just the PK.
-        Map<String, Set<String>> uniqueCols = "DB".equals(receiver) ? uniqueColumnsByTable(plan) : Map.of();
         ConstraintCapture constraintCapture = "DB".equals(receiver) ? captureConstraintRules(plan) : ConstraintCapture.empty();
         Map<String, List<SyntheticConstraintRules.Rule>> constraintRules = rulesByTable(constraintCapture.rules());
+        // Unique columns' lengths, and the values they already store when this INSERT keeps the existing rows.
+        UniqueTarget uniqueTarget = "DB".equals(receiver) && load != null && !load.truncateOnly()
+                ? uniqueTarget(plan, load, ordered, uniqueCols) : UniqueTarget.NONE;
         long plannedRows = totalRows(ordered, maxRows);
         if ("DB".equals(receiver) && load != null
                 && (load.truncateOnly() || plannedRows > STREAMING_DB_ROW_THRESHOLD)) {
@@ -1540,7 +1785,8 @@ public class SyntheticGenService {
                     ? plannedSummary(ordered, 0L)
                     : plannedSummaryForPlan(ordered, maxRows);
             return withBankingReadiness(
-                    dbLoadStreaming(plan, ordered, seed, maxRows, referenced, existingFk, uniqueCols, constraintRules, summary, progress),
+                    dbLoadStreaming(plan, ordered, seed, maxRows, referenced, existingFk, uniqueCols, constraintRules, summary,
+                            progress, uniqueTarget.existing()),
                     plan);
         }
 
@@ -1552,7 +1798,7 @@ public class SyntheticGenService {
             summary = plannedSummary(ordered, 0L);
         } else {
             data = generateData(ordered, seed, maxRows, referenced, existingFk, composite, uniqueCols, constraintRules, progress, 8, 48,
-                    !"DB".equals(receiver));
+                    !"DB".equals(receiver), uniqueTarget);
             summary = generatedSummary(ordered, data);
         }
 
@@ -1654,8 +1900,11 @@ public class SyntheticGenService {
                     summary = plannedSummaryForPlan(targetOrdered, maxRows);
                     LoadPlan targetLoad = loadPlan(targetPlan);
                     Map<String, List<String>> existingFk = loadExistingFkValues(targetPlan, targetLoad, targetReferenced);
+                    Map<String, Set<String>> targetUnique = uniqueColumnsByTable(targetPlan);
+                    validateUniqueRules(targetOrdered, targetUnique, maxRows);
                     loaded = dbLoadStreaming(targetPlan, targetOrdered, seed, maxRows, targetReferenced, existingFk,
-                            uniqueColumnsByTable(targetPlan), rulesByTable(constraints.rules()), summary, progress);
+                            targetUnique, rulesByTable(constraints.rules()), summary, progress,
+                            uniqueTarget(targetPlan, targetLoad, targetOrdered, targetUnique).existing());
                 } else {
                     Map<String, List<LinkedHashMap<String, String>>> projectedData =
                             load.truncateOnly() ? new LinkedHashMap<>() : projectData(logicalData, target, targetOrdered);
@@ -1802,9 +2051,11 @@ public class SyntheticGenService {
                 String fkColumn = notBlank(column.fkColumn()) ? projectedColumnName(target, column.fkTable(), column.fkColumn()) : column.fkColumn();
                 String param1 = projectGeneratorParam1(target, logical, column);
                 String param2 = projectGeneratorParam2(target, logical, column);
+                String keyColumn = notBlank(column.keyColumn())
+                        ? projectedColumnName(target, logical.name(), column.keyColumn()) : column.keyColumn();
                 projectedColumns.add(new GenColumn(physicalColumn, column.generator(), param1, param2,
                         column.primaryKey(), fkTable, fkColumn, sqlType, column.fkMin(), column.fkMax(),
-                        column.sequenceOffset()));
+                        column.sequenceOffset(), keyColumn));
             }
             projectedTables.add(new GenTable(physicalTable, logical.rowCount(), projectedColumns));
         }
@@ -3014,7 +3265,8 @@ public class SyntheticGenService {
                 if (p1 != null && p1.trim().startsWith("@")) {
                     String resolved = valueLists.resolveForGenerator(p1.trim().substring(1), c.generator());
                     cols.add(new GenColumn(c.name(), c.generator(), resolved, c.param2(), c.primaryKey(),
-                            c.fkTable(), c.fkColumn(), c.sqlType(), c.fkMin(), c.fkMax(), c.sequenceOffset()));
+                            c.fkTable(), c.fkColumn(), c.sqlType(), c.fkMin(), c.fkMax(), c.sequenceOffset(),
+                            c.keyColumn()));
                 } else {
                     cols.add(c);
                 }
@@ -3420,6 +3672,15 @@ public class SyntheticGenService {
             Set<String> referenced, Map<String, List<String>> existingFk, Map<String, List<CompositeFk>> composite,
             Map<String, Set<String>> uniqueCols, Map<String, List<SyntheticConstraintRules.Rule>> constraintRules,
             ProgressSink progress, int startPct, int endPct, boolean rowsAreOutput) {
+        return generateData(ordered, seed, maxRows, referenced, existingFk, composite, uniqueCols, constraintRules,
+                progress, startPct, endPct, rowsAreOutput, UniqueTarget.NONE);
+    }
+
+    private Map<String, List<LinkedHashMap<String, String>>> generateData(List<GenTable> ordered, long seed, long maxRows,
+            Set<String> referenced, Map<String, List<String>> existingFk, Map<String, List<CompositeFk>> composite,
+            Map<String, Set<String>> uniqueCols, Map<String, List<SyntheticConstraintRules.Rule>> constraintRules,
+            ProgressSink progress, int startPct, int endPct, boolean rowsAreOutput, UniqueTarget uniqueTarget) {
+        if (uniqueTarget == null) uniqueTarget = UniqueTarget.NONE;
         Map<String, List<LinkedHashMap<String, String>>> data = new LinkedHashMap<>();
         Map<String, List<String>> pools = new HashMap<>();        // "table.col" -> values (existing + generated)
         Map<String, List<String[]>> tuplePools = new HashMap<>(); // composite-FK parent tuples (parentTable#cols)
@@ -3441,7 +3702,7 @@ public class SyntheticGenService {
             data.put(t.name().toLowerCase(Locale.ROOT), genTableRows(t, rows, rng, seed, pools, referenced, composite, tuplePools, rowIndex,
                     uniqueCols == null ? Set.of() : uniqueCols.getOrDefault(t.name().toLowerCase(Locale.ROOT), Set.of()),
                     constraintRules == null ? List.of() : constraintRules.getOrDefault(t.name().toLowerCase(Locale.ROOT), List.of()),
-                    genProgress));
+                    genProgress, uniqueTarget.existingFor(t.name()), uniqueTarget.maxLengthFor(t.name())));
         }
         progress.update(endPct, "Generate rows", "Generated " + totalRows + " rows");
         return data;
@@ -3535,6 +3796,21 @@ public class SyntheticGenService {
             Map<String, Map<String, LinkedHashMap<String, String>>> rowIndex,
             Set<String> uniqueCols, List<SyntheticConstraintRules.Rule> constraintRules,
             GenerationProgress progress) {
+        return genTableRows(t, rows, rng, generatorSeed, pools, referenced, composite, tuplePools, rowIndex,
+                uniqueCols, constraintRules, progress, Map.of(), Map.of());
+    }
+
+    /**
+     * Generate one table's rows in memory. {@code existing} holds the values the target's unique columns already
+     * store (INSERT runs that keep them) and {@code maxLength} their lengths, both keyed by lower-case column.
+     */
+    private List<LinkedHashMap<String, String>> genTableRows(GenTable t, long rows, Random rng, long generatorSeed,
+            Map<String, List<String>> pools, Set<String> referenced,
+            Map<String, List<CompositeFk>> composite, Map<String, List<String[]>> tuplePools,
+            Map<String, Map<String, LinkedHashMap<String, String>>> rowIndex,
+            Set<String> uniqueCols, List<SyntheticConstraintRules.Rule> constraintRules,
+            GenerationProgress progress, Map<String, SyntheticUniqueValues.Existing> existing,
+            Map<String, Integer> maxLength) {
         if (uniqueCols == null) uniqueCols = Set.of();
         if (rowIndex == null) rowIndex = new HashMap<>();
         List<GenColumn> cols = safe(t.columns());
@@ -3566,15 +3842,18 @@ public class SyntheticGenService {
         List<GenColumn> derived = cols.stream().filter(SyntheticGenService::isDerived).toList();
         UniqueGuards uniqueSets = new UniqueGuards(false, rows);   // exact uniqueness within this (bounded) table
         Map<String, CardinalityCursor> cardCursors = new HashMap<>(); // FK col -> bounded parent allocator
+        TableRules rules = new TableRules(t, uniqueCols, uniqueSets, existing, maxLength, rows, generatorSeed, false);
 
         List<LinkedHashMap<String, String>> tableRows = new ArrayList<>();
         String tl = t.name().toLowerCase(Locale.ROOT);
         long reported = 0;
         for (long i = 1; i <= rows; i++) {
+            final long rowNumber = i;
             LinkedHashMap<String, String> row = new LinkedHashMap<>();
             // 1) base columns (FK draw / API / generator) with primary-key uniqueness; composite-FK cols filled in step 1b
             for (GenColumn c : cols) {
                 if (isDerived(c) || compositeCols.contains(c.name().toLowerCase(Locale.ROOT))) { row.put(c.name(), null); continue; }
+                if (rules.keyed(c)) { row.put(c.name(), null); continue; }   // filled once its key is in the row (1c)
                 String val;
                 if (notBlank(c.fkTable()) && notBlank(c.fkColumn())) {
                     List<String> pool = pools.get(key(c.fkTable(), c.fkColumn()));
@@ -3589,12 +3868,11 @@ public class SyntheticGenService {
                     val = apiValue(blankNull(c.param1()), blankNull(c.param2()), i);
                 } else {
                     BiFunction<Long, Random, String> g = gens.get(c.name());
-                    val = g.apply(i, rng);
                     if (mustBeUnique(c, uniqueCols) && isReferenceTable(c)) {
+                        val = g.apply(rules.index(c, i), rng);
                         if (!uniqueSets.get(c.name()).add(val)) throw ApiException.bad("Reference table value would repeat in unique column "
                                 + t.name() + "." + c.name() + "; choose more original values or fewer rows.");
-                    } else if (mustBeUnique(c, uniqueCols) && !isInherentlyUnique(c))
-                        val = ensureUnique(uniqueSets.get(c.name()), val, g, i, rng);
+                    } else val = rules.generated(c, g, i, rng);
                 }
                 row.put(c.name(), val);
             }
@@ -3605,12 +3883,17 @@ public class SyntheticGenService {
                 for (int ci = 0; ci < g.childCols().size(); ci++)
                     row.put(g.childCols().get(ci), tuple == null ? null : tuple[ci]);
             }
+            // 1c) columns that follow a key column whose value is now in the row
+            rules.fillKeyed(cols, gens, row, i, rng, 0);
             // 2) derived columns reference already-generated columns (two passes so they can chain)
-            for (int pass = 0; pass < 2 && !derived.isEmpty(); pass++)
+            for (int pass = 0; pass < 2 && !derived.isEmpty(); pass++) {
                 for (GenColumn c : derived) {
                     if (pass > 0 && isReferenceTable(c) && row.get(c.name()) != null) continue;
-                    row.put(c.name(), derivedValue(c, row, rng, cols, rowIndex, i));
+                    final Map<String, Map<String, LinkedHashMap<String, String>>> index = rowIndex;
+                    row.put(c.name(), rules.derived(c, row, i, rng, (r, n) -> derivedValue(c, row, r, cols, index, n)));
                 }
+                if (pass == 0) rules.fillKeyed(cols, gens, row, i, rng, 1);   // keys that are derived columns
+            }
             for (GenColumn c : derived)
                 if (isReferenceTable(c) && row.get(c.name()) == null)
                     throw ApiException.bad("Matched reference value is unavailable for " + t.name() + "." + c.name());
@@ -3620,7 +3903,7 @@ public class SyntheticGenService {
                     if (isReferenceTable(c)) {
                         if (!uniqueSets.get(c.name()).add(row.get(c.name())))
                             throw ApiException.bad("Reference table value would repeat in unique column " + t.name() + "." + c.name());
-                    } else row.put(c.name(), ensureUniqueValue(uniqueSets.get(c.name()), row.get(c.name()), i));
+                    } else row.put(c.name(), rules.uniqueDerived(c, row, rowNumber, rng));
                 }
             SyntheticConstraintRules.apply(row, constraintRules, i);
             // 3) capture referenced values into FK pools, and index the whole row by its key for cross-table LOOKUP
@@ -4029,19 +4312,6 @@ public class SyntheticGenService {
         } catch (Exception e) { return base; }
     }
 
-    /** Keep a generated column unique within a table: retry the generator, then force-suffix the row number. */
-    private static String ensureUnique(UniqueGuard guard, String val,
-                                       BiFunction<Long, Random, String> gen, long i, Random rng) {
-        if (val != null && guard.add(val)) return val;
-        for (int a = 0; a < 25 && gen != null; a++) {
-            String v = gen.apply(i, rng);
-            if (v != null && guard.add(v)) return v;
-        }
-        String forced = (val == null ? "" : val) + "-" + i;   // row number is unique → forced value is unique
-        guard.add(forced);
-        return forced;
-    }
-
     /** A column that must hold unique values: the declared primary key, or any single-column UNIQUE constraint/index. */
     private static boolean mustBeUnique(GenColumn c, Set<String> uniqueCols) {
         return Boolean.TRUE.equals(c.primaryKey())
@@ -4059,34 +4329,41 @@ public class SyntheticGenService {
         };
     }
 
-    /**
-     * Make an already-resolved value unique within its column (used for DERIVED unique columns, e.g. an email
-     * built from a non-unique name that nonetheless has a UNIQUE constraint). Keeps the natural value when it
-     * is already unique, otherwise disambiguates with the (unique) row number — preserving email shape.
-     */
-    private static String ensureUniqueValue(UniqueGuard guard, String val, long i) {
-        if (val != null && guard.add(val)) return val;
-        String cand = disambiguate(val, i);   // embeds the unique row number → unique by construction
-        guard.add(cand);
-        return cand;
+    /** Generators that are unique for distinct indexes; EMAIL embeds its index ("maya.patel42@..."). */
+    private static boolean indexUnique(GenColumn c) {
+        return isInherentlyUnique(c) || "EMAIL".equalsIgnoreCase(blankOr(c.generator(), "").trim());
     }
 
-    /** Partition workers cannot share an in-memory uniqueness set, so global row numbers disambiguate values. */
-    private static String globallyUniqueValue(GenColumn column, String value, long globalRow) {
+    /** SEQUENCE and PADDED_SEQUENCE add the append offset themselves (see {@link Generators#of}). */
+    private static boolean consumesOffset(GenColumn c) {
+        String g = blankOr(c.generator(), "").trim().toUpperCase(Locale.ROOT);
+        return g.equals("SEQUENCE") || g.equals("PADDED_SEQUENCE");
+    }
+
+    /** NATIONAL_ID with type IN_PAN. */
+    private static boolean isIndianPan(GenColumn column) {
+        return SyntheticUniqueValues.isIndianPan(column.generator(), column.param1());
+    }
+
+    /**
+     * Partition workers share no seen-set, so a value is made unique with its index: numbers and dates become
+     * the index itself, anything else is numbered within the column length.
+     */
+    private static String globallyUniqueValue(GenColumn column, String value, long index, int maxLen) {
         String type = blankOr(column.sqlType(), "VARCHAR").toUpperCase(Locale.ROOT);
         if (type.contains("INT") || type.contains("NUMERIC") || type.contains("DECIMAL")
                 || type.contains("DOUBLE") || type.contains("FLOAT") || type.contains("REAL")) {
-            return Long.toString(globalRow);
+            return Long.toString(index);
         }
-        if (type.equals("DATE")) return java.time.LocalDate.of(2000, 1, 1).plusDays(globalRow - 1).toString();
+        if (type.equals("DATE")) return java.time.LocalDate.of(2000, 1, 1).plusDays(index - 1).toString();
         if (type.contains("TIMESTAMP") || type.contains("DATETIME")) {
-            return java.time.LocalDateTime.of(2000, 1, 1, 0, 0).plusNanos(globalRow).toString();
+            return java.time.LocalDateTime.of(2000, 1, 1, 0, 0).plusNanos(index).toString();
         }
         if (type.contains("BOOL") || type.equals("BIT")) {
-            if (globalRow > 2) throw ApiException.bad("Unique boolean column '" + column.name() + "' cannot hold " + globalRow + " rows");
-            return globalRow == 1 ? "false" : "true";
+            if (index > 2) throw ApiException.bad("Unique boolean column '" + column.name() + "' cannot hold " + index + " rows");
+            return index == 1 ? "false" : "true";
         }
-        return disambiguate(value, globalRow);
+        return SyntheticUniqueValues.disambiguate(value, index, maxLen);
     }
 
     private static void validateCardinalityBounds(String table, String column, String fkKey,
@@ -4102,12 +4379,250 @@ public class SyntheticGenService {
         }
     }
 
-    /** Append the row number as a disambiguator; for emails insert it before '@' so the result stays a valid email. */
-    private static String disambiguate(String val, long i) {
-        String base = val == null ? "" : val;
-        int at = base.indexOf('@');
-        if (at > 0) return base.substring(0, at) + "+" + i + base.substring(at);   // john.doe+7@bank.test
-        return base + "-" + i;
+    // ---- unique and keyed values: one set of rules for the in-memory, streaming and partitioned paths ----
+
+    private static final int MAX_UNIQUE_PROBES = 64;
+
+    /** What the target already holds in unique columns and how long their values may be, keyed "table.column". */
+    private record UniqueTarget(Map<String, SyntheticUniqueValues.Existing> existing, Map<String, Integer> maxLength) {
+        static final UniqueTarget NONE = new UniqueTarget(Map.of(), Map.of());
+
+        Map<String, SyntheticUniqueValues.Existing> existingFor(String table) { return forTable(existing, table); }
+
+        Map<String, Integer> maxLengthFor(String table) { return forTable(maxLength, table); }
+
+        private static <V> Map<String, V> forTable(Map<String, V> all, String table) {
+            if (all == null || all.isEmpty()) return Map.of();
+            String prefix = table.toLowerCase(Locale.ROOT) + ".";
+            Map<String, V> out = new HashMap<>();
+            all.forEach((k, v) -> { if (k.startsWith(prefix)) out.put(k.substring(prefix.length()), v); });
+            return out;
+        }
+    }
+
+    /**
+     * Per-table rules for unique and keyed columns. Every row builder (in-memory, single-worker streaming and
+     * partition workers) goes through this class, so all paths make values the same way: the index a generator
+     * sees (append runs continue after the rows already stored), the column length, the values already stored,
+     * the run's own seen-sets, and which columns take their value from a key column.
+     */
+    private static final class TableRules {
+        final String table;
+        final Set<String> uniqueCols;
+        final UniqueGuards guards;
+        final Map<String, SyntheticUniqueValues.Existing> existing;   // lower-case column -> stored values
+        final Map<String, Integer> maxLength;                          // lower-case column -> characters
+        final Map<String, String> keyOf;                               // column -> its key column, as declared
+        final Set<String> derivedKeys;                                 // keyed columns whose key is a derived column
+        final long tableRows;
+        final long seed;
+        final boolean partitioned;
+
+        TableRules(GenTable t, Set<String> uniqueCols, UniqueGuards guards,
+                   Map<String, SyntheticUniqueValues.Existing> existing, Map<String, Integer> maxLength,
+                   long tableRows, long seed, boolean partitioned) {
+            this.table = t.name();
+            this.uniqueCols = uniqueCols == null ? Set.of() : uniqueCols;
+            this.guards = guards;
+            this.existing = existing == null ? Map.of() : existing;
+            this.maxLength = maxLength == null ? Map.of() : maxLength;
+            this.keyOf = keyColumns(t);
+            Set<String> fromDerived = new HashSet<>();
+            for (GenColumn c : safe(t.columns())) {
+                String keyName = keyOf.get(c.name());
+                if (keyName == null) continue;
+                for (GenColumn k : safe(t.columns())) if (k.name().equals(keyName) && isDerived(k)) fromDerived.add(c.name());
+            }
+            this.derivedKeys = fromDerived;
+            this.tableRows = Math.max(0L, tableRows);
+            this.seed = seed;
+            this.partitioned = partitioned;
+        }
+
+        boolean unique(GenColumn c) { return mustBeUnique(c, uniqueCols); }
+
+        boolean keyed(GenColumn c) { return keyOf.containsKey(c.name()); }
+
+        int maxLength(GenColumn c) { return maxLength.getOrDefault(c.name().toLowerCase(Locale.ROOT), 0); }
+
+        /** Index a column's generator sees for a row. Append runs continue after the rows already stored. */
+        long index(GenColumn c, long row) {
+            Long offset = c.sequenceOffset();
+            if (consumesOffset(c) || offset == null || offset <= 0) return row;   // sequences add the offset themselves
+            return Math.addExact(offset, row);
+        }
+
+        /** Step that takes a probe past every index this run gives the column. */
+        long stride(GenColumn c) {
+            Long offset = c.sequenceOffset();
+            return Math.max(1L, (offset == null ? 0L : Math.max(0L, offset)) + tableRows);
+        }
+
+        /** The key a keyed column follows on this row; null when the column has no key or the row's key is empty. */
+        String key(GenColumn c, LinkedHashMap<String, String> row) {
+            String keyName = keyOf.get(c.name());
+            return keyName == null ? null : SyntheticUniqueValues.normalizeKey(row.get(matchKey(row, keyName)));
+        }
+
+        Random keyRandom(GenColumn c, String key) {
+            return SyntheticUniqueValues.keyRandom(seed, c.generator(), c.param1(), c.param2(), key);
+        }
+
+        /** An ordinary generated column: the generator at the row's index, made unique when it must be. */
+        String generated(GenColumn c, BiFunction<Long, Random, String> g, long row, Random rng) {
+            long index = index(c, row);
+            String value = g.apply(index, rng);
+            return unique(c) ? uniqueValue(c, value, index, stride(c), g, rng) : value;
+        }
+
+        /**
+         * A keyed column: the generator runs on the key's own random stream at the key's index, so the same key
+         * gets the same value in any table and run. A row without a key is generated like an ordinary row.
+         */
+        String keyedValue(GenColumn c, BiFunction<Long, Random, String> g, LinkedHashMap<String, String> row,
+                          long rowNumber, Random rng) {
+            String key = key(c, row);
+            if (key == null) return generated(c, g, rowNumber, rng);
+            Random keyRng = keyRandom(c, key);
+            long index = SyntheticUniqueValues.keyIndex(key);
+            String value = g.apply(index, keyRng);
+            if (unique(c) && isReferenceTable(c)) {
+                if (!guards.get(c.name()).add(value))
+                    throw ApiException.bad("Reference table value would repeat in unique column " + table + "." + c.name()
+                            + "; choose more original values or fewer rows.");
+                return value;
+            }
+            if (unique(c)) return uniqueKeyedValue(c, value, index);
+            // A keyed PAN takes the same slot whether or not this table makes it unique, so it matches everywhere.
+            return isIndianPan(c) ? SyntheticUniqueValues.pan(value, index) : value;
+        }
+
+        /**
+         * Fill the keyed base columns of a row: phase 0 those whose key is already set (a generated, foreign-key
+         * or composite column), phase 1 those whose key is a derived column, after the first derived pass.
+         */
+        void fillKeyed(List<GenColumn> cols, Map<String, BiFunction<Long, Random, String>> gens,
+                       LinkedHashMap<String, String> row, long rowNumber, Random rng, int phase) {
+            if (keyOf.isEmpty()) return;
+            for (GenColumn c : cols) {
+                if (!keyed(c) || isDerived(c) || (phase == 0) == derivedKeys.contains(c.name())) continue;
+                BiFunction<Long, Random, String> g = gens.get(c.name());
+                if (g != null) row.put(c.name(), keyedValue(c, g, row, rowNumber, rng));
+            }
+        }
+
+        /** Derived columns follow their key too: its random stream and index replace the row's. */
+        String derived(GenColumn c, LinkedHashMap<String, String> row, long rowNumber, Random rng,
+                       DerivedResolver resolver) {
+            String key = key(c, row);
+            return key == null ? resolver.resolve(rng, index(c, rowNumber))
+                    : resolver.resolve(keyRandom(c, key), SyntheticUniqueValues.keyIndex(key));
+        }
+
+        /** Make a derived column unique, by its key's index when it is keyed. */
+        String uniqueDerived(GenColumn c, LinkedHashMap<String, String> row, long rowNumber, Random rng) {
+            String key = key(c, row);
+            if (key == null) return uniqueValue(c, row.get(c.name()), index(c, rowNumber), stride(c), null, rng);
+            return uniqueKeyedValue(c, row.get(c.name()), SyntheticUniqueValues.keyIndex(key));
+        }
+
+        /** Never resolve a keyed collision locally: that would change the value in only one table. */
+        String uniqueKeyedValue(GenColumn c, String value, long index) {
+            String candidate = isIndianPan(c) ? SyntheticUniqueValues.pan(value, index) : value;
+            int max = maxLength(c);
+            if (candidate != null && max > 0 && candidate.length() > max)
+                throw ApiException.bad("Keyed column " + table + "." + c.name()
+                        + " exceeds the target length; increase the length or change the shared generator settings.");
+            SyntheticUniqueValues.Existing stored = existing.get(c.name().toLowerCase(Locale.ROOT));
+            UniqueGuard seen = partitioned ? null : guards.get(c.name());
+            if (!claim(candidate, seen, stored))
+                throw ApiException.bad("Keyed column " + table + "." + c.name()
+                        + " conflicts with an existing or generated value. Cannot replace it independently without breaking cross-table consistency.");
+            return candidate;
+        }
+
+        /**
+         * The one place a generated value becomes the value written to a unique column. The value is first cut
+         * to the column length, so the checks see what the database will store. A PAN takes the slot of its
+         * index; a value that is unique by construction (sequence, card, UUID, email number) is kept; partition
+         * workers, which share no seen-set, number any other value by its index; a single worker keeps a free
+         * value, tries fresh ones, then numbers it. A value already stored in the target is never reused: a clash
+         * moves the index on by whole strides, which no other row of this run can reach.
+         */
+        String uniqueValue(GenColumn c, String value, long index, long stride,
+                           BiFunction<Long, Random, String> regen, Random rng) {
+            int max = maxLength(c);
+            String natural = SyntheticUniqueValues.fit(value, max);
+            SyntheticUniqueValues.Existing stored = existing.get(c.name().toLowerCase(Locale.ROOT));
+            UniqueGuard seen = partitioned || isInherentlyUnique(c) ? null : guards.get(c.name());
+            boolean pan = isIndianPan(c);
+            // a value cut to fit may have lost the number that made it unique, so it is treated like any other value
+            boolean byIndex = !pan && regen != null && indexUnique(c)
+                    && (value == null || natural.length() == value.length());
+            try {
+                for (int probe = 0; probe <= MAX_UNIQUE_PROBES; probe++) {
+                    long at = SyntheticUniqueValues.probe(index, stride, probe);
+                    String candidate;
+                    if (pan) {
+                        candidate = SyntheticUniqueValues.pan(natural, at);
+                    } else if (byIndex) {
+                        candidate = probe == 0 ? natural : SyntheticUniqueValues.fit(regen.apply(at, rng), max);
+                    } else if (partitioned) {
+                        candidate = globallyUniqueValue(c, natural, at, max);
+                    } else {
+                        if (probe == 0) {
+                            if (claim(natural, seen, stored)) return natural;
+                            for (int attempt = 0; attempt < 25 && regen != null; attempt++) {
+                                String retry = SyntheticUniqueValues.fit(regen.apply(index, rng), max);
+                                if (claim(retry, seen, stored)) return retry;
+                            }
+                        }
+                        candidate = SyntheticUniqueValues.disambiguate(natural, at, max);
+                    }
+                    if (claim(candidate, seen, stored)) return candidate;
+                }
+            } catch (IllegalArgumentException e) {
+                throw ApiException.bad("Unique column " + table + "." + c.name() + ": " + e.getMessage());
+            }
+            throw ApiException.bad("Could not find a free value for unique column " + table + "." + c.name()
+                    + " after " + MAX_UNIQUE_PROBES + " tries: the table already holds the values this generator makes."
+                    + " Choose a generator with more distinct values, or clear the table first.");
+        }
+
+        /** True when the value is free: not stored in the target and not yet made by this run (NULL never counts). */
+        private static boolean claim(String value, UniqueGuard seen, SyntheticUniqueValues.Existing stored) {
+            if (value == null) return false;
+            if (stored != null && stored.contains(value)) return false;
+            return seen == null || seen.add(value);
+        }
+    }
+
+    /** Resolves one derived value with a given random stream and index. */
+    @FunctionalInterface
+    private interface DerivedResolver { String resolve(Random rng, long index); }
+
+    /** Columns that take their value from a key column, mapped to that key's name as the table declares it. */
+    private static Map<String, String> keyColumns(GenTable t) {
+        Map<String, String> out = new LinkedHashMap<>();
+        List<GenColumn> cols = safe(t.columns());
+        for (GenColumn c : cols) {
+            String want = blankNull(c.keyColumn());
+            if (want == null) continue;
+            String where = t.name() + "." + c.name();
+            if (notBlank(c.fkTable()))
+                throw ApiException.bad(where + " takes its values from " + c.fkTable() + "; remove its key column.");
+            if (isApi(c)) throw ApiException.bad(where + " calls an API for each row and cannot follow a key column.");
+            GenColumn key = null;
+            for (GenColumn k : cols) if (k.name().equalsIgnoreCase(want.trim())) { key = k; break; }
+            if (key == null)
+                throw ApiException.bad(where + " follows key column " + want.trim() + ", which is not a column of " + t.name() + ".");
+            if (key.name().equalsIgnoreCase(c.name())) throw ApiException.bad(where + " cannot follow itself.");
+            if (notBlank(key.keyColumn()))
+                throw ApiException.bad(where + " follows " + key.name() + ", which follows another key column. "
+                        + "Point both columns at the same key column.");
+            out.put(c.name(), key.name());
+        }
+        return out;
     }
 
     // ---- uniqueness guards: exact for the in-memory path, bounded (Bloom) for the streaming path ----
@@ -4236,7 +4751,7 @@ public class SyntheticGenService {
                 if (ref != null && !notBlank(col.fkTable())) {
                     cols.add(new GenColumn(col.name(), col.generator(), col.param1(), col.param2(),
                             col.primaryKey(), ref[0], ref[1], col.sqlType(), col.fkMin(), col.fkMax(),
-                            col.sequenceOffset()));
+                            col.sequenceOffset(), col.keyColumn()));
                 } else {
                     cols.add(col);
                 }
@@ -4856,6 +5371,13 @@ public class SyntheticGenService {
                 throw e;
             } catch (Throwable e) {
                 last = e;
+                // Partition rows are seeded by row number, so a retry rebuilds the same values and hits the same
+                // constraint again. Fail fast with the database's message instead of retrying three times.
+                if (isIntegrityViolation(e)) {
+                    markPartitionFailed(record.id(), e);
+                    throw ApiException.bad("Partition " + record.table() + " #" + record.number()
+                            + " stopped on a constraint violation (not retried, a retry would repeat it): " + msgOf(e));
+                }
                 if (attempt < 3 && !partitionCancelled(record.id(), record.jobId())) {
                     markPartitionRetry(record.id(), attempt, e);
                     try { Thread.sleep(250L * attempt); }
@@ -4868,6 +5390,16 @@ public class SyntheticGenService {
         }
         markPartitionFailed(record.id(), last);
         throw ApiException.bad("Partition " + record.table() + " #" + record.number() + " failed after 3 attempts: " + msgOf(last));
+    }
+
+    /** Unique, primary-key, foreign-key or check violation (SQLState class 23, e.g. ORA-00001) anywhere in the cause chain. */
+    static boolean isIntegrityViolation(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof java.sql.SQLIntegrityConstraintViolationException) return true;
+            if (t instanceof SQLException s && s.getSQLState() != null && s.getSQLState().startsWith("23")) return true;
+            if (t.getCause() == t) break;
+        }
+        return false;
     }
 
     private void executePartition(PartitionRecord record, GenPlan plan, List<GenTable> ordered, long seed,
@@ -4889,6 +5421,14 @@ public class SyntheticGenService {
             Map<String, Integer> types = columnTypes(out, schema, table.name());
             Map<String, Integer> sizes = columnSizes(out, schema, table.name());
             Map<String, Integer> scales = columnScales(out, schema, table.name());
+            if (appendsToTarget(plan, load)) {
+                // Rows other partitions of this job already committed are read too; they never match this
+                // partition's values, which come from row indexes no other partition uses.
+                Set<String> unique = uniqueCols == null ? Set.of() : uniqueCols.getOrDefault(table.name().toLowerCase(Locale.ROOT), Set.of());
+                Map<String, SyntheticUniqueValues.Existing> stored = new HashMap<>();
+                loadExistingUnique(out, schema, table, unique, types).forEach((column, values) -> stored.put(key(table.name(), column), values));
+                ctx.existingUnique = stored;
+            }
             SqlDialect dialect = SqlDialect.fromConnection(out);
             RejectCollector rejects = new RejectCollector(load.continueOnError(), load.maxRejects(), journal);
             Random partitionRng = new Random(SyntheticPartitioning.partitionSeed(seed, table.name(), record.number()));
@@ -5517,6 +6057,17 @@ public class SyntheticGenService {
                                                 Map<String, Set<String>> uniqueCols,
                                                 Map<String, List<SyntheticConstraintRules.Rule>> constraintRules,
                                                 List<Map<String, Object>> summary, ProgressSink progressIn) {
+        return dbLoadStreaming(plan, ordered, seed, maxRows, referenced, existingFk, uniqueCols, constraintRules,
+                summary, progressIn, Map.of());
+    }
+
+    /** {@code existingUnique}: values the target's unique columns already store ("table.column"), for INSERT runs that keep them. */
+    private Map<String, Object> dbLoadStreaming(GenPlan plan, List<GenTable> ordered, long seed, long maxRows,
+                                                Set<String> referenced, Map<String, List<String>> existingFk,
+                                                Map<String, Set<String>> uniqueCols,
+                                                Map<String, List<SyntheticConstraintRules.Rule>> constraintRules,
+                                                List<Map<String, Object>> summary, ProgressSink progressIn,
+                                                Map<String, SyntheticUniqueValues.Existing> existingUnique) {
         if (plan.targetDataSourceId() == null) throw ApiException.bad("DB receiver needs a target data source");
         DataSourceEntity ds = dataSources.get(plan.targetDataSourceId());
         SyntheticTransactionJournal journal = transactionJournal(progressIn.jobId(), ds, plan.targetSchema(), null);
@@ -5603,6 +6154,7 @@ public class SyntheticGenService {
             // streaming context: bounded parent indexes + per-table run state so cardinality, composite FKs and
             // cross-table LOOKUP work above the in-memory threshold (previously these were in-memory-only)
             StreamCtx ctx = new StreamCtx(pools, referenced, compositeFkGroups(plan), lookupTargetKeys(ordered), uniqueCols, constraintRules, seed);
+            ctx.existingUnique = existingUnique == null ? Map.of() : existingUnique;
             // seed FK pools with existing parent keys already in the target (RI to existing data)
             if (existingFk != null) existingFk.forEach((k, v) -> {
                 if (ctx.indexedKeys.contains(k)) {   // LOOKUP target: keep keys (rows unknown for pre-existing data)
@@ -5694,7 +6246,7 @@ public class SyntheticGenService {
                                                   long rowsDoneBeforeTable, long rowsTotal) throws Exception {
         List<GenColumn> allCols = safe(t.columns());
         Map<String, BiFunction<Long, Random, String>> gens = compiledGenerators(t.name(), allCols, ctx.seed);
-        ctx.newTable(t, rows);
+        ctx.newTable(t, rows, types, sizes);
         Set<String> auto = autoIncrementColumns(out, schema, t.name());
         Set<String> generated = generatedColumns(out, schema, t.name());
         List<GenColumn> cols = insertableColumns(t, types, auto, generated, ctx.referenced);
@@ -6275,6 +6827,9 @@ public class SyntheticGenService {
         Set<String> curCompositeCols = Set.of();
         Set<String> curUniqueCols = Set.of();                // UNIQUE columns to enforce for the current table
         List<SyntheticConstraintRules.Rule> curConstraintRules = List.of();
+        /** Values the target's unique columns already store ("table.column"), for INSERT runs that keep them. */
+        Map<String, SyntheticUniqueValues.Existing> existingUnique = Map.of();
+        TableRules rules;                                    // unique and keyed rules for the current table
 
         StreamCtx(Map<String, ValuePool> pools, Set<String> referenced,
                   Map<String, List<CompositeFk>> composite, Set<String> indexedKeys,
@@ -6305,6 +6860,11 @@ public class SyntheticGenService {
         }
 
         void newTable(GenTable t, long rows) {
+            newTable(t, rows, Map.of(), Map.of());
+        }
+
+        /** Reset per-table state. {@code types}/{@code sizes} are the target's column metadata (lower-case names). */
+        void newTable(GenTable t, long rows, Map<String, Integer> types, Map<String, Integer> sizes) {
             curRows = partitioned && partitionTableRows > 0 ? partitionTableRows : rows;
             uniqueSets = new UniqueGuards(true, rows);   // size the Bloom filters to this table's planned row count
             cardCursors = new HashMap<>();
@@ -6312,6 +6872,9 @@ public class SyntheticGenService {
             curMyGroups = composite.getOrDefault(tl, List.of());
             curUniqueCols = uniqueByTable.getOrDefault(tl, Set.of());
             curConstraintRules = constraintRulesByTable.getOrDefault(tl, List.of());
+            rules = new TableRules(t, curUniqueCols, uniqueSets,
+                    new UniqueTarget(existingUnique, Map.of()).existingFor(t.name()),
+                    characterLengths(types, sizes), curRows, seed, partitioned);
             Set<String> cc = new HashSet<>();
             for (CompositeFk g : curMyGroups) for (String c : g.childCols()) cc.add(c.toLowerCase(Locale.ROOT));
             curCompositeCols = cc;
@@ -6433,6 +6996,9 @@ public class SyntheticGenService {
             Map<String, BiFunction<Long, Random, String>> gens, long rowNum, Random rng, StreamCtx ctx) {
         long globalRow = ctx.partitioned ? ctx.partitionRowStart + rowNum - 1 : rowNum;
         if (ctx.partitioned) rng = SyntheticPartitioning.rowRandom(ctx.seed, t.name(), globalRow);
+        final Random rowRng = rng;
+        if (ctx.rules == null || !ctx.rules.table.equals(t.name())) ctx.newTable(t, ctx.curRows);
+        TableRules rules = ctx.rules;
         LinkedHashMap<String, String> row = new LinkedHashMap<>();
         String tl = t.name().toLowerCase(Locale.ROOT);
         boolean anyDerived = false;
@@ -6440,6 +7006,7 @@ public class SyntheticGenService {
         for (GenColumn c : cols) {
             if (isDerived(c)) { row.put(c.name(), null); anyDerived = true; continue; }
             if (ctx.curCompositeCols.contains(c.name().toLowerCase(Locale.ROOT))) { row.put(c.name(), null); continue; }
+            if (rules.keyed(c)) { row.put(c.name(), null); continue; }   // filled once its key is in the row (1c)
             String val;
             if (notBlank(c.fkTable()) && notBlank(c.fkColumn())) {
                 String fkKey = key(c.fkTable(), c.fkColumn());
@@ -6452,14 +7019,11 @@ public class SyntheticGenService {
                 val = apiValue(blankNull(c.param1()), blankNull(c.param2()), globalRow);
             } else {
                 BiFunction<Long, Random, String> g = gens.get(c.name());
-                val = g.apply(globalRow, rng);
                 if (mustBeUnique(c, ctx.curUniqueCols) && isReferenceTable(c)) {
+                    val = g.apply(rules.index(c, globalRow), rng);
                     if (!ctx.uniqueSets.get(c.name()).add(val)) throw ApiException.bad("Reference table value would repeat in unique column "
                             + t.name() + "." + c.name() + "; choose more original values or fewer rows.");
-                } else if (mustBeUnique(c, ctx.curUniqueCols) && !isInherentlyUnique(c)) {
-                    val = ctx.partitioned ? globallyUniqueValue(c, val, globalRow)
-                            : ensureUnique(ctx.uniqueSets.get(c.name()), val, g, rowNum, rng);
-                }
+                } else val = rules.generated(c, g, globalRow, rng);
             }
             row.put(c.name(), val);
         }
@@ -6469,14 +7033,18 @@ public class SyntheticGenService {
             for (int ci = 0; ci < g.childCols().size(); ci++)
                 row.put(matchKey(row, g.childCols().get(ci)), tuple == null ? null : tuple[ci]);
         }
+        // 1c) columns that follow a key column whose value is now in the row
+        rules.fillKeyed(cols, gens, row, globalRow, rng, 0);
         // 2) derived columns (two passes so they can chain); cross-table LOOKUP resolves via the bounded row index
         if (anyDerived) {
             Map<String, Map<String, LinkedHashMap<String, String>>> idxView = ctx.rowIndexView();
-            for (int pass = 0; pass < 2; pass++)
+            for (int pass = 0; pass < 2; pass++) {
                 for (GenColumn c : cols) if (isDerived(c)) {
                     if (pass > 0 && isReferenceTable(c) && row.get(c.name()) != null) continue;
-                    row.put(c.name(), derivedValue(c, row, rng, cols, idxView, globalRow));
+                    row.put(c.name(), rules.derived(c, row, globalRow, rowRng, (r, n) -> derivedValue(c, row, r, cols, idxView, n)));
                 }
+                if (pass == 0) rules.fillKeyed(cols, gens, row, globalRow, rowRng, 1);   // keys that are derived columns
+            }
             for (GenColumn c : cols)
                 if (isDerived(c) && isReferenceTable(c) && row.get(c.name()) == null)
                     throw ApiException.bad("Matched reference value is unavailable for " + t.name() + "." + c.name());
@@ -6486,8 +7054,7 @@ public class SyntheticGenService {
                     if (isReferenceTable(c)) {
                         if (!ctx.uniqueSets.get(c.name()).add(row.get(c.name())))
                             throw ApiException.bad("Reference table value would repeat in unique column " + t.name() + "." + c.name());
-                    } else row.put(c.name(), ctx.partitioned ? globallyUniqueValue(c, row.get(c.name()), globalRow)
-                            : ensureUniqueValue(ctx.uniqueSets.get(c.name()), row.get(c.name()), rowNum));
+                    } else row.put(c.name(), rules.uniqueDerived(c, row, globalRow, rowRng));
                 }
         }
         SyntheticConstraintRules.apply(row, ctx.curConstraintRules, globalRow);
@@ -6514,7 +7081,7 @@ public class SyntheticGenService {
         if (rows <= 0) return;
         List<GenColumn> allCols = safe(t.columns());
         Map<String, BiFunction<Long, Random, String>> gens = compiledGenerators(t.name(), allCols, ctx.seed);
-        ctx.newTable(t, rows);   // reset per-table run state (PK uniqueness, cardinality) + cache composite groups
+        ctx.newTable(t, rows, types, sizes);   // reset per-table run state (PK uniqueness, cardinality) + cache composite groups
         Set<String> auto = autoIncrementColumns(out, schema, t.name());
         Set<String> generated = generatedColumns(out, schema, t.name());
         List<GenColumn> cols = insertableColumns(t, types, auto, generated, ctx.referenced);
@@ -6618,7 +7185,7 @@ public class SyntheticGenService {
         if (rows <= 0) return;
         List<GenColumn> allCols = safe(t.columns());
         Map<String, BiFunction<Long, Random, String>> gens = compiledGenerators(t.name(), allCols, ctx.seed);
-        ctx.newTable(t, rows);   // reset per-table run state (PK uniqueness, cardinality) + cache composite groups
+        ctx.newTable(t, rows, types, sizes);   // reset per-table run state (PK uniqueness, cardinality) + cache composite groups
         Set<String> auto = autoIncrementColumns(out, schema, t.name());
         Set<String> generated = generatedColumns(out, schema, t.name());
         List<GenColumn> cols = insertableColumns(t, types, auto, generated, ctx.referenced);
@@ -6771,7 +7338,7 @@ public class SyntheticGenService {
         if (rows <= 0) return;
         List<GenColumn> allCols = safe(t.columns());
         Map<String, BiFunction<Long, Random, String>> gens = compiledGenerators(t.name(), allCols, ctx.seed);
-        ctx.newTable(t, rows);
+        ctx.newTable(t, rows, types, sizes);
         Set<String> auto = autoIncrementColumns(out, schema, t.name());
         Set<String> generated = generatedColumns(out, schema, t.name());
         List<GenColumn> cols = insertableColumns(t, types, auto, generated, ctx.referenced);
@@ -6869,7 +7436,7 @@ public class SyntheticGenService {
         if (rows <= 0) return;
         List<GenColumn> allCols = safe(t.columns());
         Map<String, BiFunction<Long, Random, String>> gens = compiledGenerators(t.name(), allCols, ctx.seed);
-        ctx.newTable(t, rows);   // reset per-table run state (PK uniqueness, cardinality) + cache composite groups
+        ctx.newTable(t, rows, types, sizes);   // reset per-table run state (PK uniqueness, cardinality) + cache composite groups
         List<GenColumn> cols = writableColumns(t, types);
         List<GenColumn> keys = keyColumnsFor(out, schema, t, cols, load);
         List<GenColumn> nonKeys = nonKeyColumns(cols, keys);
@@ -6916,7 +7483,7 @@ public class SyntheticGenService {
         if (rows <= 0) return;
         List<GenColumn> allCols = safe(t.columns());
         Map<String, BiFunction<Long, Random, String>> gens = compiledGenerators(t.name(), allCols, ctx.seed);
-        ctx.newTable(t, rows);   // reset per-table run state (PK uniqueness, cardinality) + cache composite groups
+        ctx.newTable(t, rows, types, sizes);   // reset per-table run state (PK uniqueness, cardinality) + cache composite groups
         List<GenColumn> cols = writableColumns(t, types);
         List<GenColumn> keys = keyColumnsFor(out, schema, t, cols, load);
         List<GenColumn> nonKeys = nonKeyColumns(cols, keys);

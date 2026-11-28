@@ -189,6 +189,19 @@ const optionSets: Record<string, Array<string | [string, string]>> = {
 
 export const scriptSamples = [
   {
+    name: "pan-invalid-test-token",
+    flavour: "Test-only",
+    description: "Five letters + five digits; intentionally invalid PAN. Unique only with distinct row indexes and disjoint starting offsets. Not source-keyed.",
+    luaSource: "-- Test-only replacement; source contents are not retained. NULL and blank stay unchanged.\n-- param = non-negative starting offset (default 0). Use disjoint ranges across jobs/tables.\n-- Requires distinct 1-based rowIndex values; partition-local/restarted indexes can repeat.\n-- Not source-keyed: the same source at different row indexes gets different output.\nif value == nil or value == \"\" then return value end\nlocal offset = 0\nif param ~= nil and param ~= \"\" then offset = tonumber(param) end\nif offset == nil or offset < 0 or offset ~= math.floor(offset) then error(\"Starting offset must be a non-negative integer\") end\nlocal r = tonumber(rowIndex)\nif r == nil or r < 1 or r ~= math.floor(r) then error(\"A distinct 1-based row index is required\") end\nlocal capacity = 1188137600000\nif offset >= capacity or r > capacity - offset then error(\"PAN test-token range exhausted\") end\nlocal n = ((offset + r - 1) * 3 + 7919) % capacity\nlocal digits = n % 100000\nlocal letters = math.floor(n / 100000)\nlocal prefix = \"\"\nfor i = 1, 5 do\n  prefix = string.char(65 + letters % 26) .. prefix\n  letters = math.floor(letters / 26)\nend\n-- Ends in a digit: intentionally invalid PAN, not suitable for positive PAN validation.\nreturn prefix .. string.format(\"%05d\", digits)"
+  },
+  {
+    name: "phone-in-test-token",
+    flavour: "Test-only",
+    description: "T + nine digits; intentionally non-numeric phone token. Requires a text column. Unique only with distinct row indexes and disjoint offsets.",
+    luaSource: "-- Test-only replacement; source contents are not retained. NULL and blank stay unchanged.\n-- param = non-negative starting offset (default 0). Use disjoint ranges across jobs/tables.\n-- Requires distinct 1-based rowIndex values; partition-local/restarted indexes can repeat.\n-- Not source-keyed: the same source at different row indexes gets different output.\nif value == nil or value == \"\" then return value end\nlocal offset = 0\nif param ~= nil and param ~= \"\" then offset = tonumber(param) end\nif offset == nil or offset < 0 or offset ~= math.floor(offset) then error(\"Starting offset must be a non-negative integer\") end\nlocal r = tonumber(rowIndex)\nif r == nil or r < 1 or r ~= math.floor(r) then error(\"A distinct 1-based row index is required\") end\nlocal capacity = 1000000000\nif offset >= capacity or r > capacity - offset then error(\"Phone test-token range exhausted\") end\nlocal n = ((offset + r - 1) * 104729 + 7919) % capacity\n-- Keep T intact. Do not strip it, add +91, dial, or send this token to SMS services.\n-- This is a text token, NOT a reserved or verified unassigned telephone number.\nreturn \"T\" .. string.format(\"%09d\", n)"
+  },
+
+  {
     name: 'keep-last4',
     flavour: 'Partial',
     description: 'Mask all but the last 4 characters.',

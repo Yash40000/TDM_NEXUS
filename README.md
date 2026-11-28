@@ -1,7 +1,16 @@
 # Scenara — Intelligent Test Data & Automation
 
-Private source and portable demo-state repository: [Yash40000/yash](https://github.com/Yash40000/yash).
+Current project repository: [Yash40000/TDM_NEXUS](https://github.com/Yash40000/TDM_NEXUS).
 For another Windows laptop, use Git LFS and the [portable workspace migration guide](docs/enterprise/PORTABLE_WORKSPACE_MIGRATION.md). A source ZIP alone does not restore saved architectures, flows or local demo databases; the encrypted state bundle also needs its separately transferred recovery key.
+
+## Latest updates
+
+- [Continuous masked CDC sync](docs/enterprise/CDC_CONTINUOUS_MASKED_SYNC.md): PostgreSQL-to-PostgreSQL and the limited Oracle-to-Oracle route, with setup requirements, recovery behavior and validation limits.
+- [PII Excel review](docs/enterprise/PII_OFFLINE_REVIEW.md): export findings for review and import reviewed decisions with validation.
+- [Value-based PII discovery](docs/enterprise/DISCOVERY_VALUE_ONLY_AFTER_FIXES.md): detection improvements and evidence boundaries.
+- [Unique and keyed generation](docs/enterprise/SYNTHETIC_UNIQUE_AND_KEYED_VALUES.md) and [test-only masking templates](docs/enterprise/TEST_ONLY_MASKING_SCRIPT_TEMPLATES.md).
+
+Build and restart the backend after updating; migrations V136 and V137 add discovery-review and masked-sync storage. Local credentials, build outputs and live database state are not included in the source ZIP. SSO remains planned, not implemented.
 
 ## Technical specification and client onboarding
 

@@ -6467,14 +6467,57 @@ public class ProvisioningService {
         try (Statement st = c.createStatement()) {
             st.setMaxRows(limit);
             try (ResultSet rs = st.executeQuery(sql)) {
+                ResultSetMetaData md = rs.getMetaData();
                 while (rs.next()) {
                     Map<String, Object> row = new LinkedHashMap<>();
-                    for (String col : columns) row.put(col, rs.getObject(col));
+                    for (int i = 0; i < columns.size(); i++)
+                        row.put(columns.get(i), sampleValue(rs, i + 1, md.getColumnType(i + 1)));
                     rows.add(row);
                 }
             }
         }
         return rows;
+    }
+
+    private static final int SAMPLE_TEXT_LIMIT = 4_000;
+
+    /**
+     * One sample cell as plain JSON data, read while the result set is still open. Drivers return vendor objects
+     * for some types (Oracle TIMESTAMP, TIMESTAMP WITH TIME ZONE, INTERVAL and ROWID, and LOB locators) that the
+     * JSON writer cannot serialise, least of all after the connection has closed; returning them made the Data
+     * Scope source-vs-target comparison fail with "Unexpected server error". A cell that cannot be read shows
+     * its type instead of failing the whole sample.
+     */
+    static Object sampleValue(ResultSet rs, int index, int jdbcType) {
+        try {
+            switch (jdbcType) {
+                case Types.BLOB -> {
+                    Blob blob = rs.getBlob(index);
+                    return blob == null ? null : "[" + blob.length() + " bytes]";
+                }
+                case Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY -> {
+                    byte[] bytes = rs.getBytes(index);
+                    return bytes == null ? null : "[" + bytes.length + " bytes]";
+                }
+                case Types.CLOB, Types.NCLOB -> {
+                    Clob clob = jdbcType == Types.NCLOB ? rs.getNClob(index) : rs.getClob(index);
+                    if (clob == null) return null;
+                    long length = clob.length();
+                    String text = clob.getSubString(1, (int) Math.min(length, SAMPLE_TEXT_LIMIT));
+                    return length > SAMPLE_TEXT_LIMIT ? text + "…" : text;
+                }
+                default -> {
+                    Object value = rs.getObject(index);
+                    if (value == null) return null;
+                    if (value instanceof Number || value instanceof Boolean) return value;
+                    String text = value instanceof String s ? s : rs.getString(index);
+                    if (text == null) text = String.valueOf(value);
+                    return text.length() > SAMPLE_TEXT_LIMIT ? text.substring(0, SAMPLE_TEXT_LIMIT) + "…" : text;
+                }
+            }
+        } catch (SQLException | RuntimeException | LinkageError e) {
+            return "[unreadable " + jdbcTypeName(jdbcType) + "]";
+        }
     }
 
     private void truncate(Connection out, String table) {

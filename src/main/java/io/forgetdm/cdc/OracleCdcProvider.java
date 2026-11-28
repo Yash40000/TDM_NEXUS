@@ -48,7 +48,7 @@ public class OracleCdcProvider implements CdcProvider {
     public String mechanism() { return "Oracle LogMiner (redo log)"; }
 
     @Override
-    public String pluginName() { return "logminer"; }
+    public String pluginName() { return "logminer_committed_v2"; }
 
     // ------------------------------------------------------------------ preflight
 
@@ -60,6 +60,7 @@ public class OracleCdcProvider implements CdcProvider {
         boolean supplementalMin = false;
         try (Connection c = open(ds)) {
             int oracleMajorVersion = oracleMajorVersion(c);
+            requireContinuousReady(c);
             try {
                 logMode = scalar(c, "SELECT LOG_MODE FROM V$DATABASE");
                 String suppMin = scalar(c, "SELECT SUPPLEMENTAL_LOG_DATA_MIN FROM V$DATABASE");
@@ -128,8 +129,12 @@ public class OracleCdcProvider implements CdcProvider {
     public SlotInfo createSlot(DataSourceEntity ds, String slotName) {
         // Oracle keeps no server-side slot; the checkpoint is simply the current SCN.
         try (Connection c = open(ds)) {
+            requireContinuousReady(c);
             String scn = scalar(c, "SELECT CURRENT_SCN FROM V$DATABASE");
-            return new SlotInfo(slotName, scn, scn);
+            String active = scalar(c, "SELECT MIN(START_SCNW * 4294967296 + START_SCNB) FROM V$TRANSACTION");
+            BigDecimal origin=new BigDecimal(scn);if(active!=null)origin=origin.min(new BigDecimal(active));
+            qualifiedLogs(c,origin,new BigDecimal(scn));
+            return new SlotInfo(slotName, origin.toPlainString(), scn);
         } catch (Exception e) {
             throw ApiException.bad("Cannot read current SCN (needs dictionary access): " + rootMessage(e));
         }
@@ -144,74 +149,94 @@ public class OracleCdcProvider implements CdcProvider {
 
     @Override
     public PollResult poll(DataSourceEntity ds, CdcCaptureEntity capture, int maxChanges, long budgetMillis) {
-        String schema = capture.getSchemaName();
-        String schemaUpper = schema == null || schema.isBlank() ? null : schema.trim().toUpperCase(Locale.ROOT);
-        BigDecimal startScn = new BigDecimal(safeScn(capture.getConfirmedLsn(), "0"));
-        List<DecodedChange> out = new ArrayList<>();
-        Map<String, List<String>> pkCache = new LinkedHashMap<>();
-        BigDecimal confirmedScn = startScn;
-        boolean reachedEnd = true;
-
-        try (Connection c = open(ds)) {
-            BigDecimal endScn = new BigDecimal(scalar(c, "SELECT CURRENT_SCN FROM V$DATABASE"));
-            if (endScn.compareTo(startScn) <= 0) {
-                return new PollResult(out, endScn.toPlainString(), true);
-            }
-
-            Set<String> logs = logFilesCovering(c, startScn, endScn);
-            if (logs.isEmpty()) throw ApiException.bad(
-                    "No redo/archived log files found covering SCN range " + startScn + ".." + endScn
-                            + " — ensure ARCHIVELOG is on and logs are retained.");
-
-            boolean first = true;
-            for (String file : logs) { addLogFile(c, file, first); first = false; }
-
-            startLogMiner(c, startScn, endScn);
+        if(!pluginName().equals(capture.getPlugin()))throw ApiException.bad("Oracle capture uses the older SCN format. Disable and re-enable capture, then create a new masked baseline.");
+        BigDecimal startScn=new BigDecimal(safeScn(capture.getRestartLsn(),"0"));
+        BigDecimal confirmed=new BigDecimal(safeScn(capture.getConfirmedLsn(),"0"));
+        if(startScn.signum()<=0||startScn.compareTo(confirmed)>0)throw ApiException.bad("Invalid Oracle capture start; re-enable capture");
+        try(Connection c=open(ds)) {
+            requireContinuousReady(c);
+            BigDecimal endScn=new BigDecimal(scalar(c,"SELECT CURRENT_SCN FROM V$DATABASE"));
+            if(endScn.compareTo(confirmed)<0)throw ApiException.bad("Oracle SCN moved backwards; re-baseline capture");
+            if(endScn.compareTo(confirmed)==0)return new PollResult(List.of(),confirmed.toPlainString(),true);
+            // Re-mine from the retained capture origin, not the last commit SCN. This includes
+            // transactions which began before the preceding poll and committed afterwards.
+            Set<String> logs=qualifiedLogs(c,startScn,endScn);
+            boolean first=true;for(String file:logs){addLogFile(c,file,first);first=false;}
+            startLogMiner(c,startScn,endScn);
             try {
-                String sql = "SELECT SCN, SEG_OWNER, TABLE_NAME, OPERATION, SQL_REDO "
-                        + "FROM V$LOGMNR_CONTENTS WHERE OPERATION IN ('INSERT','UPDATE','DELETE') "
-                        + (schemaUpper == null ? "" : "AND SEG_OWNER = ? ")
-                        + "AND SCN > ? AND SCN <= ? ORDER BY SCN, RS_ID, SSN";
-                try (PreparedStatement ps = c.prepareStatement(sql)) {
-                    int idx = 1;
-                    if (schemaUpper != null) ps.setString(idx++, schemaUpper);
-                    ps.setBigDecimal(idx++, startScn);
-                    ps.setBigDecimal(idx, endScn);
-                    try (ResultSet rs = ps.executeQuery()) {
-                        BigDecimal softLimitScn = null;
-                        while (rs.next()) {
-                            BigDecimal rowScn = rs.getBigDecimal("SCN");
-                            // Never split one SCN across polls: SCN is the resume key and the next
-                            // query uses SCN > checkpoint. Finish the current commit even when it
-                            // takes us slightly beyond maxChanges, then stop before the next SCN.
-                            if (softLimitScn != null && rowScn.compareTo(softLimitScn) > 0) {
-                                reachedEnd = false;
-                                break;
-                            }
-                            DecodedChange ch = parseRedo(
-                                    rs.getString("OPERATION"),
-                                    rs.getString("SEG_OWNER"),
-                                    rs.getString("TABLE_NAME"),
-                                    rs.getString("SQL_REDO"));
-                            if (ch == null) continue;
-                            ch.lsn = rowScn.toPlainString();
-                            attachPk(ch, pkCache, ds);
-                            out.add(ch);
-                            confirmedScn = rowScn;
-                            if (out.size() >= maxChanges && softLimitScn == null) softLimitScn = rowScn;
+                String commit="COMMIT_SCN";
+                String sql="SELECT SCN,"+commit+" AS COMMITTED_SCN,XIDUSN,XIDSLT,XIDSQN,RS_ID,SSN,CSF,STATUS,SEG_OWNER,TABLE_NAME,OPERATION,SQL_REDO FROM V$LOGMNR_CONTENTS "
+                    +"WHERE OPERATION IN ('INSERT','UPDATE','DELETE','DDL','MISSING_SCN','UNSUPPORTED') "
+                    +"AND ("+commit+">? OR OPERATION IN ('DDL','MISSING_SCN','UNSUPPORTED')) ORDER BY "+commit+",XIDUSN,XIDSLT,XIDSQN,SCN,RS_ID,SSN";
+                List<DecodedChange> out=new ArrayList<>();Map<String,List<String>> pkCache=new LinkedHashMap<>();
+                java.util.Set<String> selected=new java.util.HashSet<>();
+                if(capture.getTablesJson()!=null&&!capture.getTablesJson().isBlank())for(String t:new com.fasterxml.jackson.databind.ObjectMapper().readValue(capture.getTablesJson(),String[].class))selected.add(t);
+                BigDecimal boundary=confirmed,soft=null;boolean complete=true;
+                try(PreparedStatement ps=c.prepareStatement(sql)) {
+                    ps.setQueryTimeout((int)Math.max(1,Math.min(120,(budgetMillis+999)/1000)));ps.setBigDecimal(1,confirmed);
+                    try(ResultSet rs=ps.executeQuery()) {while(rs.next()) {
+                        String op=rs.getString("OPERATION"),owner=rs.getString("SEG_OWNER"),name=rs.getString("TABLE_NAME");
+                        BigDecimal scn=rs.getBigDecimal("SCN"),committed=rs.getBigDecimal("COMMITTED_SCN");
+                        if("MISSING_SCN".equals(op))throw ApiException.bad("Oracle redo has a missing SCN range; capture checkpoint retained");
+                        if(capture.getSchemaName()!=null&&!capture.getSchemaName().equals(owner))continue;
+                        if(!selected.isEmpty()&&!selected.contains(owner+"."+name))continue;
+                        if("DDL".equals(op)&&scn.compareTo(confirmed)<=0)continue;
+                        if(!java.util.Set.of("INSERT","UPDATE","DELETE").contains(op)||rs.getInt("STATUS")!=0)throw ApiException.bad("Unsupported Oracle redo or schema change in capture scope; checkpoint retained for review");
+                        if(committed==null||committed.compareTo(confirmed)<=0)throw ApiException.bad("Oracle commit boundary is missing");
+                        if(soft!=null&&committed.compareTo(soft)>0){complete=false;break;}
+                        String rsid=rs.getString("RS_ID");long ssn=rs.getLong("SSN");
+                        long xid=transactionId(rs.getLong("XIDUSN"),rs.getLong("XIDSLT"),rs.getLong("XIDSQN"));
+                        StringBuilder redo=new StringBuilder(java.util.Objects.toString(rs.getString("SQL_REDO"),""));
+                        while(rs.getInt("CSF")==1){
+                            if(!rs.next()||!java.util.Objects.equals(rsid,rs.getString("RS_ID"))||ssn!=rs.getLong("SSN"))throw ApiException.bad("Incomplete Oracle redo continuation; checkpoint retained");
+                            redo.append(java.util.Objects.toString(rs.getString("SQL_REDO"),""));if(redo.length()>1048576)throw ApiException.bad("Oracle redo statement exceeds the supported size");
                         }
-                    }
+                        DecodedChange ch=parseRedo(op,owner,name,redo.toString());
+                        if(ch==null)throw ApiException.bad("Oracle redo could not be decoded");
+                        ch.lsn=committed.toPlainString();ch.xid=xid;ch.eventKey="oracle:"+committed+":"+xid+":"+rsid+":"+ssn;
+                        attachPk(ch,pkCache,ds);
+                        List<String> keys=pkCache.get(owner+"."+name);
+                        if(keys==null||keys.isEmpty()||ch.pk.size()!=keys.size()||ch.pk.values().stream().anyMatch(java.util.Objects::isNull))throw ApiException.bad("Oracle redo lacks a complete primary key for "+owner+"."+name+"; enable primary-key supplemental logging");
+                        if("UPDATE".equals(op)) {
+                            int set=indexOfKeyword(redo.toString().toLowerCase(Locale.ROOT)," set ",0),where=indexOfKeyword(redo.toString().toLowerCase(Locale.ROOT)," where ",0);
+                            if(set<0||where<0)throw ApiException.bad("Unsupported Oracle update redo");
+                            Map<String,String> changed=parsePairs(redo.substring(set+5,where),",");
+                            if(keys.stream().anyMatch(changed::containsKey))throw ApiException.bad("Oracle primary-key updates require a new baseline; checkpoint retained");
+                        }
+                        for(String key:keys)if(ch.pk.get(key).matches("(?is).*(?:TO_DATE|TO_TIMESTAMP|HEXTORAW|UNISTR)\\s*\\(.*"))throw ApiException.bad("Unsupported Oracle primary-key expression: "+key);
+                        out.add(ch);boundary=committed;
+                        if(out.size()>100000)throw ApiException.bad("Oracle commit group exceeds 100000 changes");
+                        if(out.size()>=maxChanges&&soft==null)soft=committed;
+                    }}
                 }
-            } finally {
-                endLogMiner(c);
-            }
-            if (reachedEnd) confirmedScn = endScn;
-            return new PollResult(out, confirmedScn.toPlainString(), reachedEnd);
-        } catch (ApiException e) {
-            throw e;
-        } catch (Exception e) {
-            throw ApiException.bad("Oracle CDC poll failed: " + rootMessage(e));
-        }
+                return new PollResult(out,(complete?endScn:boundary).toPlainString(),complete);
+            }finally{endLogMiner(c);}
+        }catch(ApiException e){throw e;}catch(Exception e){throw ApiException.bad("Oracle CDC failed; check LogMiner privileges, redo retention and connectivity. Checkpoint retained.");}
+    }
+
+    static long transactionId(long usn,long slot,long sequence){
+        if(usn<0||usn>65535||slot<0||slot>65535||sequence<0||sequence>0xffffffffL)throw ApiException.bad("Oracle transaction identity is outside the supported range");
+        return (usn<<48)|(slot<<32)|sequence;
+    }
+    static void requireContinuousReady(Connection c)throws java.sql.SQLException {
+        if(c.getMetaData().getDatabaseMajorVersion()<11)throw ApiException.bad("Oracle continuous capture requires Oracle 11g or later");
+        try(Statement s=c.createStatement();ResultSet r=s.executeQuery("SELECT LOG_MODE,SUPPLEMENTAL_LOG_DATA_MIN,SUPPLEMENTAL_LOG_DATA_PK FROM V$DATABASE")){
+            if(!r.next()||!"ARCHIVELOG".equals(r.getString(1))||"NO".equals(r.getString(2))||!"YES".equals(r.getString(3)))throw ApiException.bad("Oracle continuous sync requires ARCHIVELOG and database-level minimal plus primary-key supplemental logging");}
+        try(Statement s=c.createStatement();ResultSet r=s.executeQuery("SELECT VALUE FROM V$PARAMETER WHERE NAME='cluster_database'")){if(!r.next()||!"FALSE".equalsIgnoreCase(r.getString(1)))throw ApiException.bad("RAC capture is not qualified for continuous masked sync");}
+        if(c.getMetaData().getDatabaseMajorVersion()>=12)try(Statement s=c.createStatement();ResultSet r=s.executeQuery("SELECT CDB FROM V$DATABASE")){if(!r.next()||!"NO".equals(r.getString(1)))throw ApiException.bad("CDB/PDB LogMiner requires a container-aware adapter; use a non-CDB source for this route");}
+    }
+    record RedoRange(String file,BigDecimal first,BigDecimal next){}
+    static Set<String> coveringLogs(List<RedoRange> ranges,BigDecimal first,BigDecimal end){
+        ranges=new ArrayList<>(ranges);ranges.sort(java.util.Comparator.comparing(RedoRange::first));
+        BigDecimal covered=first;Set<String> files=new LinkedHashSet<>();
+        for(RedoRange range:ranges){if(range.next().compareTo(covered)<=0)continue;if(range.first().compareTo(covered)>0)break;files.add(range.file());covered=range.next();if(covered.compareTo(end)>0)return files;}
+        throw ApiException.bad("Oracle redo no longer covers the capture origin. Restore retained logs or create a new capture and masked baseline; checkpoint retained.");
+    }
+    private Set<String> qualifiedLogs(Connection c,BigDecimal first,BigDecimal end)throws Exception {
+        List<RedoRange> ranges=new ArrayList<>();
+        String sql="SELECT NAME,FIRST_CHANGE#,NEXT_CHANGE# FROM V$ARCHIVED_LOG WHERE NAME IS NOT NULL AND DELETED='NO' AND STANDBY_DEST='NO' AND RESETLOGS_CHANGE#=(SELECT RESETLOGS_CHANGE# FROM V$DATABASE) UNION ALL SELECT f.MEMBER,l.FIRST_CHANGE#,l.NEXT_CHANGE# FROM V$LOG l JOIN V$LOGFILE f ON f.GROUP#=l.GROUP#";
+        try(Statement s=c.createStatement();ResultSet r=s.executeQuery(sql)){while(r.next())ranges.add(new RedoRange(r.getString(1),r.getBigDecimal(2),r.getBigDecimal(3)));}
+        return coveringLogs(ranges,first,end);
     }
 
     // ------------------------------------------------------------------ LogMiner control
@@ -430,7 +455,7 @@ public class OracleCdcProvider implements CdcProvider {
 
     // ------------------------------------------------------------------ helpers
 
-    private Connection open(DataSourceEntity ds) throws Exception {
+    Connection open(DataSourceEntity ds) throws Exception {
         Properties p = new Properties();
         if (ds.getUsername() != null) p.setProperty("user", ds.getUsername());
         if (ds.getPassword() != null) p.setProperty("password", ds.getPassword());
@@ -473,7 +498,9 @@ public class OracleCdcProvider implements CdcProvider {
                 .append("GRANT SELECT ON SYS.V_$ARCHIVED_LOG TO ").append(user).append("; ")
                 .append("GRANT SELECT ON SYS.V_$LOG TO ").append(user).append("; ")
                 .append("GRANT SELECT ON SYS.V_$LOGFILE TO ").append(user).append("; ")
-                .append("GRANT SELECT ON SYS.V_$LOGMNR_CONTENTS TO ").append(user).append(";.");
+                .append("GRANT SELECT ON SYS.V_$LOGMNR_CONTENTS TO ").append(user).append("; ")
+                .append("GRANT SELECT ON SYS.V_$TRANSACTION TO ").append(user).append("; ")
+                .append("GRANT SELECT ON SYS.V_$PARAMETER TO ").append(user).append(";");
         return sql.toString();
     }
 

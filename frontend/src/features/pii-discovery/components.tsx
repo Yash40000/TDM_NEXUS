@@ -854,6 +854,7 @@ export function FindingsWorkspaceTable({
           <div className="pii-review-primary">
             <Text size="sm" fw={760} className="pii-review-column" title={row.columnName}>{row.columnName}</Text>
             <Text size="xs" c="dimmed">{row.dataType || 'type unknown'}</Text>
+            {row.reviewedAt && <Tooltip multiline w={320} label={`Imported by ${row.reviewedBy || 'reviewer'} at ${new Date(row.reviewedAt).toLocaleString()}${row.reviewNote ? ` — ${row.reviewNote}` : ''}`}><Text size="xs" c="dimmed">Spreadsheet reviewed{row.reviewNote ? `: ${row.reviewNote.slice(0, 60)}` : ''}</Text></Tooltip>}
             <SamplePreview key={`${row.id}:${row.discoveredAt || ''}`} available={row.sampleAvailable} label={`${row.tableName}.${row.columnName}`} load={canManage ? () => revealFindingSample(row.id) : undefined} />
             {row.contentFormat ? <Group gap={5} wrap="wrap" className="pii-structured-evidence">
               <Badge size="xs" variant="light" color={row.pathReviewRequired ? 'yellow' : 'teal'}>{row.contentFormat}</Badge>
@@ -1929,7 +1930,7 @@ function AddressGroupEditor({anchor,onSaved}:{anchor:DiscoveryFinding;onSaved:()
         {!columns.length ? <Button loading={busy} onClick={load}>Browse table columns</Button> : <>
           <IndianAddressOptionsControl value={options} onChange={setOptions} columns={columns} size="sm" />
           <Text fw={700}>Map replacement components to {anchor.tableName}</Text>
-          <Text size="xs" c="dimmed">Suggestions are based on column names. Review each mapping. Leave a component blank to keep that column's existing rule. Selected columns' rules will be replaced.</Text>
+          <Text size="xs" c="dimmed">Suggestions are based on column names. Review each mapping. Leave a component blank to keep that column&apos;s existing rule. Selected columns&apos; rules will be replaced.</Text>
           {indianAddressParts.map(part=><Select key={part.value} searchable clearable label={part.label} placeholder="Do not map" data={columns} value={mapping[part.value] || null} onChange={column=>setMapping({...mapping,[part.value]:column || ''})} comboboxProps={{withinPortal:true,zIndex:560}} />)}
           {duplicate && <Text c="red">Choose a different destination column for each component.</Text>}
           <IndianAddressPreview part="FULL" options={options}/>

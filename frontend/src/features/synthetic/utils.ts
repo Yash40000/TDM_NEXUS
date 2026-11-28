@@ -150,7 +150,8 @@ export function collectSyntheticPlan(draft: SyntheticDraft): SyntheticPlan {
             fkColumn: emptyToNull(column.fkColumn),
             sqlType: column.sqlType || sqlTypeForGenerator(column.generator),
             fkMin: positiveOrNull(column.fkMin),
-            fkMax: positiveOrNull(column.fkMax)
+            fkMax: positiveOrNull(column.fkMax),
+            keyColumn: column.fkTable ? null : emptyToNull(column.keyColumn)
           }))
       }))
       .filter((table) => table.name)
@@ -196,6 +197,7 @@ export function draftFromPlan(plan: SyntheticPlan): SyntheticDraft {
       sqlType: column.sqlType || sqlTypeForGenerator(column.generator || 'ALPHANUMERIC'),
       fkMin: column.fkMin ?? '',
       fkMax: column.fkMax ?? '',
+      keyColumn: column.keyColumn || '',
       typeLocked: false
     }))
   }));

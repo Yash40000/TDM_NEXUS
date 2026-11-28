@@ -36,6 +36,12 @@ There is no official issuance lookup or checksum verification for PAN here.
 Checksum-valid Aadhaar-like values may coincide with real identifiers. Never submit
 these outputs to production authentication, tax, payment, fax or messaging systems.
 
+A generated PAN in a unique or primary-key column takes a unique PAN number slot per row,
+so it stays a valid 10-character PAN in every execution mode, including partitions and
+INSERT runs into a table that already has rows. To give the same customer the same PAN in
+every row and table, set the PAN column's "Same value per" to the customer key. See
+[Unique and keyed values in synthetic generation](SYNTHETIC_UNIQUE_AND_KEYED_VALUES.md).
+
 ## Limits and remaining work
 
 - GSTIN preserves source state by default. Explicit `GST_STATE=state_code` reads an already-masked two-digit code; combine with `SURNAME=last_name` using a semicolon. Configure that code from a reviewed address-state mapping. No inference from arbitrary state names occurs.

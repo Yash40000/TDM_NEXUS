@@ -138,6 +138,13 @@ public final class PiiPatterns {
                 + "(?:[A-Z]{2}\\s+\\d{5}(?:-\\d{4})?|\\d{6}|[A-Z]{1,2}\\d[A-Z\\d]?\\s?\\d[A-Z]{2}|[A-Z]\\d[A-Z]\\s?\\d[A-Z]\\d))$");
         value("AADHAAR", "^[2-9]\\d{3}[ -]?\\d{4}[ -]?\\d{4}$");   // plus Verhoeff, see looksLikeAadhaar
         value("IN_PAN", "^[A-Z]{3}[ABCFGHJLPT][A-Z]\\d{4}[A-Z]$");
+        value("IN_IFSC", "^[A-Z]{4}0[A-Z0-9]{6}$");
+        value("IN_GSTIN", "^[0-9]{2}[A-Z]{3}[ABCFGHJLPT][A-Z][0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$");
+        // A VPA-shaped candidate, not an account-existence or PSP-directory check. Dotted domains remain email.
+        value("IN_UPI", "^[A-Za-z0-9][A-Za-z0-9._-]{1,255}@[A-Za-z][A-Za-z0-9-]{1,63}$");
+        value("IN_PASSPORT", "^[A-Z][0-9]{7}$");
+        value("IN_VOTER_ID", "^[A-Z]{3}[0-9]{7}$");
+        value("IN_DRIVING_LICENCE", "^[A-Z]{2}[0-9]{2}[12][0-9]{3}[0-9]{7}$");
         value("UK_NINO", "^(?!BG|GB|KN|NK|NT|TN|ZZ)[A-CEGHJ-PR-TW-Z][A-CEGHJ-NPR-TW-Z]\\s?\\d{2}\\s?\\d{2}\\s?\\d{2}\\s?[A-D]$");
         value("CA_SIN", "^[1-79]\\d{2}[ -]?\\d{3}[ -]?\\d{3}$");    // plus Luhn, see looksLikeSin
         value("IBAN", "^[A-Z]{2}\\d{2}[A-Z0-9]{10,30}$");
@@ -226,6 +233,55 @@ public final class PiiPatterns {
     /** The original, loose phone shape. Only used for columns whose name already says phone. */
     private static final Pattern LOOSE_PHONE = Pattern.compile("^\\+?[\\d().\\- ]{7,18}$");
     private static final Pattern SSN_SHAPE = Pattern.compile("^\\d{3}-\\d{2}-\\d{4}$");
+
+    /** Literal syntax only. No DNS or remote lookup; excludes six-group MAC addresses. */
+    public static boolean looksLikeIp(String value) {
+        if (value == null) return false;
+        String v = value.trim();
+        if (!v.contains(":")) return ipv4(v);
+        if (!v.matches("[0-9a-fA-F:.]+") || v.contains(":::")) return false;
+        if ((v.startsWith(":") && !v.startsWith("::")) || (v.endsWith(":") && !v.endsWith("::"))) return false;
+        if (v.contains(".")) {
+            int last = v.lastIndexOf(':');
+            if (!ipv4(v.substring(last + 1))) return false;
+            v = v.substring(0, last + 1) + "0:0";
+        }
+        int compressed = v.indexOf("::");
+        if (compressed >= 0 && compressed != v.lastIndexOf("::")) return false;
+        if (compressed < 0 && (v.startsWith(":") || v.endsWith(":"))) return false;
+        String[] groups = v.split(":", -1);
+        int count = 0;
+        for (String group : groups) {
+            if (group.isEmpty()) continue;
+            if (!group.matches("[0-9a-fA-F]{1,4}")) return false;
+            count++;
+        }
+        return compressed >= 0 ? count < 8 : count == 8;
+    }
+
+    private static boolean ipv4(String v) {
+        String[] parts = v.split("\\.", -1);
+        if (parts.length != 4) return false;
+        for (String p : parts) {
+            if (!p.matches("0|[1-9][0-9]{0,2}") || Integer.parseInt(p) > 255) return false;
+        }
+        return true;
+    }
+
+    /** Structural GSTIN + base-36 check digit; does not verify registration or issuance. */
+    public static boolean looksLikeGstin(String value) {
+        if (value == null || !VALUE_HINTS.get("IN_GSTIN").matcher(value).matches()) return false;
+        int state = Integer.parseInt(value.substring(0, 2));
+        if (!((state >= 1 && state <= 38) || state == 97 || state == 99)) return false;
+        String alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        int sum = 0, factor = 2;
+        for (int i = 13; i >= 0; i--) {
+            int product = alphabet.indexOf(value.charAt(i)) * factor;
+            sum += product / 36 + product % 36;
+            factor = 3 - factor;
+        }
+        return value.charAt(14) == alphabet.charAt((36 - sum % 36) % 36);
+    }
 
     /**
      * Phone value check. A value in a phone-named column may use any common phone shape, including

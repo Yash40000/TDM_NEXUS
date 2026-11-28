@@ -986,6 +986,12 @@ public class DiscoveryService {
             return weak;
         }
         LinkedHashSet<String> others = new LinkedHashSet<>(nameTypes);
+        if (Set.of("IN_IFSC", "IN_UPI", "IN_PASSPORT", "IN_VOTER_ID", "IN_DRIVING_LICENCE").contains(piiType)) {
+            if (nameTypes.isEmpty()) conf = Math.min(conf, 0.55);
+            evidence.add("format-only candidate; verify context before approving; no issuance or directory lookup");
+        } else if ("IN_GSTIN".equals(piiType)) {
+            evidence.add("GSTIN structure and check digit; registration not verified");
+        }
         hits.forEach((t, n) -> { if (n / (double) denominator >= VALUE_THRESHOLD) others.add(t); });
         others.remove(piiType);
         if (!others.isEmpty()) evidence.add("also matched " + String.join(", ", others));
@@ -1049,7 +1055,11 @@ public class DiscoveryService {
     private static Scored personNameEvidence(List<String> values, String category,
                                              java.util.function.Predicate<String> typeAllowed, int empty) {
         PersonNameSignal signal = personNameSignal(values, category);
-        if (signal == null || !typeAllowed.test(signal.type())) return null;
+        if (signal == null || signal.ratio() < 0.6 || !typeAllowed.test(signal.type())) return null;
+        // Single categorical words can also be surnames/given names (White, Christian, etc.).
+        Set<String> categories = Set.of("asian", "black", "white", "hindu", "christian", "muslim", "sikh",
+                "buddhist", "jewish", "atheist", "agnostic", "male", "female", "other", "unknown");
+        if (values.stream().allMatch(v -> categories.contains(v.trim().toLowerCase(Locale.ROOT)))) return null;
         String evidence = joinEvidence(List.of(signal.line(empty), "no column-name match; confirm before approving"));
         return new Scored(signal.type(), Math.min(0.65, 0.35 + 0.3 * signal.ratio()), redactSample(truncate(values.get(0))),
                 null, null, false, evidence, null);
@@ -1091,6 +1101,8 @@ public class DiscoveryService {
     static boolean valueMatches(String piiType, Pattern configuredPattern, String value,
                                 String columnName, Pattern configuredNamePattern, boolean numericColumn) {
         String type = normalizeType(piiType);
+        if ("IP_ADDRESS".equals(type)) return PiiPatterns.looksLikeIp(value);
+        if ("IN_GSTIN".equals(type)) return PiiPatterns.looksLikeGstin(value);
         if ("CREDIT_CARD".equals(type))
             return numericColumn ? PiiPatterns.looksLikeIssuedCard(value) : PiiPatterns.looksLikeCard(value);
         if ("IBAN".equals(type)) return PiiPatterns.looksLikeIban(value);

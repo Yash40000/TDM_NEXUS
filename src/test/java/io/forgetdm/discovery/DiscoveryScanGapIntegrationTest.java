@@ -44,7 +44,8 @@ class DiscoveryScanGapIntegrationTest {
             System.out.println("SKIP postgres: SCENARA_DISCOVERY_TEST_PG_URL not set");
             return;
         }
-        runAgainst("POSTGRES", url, null, null);
+        runAgainst("POSTGRES", url, System.getenv("SCENARA_DISCOVERY_TEST_PG_USER"),
+                System.getenv("SCENARA_DISCOVERY_TEST_PG_PASSWORD"));
     }
 
     private void runAgainst(String kind, String url, String user, String password) throws Exception {
@@ -178,7 +179,7 @@ class DiscoveryScanGapIntegrationTest {
                     "column review rows carry no sample");
         } finally {
             connections.destroy();
-            if (pg) try (Connection c = DriverManager.getConnection(url); Statement st = c.createStatement()) {
+            if (pg) try (Connection c = user == null ? DriverManager.getConnection(url) : DriverManager.getConnection(url, user, password); Statement st = c.createStatement()) {
                 st.execute("DROP SCHEMA " + schema + " CASCADE");
             }
         }

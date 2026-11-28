@@ -223,3 +223,42 @@ test('relationship failures do not render a reassuring empty graph', async ({ pa
   await expect(page.getByText('No catalog cycles reported', { exact: true })).toHaveCount(0);
   await expect(page.getByText('Catalog relationship diagram', { exact: true })).toHaveCount(0);
 });
+
+test('review spreadsheet previews before applying and reports the result', async ({ page }) => {
+  await setup(page);
+  const applied: boolean[] = [];
+  await page.route('**/api/discovery/review-workbook/**', async route => {
+    const apply = new URL(route.request().url()).searchParams.get('apply') === 'true';
+    applied.push(apply);
+    await route.fulfill({ contentType: 'application/json', body: JSON.stringify({
+      digest: 'review-digest', rows: 1, applied: apply, errors: [], changes: [
+        { row: 2, id: 1, table: 'customers', column: 'email', fromStatus: 'SUGGESTED', toStatus: 'APPROVED', fromType: 'EMAIL', toType: 'EMAIL', comment: 'Verified' }
+      ]
+    }) });
+  });
+  await page.getByRole('button', { name: 'Review spreadsheet', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Review findings in Excel' });
+  await expect(dialog.getByRole('button', { name: 'Download 3 findings (.xlsx)' })).toBeVisible();
+  await dialog.locator('input[type=file]').setInputFiles({ name: 'review.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: Buffer.from('mock workbook') });
+  await dialog.getByRole('button', { name: 'Preview uploaded decisions' }).click();
+  await expect(dialog.getByText('1 proposed decisions · 0 errors')).toBeVisible();
+  expect(applied).toEqual([false]);
+  await dialog.getByRole('button', { name: 'Apply 1 reviewed decisions' }).click();
+  await expect(dialog.getByText('Applied 1 review decisions. Existing policies were not changed.')).toBeVisible();
+  expect(applied).toEqual([false, true]);
+});
+
+test('workbook row errors prevent applying and readers cannot import', async ({ page }) => {
+  await setup(page);
+  await page.route('**/api/discovery/review-workbook/**', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify({
+    digest: 'bad', rows: 1, applied: false, changes: [], errors: ['Row 2: Finding changed since export; re-export and review it again']
+  }) }));
+  await page.getByRole('button', { name: 'Review spreadsheet', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Review findings in Excel' });
+  await dialog.locator('input[type=file]').setInputFiles({ name: 'review.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: Buffer.from('mock') });
+  await dialog.getByRole('button', { name: 'Preview uploaded decisions' }).click();
+  await expect(dialog.getByText('Row 2: Finding changed since export; re-export and review it again')).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Apply 0 reviewed decisions' })).toBeDisabled();
+  await setup(page, false);
+  await expect(page.getByRole('button', { name: 'Review spreadsheet', exact: true })).toHaveCount(0);
+});

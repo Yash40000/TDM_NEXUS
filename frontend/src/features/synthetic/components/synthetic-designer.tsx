@@ -1405,14 +1405,22 @@ function TableEditor({
     setEditingTable((current) => (current ? { ...current, ...patch } : current));
   };
   const updateEditingColumn = (columnIndex: number, patch: Partial<SyntheticColumn>) => {
-    setEditingTable((current) =>
-      current
-        ? {
-            ...current,
-            columns: current.columns.map((column, index) => (index === columnIndex ? { ...column, ...patch } : column))
+    setEditingTable((current) => {
+      if (!current) return current;
+      const previousName = current.columns[columnIndex]?.name.trim() || '';
+      const renamed = patch.name !== undefined && previousName !== '' && patch.name.trim() !== previousName;
+      return {
+        ...current,
+        columns: current.columns.map((column, index) => {
+          if (index === columnIndex) return { ...column, ...patch };
+          // Keep "same value per" settings pointing at a key column that was just renamed.
+          if (renamed && column.keyColumn && column.keyColumn.trim().toLowerCase() === previousName.toLowerCase()) {
+            return { ...column, keyColumn: patch.name?.trim() || null };
           }
-        : current
-    );
+          return column;
+        })
+      };
+    });
   };
   const closeTableEditor = () => {
     setBrowseTarget(null);
@@ -1565,7 +1573,13 @@ function TableEditor({
                   <thead>
                     <tr>
                       {/* Inline widths: the stylesheet's nth-child widths were written for separate Param 1 / Param 2 columns. */}
-                      <th style={{ width: '13%' }}>Column</th><th style={{ width: '15%' }}>Generator</th><th style={{ width: '19%' }}>Settings</th><th style={{ width: '9%' }}>SQL type</th><th style={{ width: '4%' }}>PK</th><th style={{ width: '14%' }}>FK table.column</th><th style={{ width: '10%' }}>Children min</th><th style={{ width: '10%' }}>Max</th><th style={{ width: '6%' }} />
+                      <th style={{ width: '12%' }}>Column</th><th style={{ width: '14%' }}>Generator</th><th style={{ width: '16%' }}>Settings</th>
+                      <th style={{ width: '12%' }}>
+                        <Tooltip multiline w={280} withArrow label="Rows with the same value in the chosen column get the same generated value, in this table and in any other table that uses the same generator, settings and seed. Example: PAN by CUSTOMER_ID.">
+                          <span>Same value per</span>
+                        </Tooltip>
+                      </th>
+                      <th style={{ width: '8%' }}>SQL type</th><th style={{ width: '4%' }}>PK</th><th style={{ width: '13%' }}>FK table.column</th><th style={{ width: '8%' }}>Children min</th><th style={{ width: '7%' }}>Max</th><th style={{ width: '6%' }} />
                     </tr>
                   </thead>
                   <tbody>
@@ -1594,6 +1608,21 @@ function TableEditor({
                                 title={column.name}
                                 context={{ ...paramContext, currentColumn: column.name }}
                                 onChange={(patch) => updateEditingColumn(columnIndex, patch)}
+                              />
+                            )}
+                          </td>
+                          <td>
+                            {column.fkTable ? (
+                              <Text size="xs" c="dimmed" px={4}>Parent value</Text>
+                            ) : (
+                              <Select
+                                aria-label={`Same value per, for ${column.name}`}
+                                placeholder="Each row"
+                                clearable
+                                searchable
+                                data={keyColumnOptions(editingTable.columns, columnIndex)}
+                                value={column.keyColumn || null}
+                                onChange={(value) => updateEditingColumn(columnIndex, { keyColumn: value || null })}
                               />
                             )}
                           </td>
@@ -1640,6 +1669,19 @@ function TableEditor({
       />
     </>
   );
+}
+
+/** Columns another column can follow: the table's other named columns that do not follow a key themselves. */
+function keyColumnOptions(columns: SyntheticColumn[], columnIndex: number) {
+  const current = columns[columnIndex];
+  const names = columns
+    .filter((column, index) => index !== columnIndex && column.name.trim() && !column.keyColumn)
+    .map((column) => column.name.trim());
+  // Keep a saved choice visible even if that column was removed, so the user sees what to fix.
+  if (current?.keyColumn && !names.some((name) => name.toLowerCase() === current.keyColumn!.toLowerCase())) {
+    names.push(current.keyColumn);
+  }
+  return Array.from(new Set(names));
 }
 
 type BrowseItem = {

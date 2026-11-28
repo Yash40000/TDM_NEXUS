@@ -42,6 +42,8 @@ export type SyntheticColumn = {
   sqlType?: string | null;
   fkMin?: number | string | null;
   fkMax?: number | string | null;
+  /** Another column of the same table: rows with the same value there get the same generated value here. */
+  keyColumn?: string | null;
   typeLocked?: boolean;
 };
 
@@ -97,6 +99,7 @@ export type SyntheticPlan = {
       sqlType?: string | null;
       fkMin?: number | null;
       fkMax?: number | null;
+      keyColumn?: string | null;
     }>;
   }>;
   seed: number;

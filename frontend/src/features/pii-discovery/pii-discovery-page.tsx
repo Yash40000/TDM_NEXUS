@@ -82,6 +82,7 @@ import {
   orderPiiTypes,
 } from './utils';
 import styles from './discovery-review.module.css';
+import { ReviewWorkbook } from './review-workbook';
 
 type DiscoveryWorkspace = 'overview' | 'findings' | 'columns' | 'impact' | 'history';
 type PolicyDrawer = 'browse' | 'create' | null;
@@ -747,7 +748,7 @@ export function PiiDiscoveryPage() {
                     <Text size="xs" c="dimmed">{dataSourceInput || 'No source'} / {schema || 'No schema'} - {reviewScopeLabel}</Text>
                   </div>
                 </Group>
-                <Group gap="xs" wrap="nowrap">
+                <Group gap="xs" wrap="wrap">
                   {workspace === 'findings' ? (
                     <Button
                       size="xs"
@@ -760,6 +761,10 @@ export function PiiDiscoveryPage() {
                     >
                       Download CSV
                     </Button>
+                  ) : null}
+                  {workspace === 'findings' && !selectedPolicy && canManage && dataSourceId && schema ? (
+                    <ReviewWorkbook key={`${dataSourceId}:${schema}`} source={dataSourceId} schema={schema}
+                      ids={visibleFindings.map(f => f.id)} onApplied={() => { void queryClient.invalidateQueries({ queryKey: ['discovery'] }); }} />
                   ) : null}
                 </Group>
               </header>

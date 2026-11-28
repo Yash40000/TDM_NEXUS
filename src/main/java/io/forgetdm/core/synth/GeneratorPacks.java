@@ -288,6 +288,28 @@ public final class GeneratorPacks {
         return new String(out);
     }
 
+    /** PAN slots that a row number can own: 26^3 letter series x serials 0001-9999. */
+    public static final long PAN_UNIQUE_SLOTS = 17_576L * 9_999L;   // 175,742,424
+
+    /**
+     * Rewrite a generated PAN so it is unique for its row number and still a valid PAN shape (AAAAA9999A).
+     * The row number picks one series/serial slot through a fixed one-to-one shuffle, so two rows never share
+     * a PAN, even across partition workers and retries, and no shared "seen" set is needed. The 4th, 5th and
+     * 10th letters are kept from the generated value, so the output stays varied. A row-number suffix cannot
+     * be used here because the column is only 10 characters and the loader cuts longer values to fit.
+     */
+    public static String uniquePan(String pan, long row) {
+        if (row < 1 || row > PAN_UNIQUE_SLOTS)
+            throw new IllegalArgumentException("A unique IN_PAN column can hold at most " + PAN_UNIQUE_SLOTS + " rows; row " + row + " is out of range");
+        String base = pan != null && pan.matches("[A-Z]{3}[PCHABGJLFT][A-Z][0-9]{4}[A-Z]") ? pan : "AAAPA0001A";
+        // 104,729 is prime and shares no factor with 2^3 * 3^2 * 11 * 13^3 * 101, so this is a bijection on the slots
+        long slot = Math.floorMod(104_729L * (row - 1) + 7_919L, PAN_UNIQUE_SLOTS);
+        long series = slot / 9_999L, serial = slot % 9_999L + 1;
+        String letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        return "" + letters.charAt((int) (series / 676)) + letters.charAt((int) (series / 26 % 26)) + letters.charAt((int) (series % 26))
+                + base.charAt(3) + base.charAt(4) + String.format(Locale.ROOT, "%04d", serial) + base.charAt(9);
+    }
+
     public static String nationalId(Random r, String type, boolean spaced) {
         if (Set.of("IN_GSTIN","IN_UPI","IN_MICR","IN_VID","IN_PASSPORT","IN_VOTER_ID","IN_DRIVING_LICENCE").contains(type))
             return IndianIdentifiers.generate(r, type);

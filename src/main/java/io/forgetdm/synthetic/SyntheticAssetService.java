@@ -398,7 +398,8 @@ public class SyntheticAssetService {
                         boolValue(effective.path("primaryKey"), false),
                         nullable(fkTable), nullable(fkColumn),
                         firstText(effective.path("sqlType").asText(null), "VARCHAR"),
-                        integerValue(effective.path("fkMin")), integerValue(effective.path("fkMax"))));
+                        integerValue(effective.path("fkMin")), integerValue(effective.path("fkMax")),
+                        null, nullableText(effective.path("keyColumn"))));
             }
             tables.add(new SyntheticGenService.GenTable(tableName, rows, columns));
         }
