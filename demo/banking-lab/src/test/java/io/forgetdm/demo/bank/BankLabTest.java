@@ -9,7 +9,7 @@ import java.util.concurrent.*;
 import static org.junit.jupiter.api.Assertions.*;
 import static io.forgetdm.demo.bank.Models.*;
 
-@SpringBootTest(webEnvironment=SpringBootTest.WebEnvironment.NONE,properties={"spring.datasource.url=jdbc:h2:mem:banktest;DB_CLOSE_DELAY=-1","lab.mode=bank","lab.jdbc-enabled=false"})
+@SpringBootTest(webEnvironment=SpringBootTest.WebEnvironment.NONE,properties={"spring.datasource.url=jdbc:h2:mem:banktest;DB_CLOSE_DELAY=-1","lab.mode=bank","lab.jdbc-enabled=false","lab.mainframe-dir=${java.io.tmpdir}/nexus-bank-test-${random.uuid}"})
 class BankLabTest {
     @Autowired BankStore bank;
     NexusDataFactory factory=new NexusDataFactory();

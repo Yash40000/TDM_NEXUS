@@ -20,6 +20,11 @@ macOS/Linux: `bash start-demo.sh` (requires `curl`). Open:
 
 * **Banking application:** http://127.0.0.1:19091
 * **Nexus demo workbench:** http://127.0.0.1:19092
+* **File-based legacy banking console:** http://127.0.0.1:19091/legacy.html
+
+### Mainframe-style file demo
+
+Complete a generation, masking or hybrid run in the workbench, then use **Legacy batch files** to prepare its account master and transaction file. Open the legacy console, review the decoded records, confirm processing and download acknowledgements, the updated master and reconciliation report. EBCDIC Cp037 fixed-length files and COMP-3 amounts use Nexus's shared COBOL copybook codecs. The simulator includes successful transactions, insufficient-funds rejection, malformed-file rejection and replay-safe recovery. See [MAINFRAME_DEMO.md](MAINFRAME_DEMO.md) for the walkthrough and limits. This is a local file-backed simulator, not a z/OS runtime.
 
 Stop with `stop-demo.ps1` / `bash stop-demo.sh`. Data is retained in `data/`; logs are under `logs/`. Start twice does not intentionally launch duplicate services. Port collisions are not resolved by killing unrelated processes. Windows startup verifies ownership of an existing process. On Unix an occupied healthy endpoint is left untouched; verify its identity yourself.
 

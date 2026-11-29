@@ -23,6 +23,8 @@ Open the bank at http://127.0.0.1:19091 and workbench at http://127.0.0.1:19092.
 
 ## Run the full Nexus platform
 
+The banking demo also includes a file-based legacy batch simulator at http://127.0.0.1:19091/legacy.html. Prepare files from a completed workbench run, then process and reconcile them in that console. `MAINFRAME_DEMO.md` covers EBCDIC files, COBOL copybooks, acknowledgements and recovery. This is a local simulator, not a z/OS runtime.
+
 The main platform is **source code**, not a prebuilt runtime in this archive. Java/Maven, Node and the platform's PostgreSQL metadata database are required. Follow `TDM_NEXUS/docs/enterprise/PORTABLE_WORKSPACE_MIGRATION.md` to restore the existing encrypted snapshot (requires the separately held original recovery key), or the project installation documentation for a fresh environment. Build the backend and install/build the frontend. No production credentials are supplied by the new banking demo.
 
 The full-platform connector script is `TDM_NEXUS/demo/banking-lab/register-with-nexus.ps1`. It registers the running H2 bank source/QA connections and creates an Entity Architecture draft through authenticated Nexus APIs. It does not bypass normal rules, publish policies or automatically run a full-platform self-service flow. This connector still needs live main-platform verification; the offline banking workbench uses actual Nexus engines with explicit form-driven requests.

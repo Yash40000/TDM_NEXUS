@@ -1,5 +1,11 @@
 # Verification record
 
+## File-based legacy banking extension
+
+On 29 November 2026, Maven verification passed all 12 Java tests (eight banking tests and four new legacy tests). New checks cover the shared EBCDIC/COMP-3 codec, strict length/encoding validation, masked identity consistency, accepted/rejected transactions, checksum corruption, malformed input with no bank writes, and simulated loss of the journal after bank commits followed by replay without duplicate debits.
+
+`mainframe-api.mjs` passed real HTTP journeys for generation, masking and hybrid data, plus truncated-file rejection, unchanged source data, artifact checksums, acknowledgement lengths, confirmation enforcement and repeated processing with unchanged balances. `mainframe-ui.cjs` passed workbench preparation, console review, confirmed processing, reconciliation and acknowledgement download in Edge; desktop and 390px layouts had no horizontal document overflow or JavaScript errors. This validates the local simulator, not a real mainframe installation.
+
 ## Just-in-time API / UI extension
 
 The updated Java build passed all eight existing backend tests. `on-demand-api.mjs` passed eight fresh-fixture cases (transfer and withdrawal × funded/boundary/zero/frozen), plus payload-only no-write checks, changed-request conflict rejection, concurrent same-request recovery, distinct account IDs across cases and invalid-request rejection. Payloads were sent directly to the bank HTTP API. `on-demand-ui.cjs` passed four fresh-fixture browser cases; generated values prefilled the bank UI, transactions were submitted through its button, successful balances and replay were checked, and expected negative responses were verified. The workbench's prepare → API execution controls also passed. Evidence is saved under `test-kit/evidence/on-demand-*`.

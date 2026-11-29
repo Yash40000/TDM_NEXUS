@@ -1,0 +1,5 @@
+       01 ACKNOWLEDGEMENT-RECORD.
+          05 TRANSACTION-ID PIC X(80).
+          05 RESULT PIC X(8).
+          05 CODE PIC X(16).
+          05 BALANCE PIC S9(9)V99 COMP-3.

@@ -1,0 +1,6 @@
+       01 TRANSACTION-RECORD.
+          05 TRANSACTION-ID PIC X(80).
+          05 FROM-ACCOUNT PIC X(80).
+          05 TO-ACCOUNT PIC X(80).
+          05 OPERATION PIC X(8).
+          05 AMOUNT PIC S9(9)V99 COMP-3.
