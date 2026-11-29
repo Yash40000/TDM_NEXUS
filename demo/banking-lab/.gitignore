@@ -1,0 +1,9 @@
+/target/
+/data/
+/logs/
+/evidence/
+/node_modules/
+/test-results/
+/playwright-report/
+/test-kit/evidence/
+/test-kit/node_modules/

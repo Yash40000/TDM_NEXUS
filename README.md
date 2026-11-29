@@ -1,10 +1,12 @@
 # Scenara — Intelligent Test Data & Automation
 
 Current project repository: [Yash40000/TDM_NEXUS](https://github.com/Yash40000/TDM_NEXUS).
+Download the [complete Nexus source + runnable banking demo ZIP from Releases](https://github.com/Yash40000/TDM_NEXUS/releases/latest). See [what the complete download contains and how to start it](docs/COMPLETE_BANKING_DOWNLOAD.md). Repository access is required because this repository is private.
 For another Windows laptop, use Git LFS and the [portable workspace migration guide](docs/enterprise/PORTABLE_WORKSPACE_MIGRATION.md). A source ZIP alone does not restore saved architectures, flows or local demo databases; the encrypted state bundle also needs its separately transferred recovery key.
 
 ## Latest updates
 
+- [Portable banking demo](demo/banking-lab/README.md): separate Meridian Bank and Nexus engine workbench, H2 source/QA data, seven generation/masking/hybrid journeys and API/UI tests. Includes a full-platform connector installer; the offline demo does not require the main platform database.
 - [Continuous masked CDC sync](docs/enterprise/CDC_CONTINUOUS_MASKED_SYNC.md): PostgreSQL-to-PostgreSQL and the limited Oracle-to-Oracle route, with setup requirements, recovery behavior and validation limits.
 - [PII Excel review](docs/enterprise/PII_OFFLINE_REVIEW.md): export findings for review and import reviewed decisions with validation.
 - [Value-based PII discovery](docs/enterprise/DISCOVERY_VALUE_ONLY_AFTER_FIXES.md): detection improvements and evidence boundaries.

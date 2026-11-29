@@ -4,3 +4,4 @@ scripts/release/** text eol=lf
 frontend/Dockerfile text eol=lf
 frontend/.dockerignore text eol=lf
 portable-state/*.enc filter=lfs diff=lfs merge=lfs -text
+demo/banking-lab/*.sh text eol=lf
