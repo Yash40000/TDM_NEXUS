@@ -6,7 +6,7 @@ For another Windows laptop, use Git LFS and the [portable workspace migration gu
 
 ## Latest updates
 
-- [Portable banking demo](demo/banking-lab/README.md): separate Meridian Bank and Nexus engine workbench, H2 source/QA data, seven generation/masking/hybrid journeys and API/UI tests. Includes a full-platform connector installer; the offline demo does not require the main platform database.
+- [Portable banking demo](demo/banking-lab/README.md): separate Meridian Bank and Nexus engine workbench, H2 source/QA data, seven generation/masking/hybrid journeys and just-in-time fixtures for API payloads and UI transactions. Includes a full-platform connector installer; the offline demo does not require the main platform database.
 - [Continuous masked CDC sync](docs/enterprise/CDC_CONTINUOUS_MASKED_SYNC.md): PostgreSQL-to-PostgreSQL and the limited Oracle-to-Oracle route, with setup requirements, recovery behavior and validation limits.
 - [PII Excel review](docs/enterprise/PII_OFFLINE_REVIEW.md): export findings for review and import reviewed decisions with validation.
 - [Value-based PII discovery](docs/enterprise/DISCOVERY_VALUE_ONLY_AFTER_FIXES.md): detection improvements and evidence boundaries.

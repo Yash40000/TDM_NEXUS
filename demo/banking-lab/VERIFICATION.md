@@ -1,5 +1,9 @@
 # Verification record
 
+## Just-in-time API / UI extension
+
+The updated Java build passed all eight existing backend tests. `on-demand-api.mjs` passed eight fresh-fixture cases (transfer and withdrawal × funded/boundary/zero/frozen), plus payload-only no-write checks, changed-request conflict rejection, concurrent same-request recovery, distinct account IDs across cases and invalid-request rejection. Payloads were sent directly to the bank HTTP API. `on-demand-ui.cjs` passed four fresh-fixture browser cases; generated values prefilled the bank UI, transactions were submitted through its button, successful balances and replay were checked, and expected negative responses were verified. The workbench's prepare → API execution controls also passed. Evidence is saved under `test-kit/evidence/on-demand-*`.
+
 Tested locally on Windows with Java 21, H2 2.3.232 and Microsoft Edge on 29 November 2026.
 
 * Eight Java integration tests passed: deterministic generation, consistent masking, import replay/conflict, late-collision rollback, transfer/replay, negative/frozen/missing account checks, concurrent withdrawals, source-preserving QA reset.

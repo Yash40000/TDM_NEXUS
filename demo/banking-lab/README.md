@@ -109,6 +109,40 @@ The bounded performance smoke test makes 100 read-only summary requests with fou
 
 ## API contract
 
+### Just-in-time API and UI transaction fixtures
+
+In the workbench, **Fresh data → API payload or transaction UI** creates data at test time. Choose transfer/withdrawal and a funded, boundary, zero-balance or frozen-account scenario. **Generate payload only** writes a saved fixture but no bank rows. **Prepare fresh QA test data** explicitly provisions its prerequisite customer/accounts through the bank import API. The transaction itself is not submitted until you click **Send payload to bank API** or submit the prefilled banking UI.
+
+Tests can request data directly, without preparing a CSV or knowing any account IDs:
+
+```javascript
+const fixture = await fetch('http://127.0.0.1:19092/api/fixtures', {
+  method: 'POST', headers: {'Content-Type': 'application/json'},
+  body: JSON.stringify({requestId: crypto.randomUUID(), operation: 'transfer',
+    scenario: 'STANDARD', delivery: 'HYDRATE_QA'})
+}).then(r => r.json());
+// fixture.payload contains fresh requestId, accountId, destinationId and generated amount.
+const result = await fetch('http://127.0.0.1:19091' + fixture.path, {
+  method: 'POST', headers: {'Content-Type': 'application/json'},
+  body: JSON.stringify(fixture.payload)
+});
+// In a Playwright test instead: await page.goto(fixture.uiUrl);
+// Review generated fields, then click Submit transaction through the browser.
+```
+
+Run from `test-kit`:
+
+```powershell
+node on-demand-api.mjs
+node on-demand-ui.cjs
+```
+
+The API suite requests a new fixture immediately before each transfer/withdrawal test, passes the returned JSON directly to the bank, and checks status/balances/replay across all four scenarios. The UI suite provisions a fresh fixture before each browser case and creates the transaction **through the UI**, including negative cases. It never picks an unrelated existing account. These use actual Nexus generators inside the local demo runtime, not a new main-platform production endpoint.
+
+`POST /api/fixtures` requires a client-generated `requestId`, `operation` (`transfer`/`withdraw`), `scenario` and `delivery` (`PAYLOAD_ONLY`/`HYDRATE_QA`); `seed` is optional. Each new request ID creates fresh record IDs. Retry the **same request and ID** after a timeout to recover the same frozen fixture; conflicting changes return HTTP 409. Use a new ID for each new independent test. No automatic unbounded retries. QA capacity remains 500 customers. `GET /api/fixtures/{requestId}` retrieves the saved payload and most recent API execution evidence. `POST /api/fixtures/{requestId}/execute` submits only that saved payload to the fixed demo bank endpoint and checks HTTP status and balances; it does not accept an arbitrary destination or body. Successful repeats use the same banking transaction ID and cannot debit twice. After a QA reset, create a fresh fixture. Payload-only fixtures contain new IDs whose prerequisite bank records have not been created.
+
+Use either API or UI for a fixture's first transaction; switching to the other with the same transaction ID demonstrates replay, not a second new transaction. The `uiUrl` pre-fills fictional data only and never auto-submits. Saved execution evidence records actual HTTP results, not assumed test success.
+
 * Workbench `POST /api/plans`: `{ "mode":"HYBRID", "count":35, "seed":2026, "status":"ACTIVE", "scenario":"STANDARD", "requirement":"Regression test data" }`
 * `POST /api/runs/{id}/launch`: `{ "reviewed":true }`
 * `GET /api/runs/{id}` and `GET /api/runs` — persistent status/events/history.

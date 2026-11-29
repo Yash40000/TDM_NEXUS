@@ -1,1 +1,1 @@
-{"name":"nexus-banking-demo-tests","private":true,"scripts":{"api":"node api-regression.mjs","performance":"node bounded-performance.mjs","ui":"node ui-regression.cjs"},"devDependencies":{"playwright":"1.61.1"}}
+{"name":"nexus-banking-demo-tests","private":true,"scripts":{"api":"node api-regression.mjs","performance":"node bounded-performance.mjs","ui":"node ui-regression.cjs","on-demand-api":"node on-demand-api.mjs","on-demand-ui":"node on-demand-ui.cjs"},"devDependencies":{"playwright":"1.61.1"}}
