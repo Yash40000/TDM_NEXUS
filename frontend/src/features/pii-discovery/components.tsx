@@ -1748,6 +1748,10 @@ function ParamEditors({
   columns?: string[];
 }) {
   const [lookupOpen, setLookupOpen] = useState(false);
+  if (fn && ['FIRST_NAME', 'MIDDLE_NAME', 'LAST_NAME', 'FULL_NAME', 'COMPANY'].includes(fn)) return <Stack gap="sm" style={{ width: '100%', minWidth: 240 }}>
+    <ParamControl functionName={fn} index={1} value={param1} onChange={value => onParam(1, value)} columns={columns} size="sm" />
+    <ParamControl functionName={fn} index={2} value={param2} onChange={value => onParam(2, value)} columns={columns} size="sm" />
+  </Stack>;
   if (fn === 'ADDRESS_IN') return <Stack gap="sm" style={{ width: '100%', minWidth: 240 }}>
     <ParamControl functionName={fn} index={1} value={param1} onChange={value => onParam(1, value)} size="sm" />
     <ParamControl functionName={fn} index={2} value={param2} onChange={value => onParam(2, value)} columns={columns} size="sm" />

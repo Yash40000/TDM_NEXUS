@@ -139,7 +139,9 @@ public class EntityRuleCatalogService {
 
     private static Metadata maskingMetadata(String name) {
         return switch (name) {
-            case "FIRST_NAME", "MIDDLE_NAME", "LAST_NAME", "COMPANY", "ADDRESS_STREET" -> m("Identity", "Deterministic substitution using the built-in " + label(name).toLowerCase(Locale.ROOT) + " seed list.", "TEXT", "Sample person", p(1, "Output case", false, "AS_IS, UPPER, LOWER or TITLE"), p(2, "Output case override", false, "AS_IS"));
+            case "COMPANY" -> m("Identity", "Consistent company substitution; choose the original or expanded fictional catalogue. Not a uniqueness guarantee.", "TEXT", "Example Company", p(1, "Company catalogue", false, "CATALOG_V2 (optional)"), p(2, "Output case", false, "AS_IS"));
+            case "FIRST_NAME", "MIDDLE_NAME", "LAST_NAME" -> m("Identity", "Deterministic substitution using the built-in " + label(name).toLowerCase(Locale.ROOT) + " seed list.", "TEXT", "Sample person", p(1, "Output case", false, "AS_IS, UPPER, LOWER or TITLE"), p(2, "Locale / output case", false, "LOCALE_IN, LOCALE_IN_V2 or AS_IS"));
+            case "ADDRESS_STREET" -> m("Identity", "Deterministic street substitution.", "TEXT", "12 Example Street", p(1, "Output case", false, "AS_IS"), p(2, "Output case override", false, "AS_IS"));
             case "FULL_NAME" -> m("Identity", "Compose masked name parts; linked fields require consistent domains and row context.", "TEXT", "Alex Morgan", p(1, "Name order", false, "FIRST LAST"), p(2, "Output case", false, "AS_IS"));
             case "EMAIL" -> m("Identity", "Rebuild an email address with a safe test domain by default. Domain-preservation options need explicit privacy review.", "TEXT", "alex.morgan@example.test", p(1, "Email mode", false, "NAME_SAFE"), p(2, "Domain handling", false, "SAFE_DOMAIN"));
             case "PHONE" -> m("Identity", "Mask telephone digits with configurable country and area-code handling.", "TEXT", "+1 (202) 555-0142", p(1, "Phone mode", false, "FORMAT_PRESERVE"), p(2, "Country handling", false, "PRESERVE_COUNTRY"));

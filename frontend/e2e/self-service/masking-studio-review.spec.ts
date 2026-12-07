@@ -1,6 +1,6 @@
 import { expect, test, type Page, type Route } from '@playwright/test';
 
-async function setup(page: Page, preview?: (route: Route) => Promise<void>, manage = true) {
+async function setup(page: Page, preview?: (route: Route) => Promise<void>, manage = true, functions = ['EMAIL', 'FIXED', 'NULLIFY']) {
   const writes: Array<{ path: string; body: Record<string, unknown> }> = [];
   await page.route('**/api/**', async route => {
     const path = new URL(route.request().url()).pathname;
@@ -15,7 +15,7 @@ async function setup(page: Page, preview?: (route: Route) => Promise<void>, mana
       return reply({ id: 2 });
     }
     if (path === '/api/auth/me') return reply({ authenticated: true, user: { username: 'studio-test', permissions: manage ? ['admin.all'] : ['policy.read'] } });
-    if (path === '/api/policies/functions') return reply(['EMAIL', 'FIXED', 'NULLIFY']);
+    if (path === '/api/policies/functions') return reply(functions);
     if (path === '/api/policies') return reply([{ id: 1, name: 'Sample privacy policy', schemaName: 'public', status: 'DRAFT' }]);
     return reply([]);
   });
@@ -23,6 +23,27 @@ async function setup(page: Page, preview?: (route: Route) => Promise<void>, mana
   await expect(page.getByRole('heading', { name: 'Function library', exact: true })).toBeVisible();
   return writes;
 }
+
+test('expanded Indian and company catalogues are selectable and sent explicitly to preview', async ({ page }) => {
+  const writes = await setup(page, undefined, true, ['FIRST_NAME', 'MIDDLE_NAME', 'LAST_NAME', 'FULL_NAME', 'COMPANY']);
+  await page.getByRole('button', { name: 'Configure FIRST_NAME', exact: true }).click();
+  await page.getByRole('textbox', { name: 'Name locale / output case', exact: true }).click();
+  await page.getByRole('option', { name: 'Indian Latin names · expanded version 2', exact: true }).click();
+  await page.getByRole('textbox', { name: 'Sample 1', exact: true }).fill('Arjun');
+  await page.getByRole('button', { name: 'Preview 1 sample', exact: true }).click();
+  await expect.poll(() => writes.some(w => w.path === '/api/policies/preview' && w.body.param2 === 'LOCALE_IN_V2')).toBe(true);
+  await expect(page.getByText(/Characters: 5 →/)).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Configure COMPANY', exact: true }).click();
+  await page.getByRole('textbox', { name: 'Company catalogue', exact: true }).click();
+  await page.getByRole('option', { name: 'Expanded fictional companies · version 2', exact: true }).click();
+  await page.getByRole('textbox', { name: 'Sample 1', exact: true }).fill('Example');
+  await page.getByRole('button', { name: 'Preview 1 sample', exact: true }).click();
+  await expect.poll(() => writes.some(w => w.path === '/api/policies/preview' && w.body.param1 === 'CATALOG_V2')).toBe(true);
+  await page.getByRole('switch', { name: 'Normalize common company suffixes', exact: true }).check();
+  await page.getByRole('button', { name: 'Preview 1 sample', exact: true }).click();
+  await expect.poll(() => writes.some(w => w.path === '/api/policies/preview' && w.body.param1 === 'CATALOG_V2;NORMALIZE=LEGAL_V1')).toBe(true);
+});
 
 test('preview invalidates after every edit and late responses cannot replace a new configuration', async ({ page }) => {
   let release!: () => void;

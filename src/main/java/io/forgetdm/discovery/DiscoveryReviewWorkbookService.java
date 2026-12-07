@@ -54,6 +54,14 @@ public class DiscoveryReviewWorkbookService {
             editable.setFillPattern(FillPatternType.SOLID_FOREGROUND);
             Row head=sheet.createRow(0);
             for(int col=0;col<HEADERS.size();col++) { head.createCell(col).setCellValue(HEADERS.get(col));head.getCell(col).setCellStyle(header); }
+            // Append informational columns without shifting the signed review/import fields.
+            List<String> extraHeaders=List.of("Data type", "Declared size", "PII assessment");
+            for(int col=0;col<extraHeaders.size();col++) {
+                head.createCell(14+col).setCellValue(extraHeaders.get(col));head.getCell(14+col).setCellStyle(header);
+            }
+            Map<String,List<Map<String,Object>>> metadata=new LinkedHashMap<>();
+            for(var e:findings) if(!metadata.containsKey(e.getTableName()))
+                metadata.put(e.getTableName(),sources.columns(source,schema,e.getTableName()));
             int index=1;
             for(var e:findings) {
                 Row row=sheet.createRow(index++);
@@ -64,9 +72,30 @@ public class DiscoveryReviewWorkbookService {
                     row.createCell(col,CellType.STRING).setCellValue(values.get(col));
                     if(col>=11)row.getCell(col).setCellStyle(editable);
                 }
+                var column=metadata.get(e.getTableName()).stream()
+                        .filter(c->e.getColumnName().equals(c.get("column"))).findFirst().orElse(Map.of());
+                row.createCell(14).setCellValue(nz(e.getDataType()));
+                row.createCell(15).setCellValue(Objects.toString(column.get("size"),"UNKNOWN"));
+                row.createCell(16).setCellValue(assessment(e));
             }
-            sheet.createFreezePane(5,1); sheet.setAutoFilter(new org.apache.poi.ss.util.CellRangeAddress(0,index-1,0,13));
-            for(int col=0;col<14;col++)sheet.setColumnWidth(col,(col==9||col==13?60:col==5?18:25)*256);
+            sheet.createFreezePane(5,1); sheet.setAutoFilter(new org.apache.poi.ss.util.CellRangeAddress(0,index-1,0,16));
+            for(int col=0;col<17;col++)sheet.setColumnWidth(col,(col==9||col==13?60:col==5?18:25)*256);
+            Sheet inventory=book.createSheet("Table column inventory");
+            List<String> inventoryHeaders=List.of("Schema","Table","Column","Data type","Declared size","PII assessment","PII category","Review status");
+            Row inventoryHead=inventory.createRow(0);
+            for(int col=0;col<inventoryHeaders.size();col++){inventoryHead.createCell(col).setCellValue(inventoryHeaders.get(col));inventoryHead.getCell(col).setCellStyle(header);inventory.setColumnWidth(col,28*256);}
+            List<ClassificationEntity> allFindings=repo.findByDataSourceIdAndSchemaName(source,schema);
+            int inventoryIndex=1;
+            for(var table:metadata.entrySet()) for(var column:table.getValue()) {
+                if(inventoryIndex>MAX_ROWS)throw ApiException.bad("Table inventory exceeds 5000 columns. Export fewer tables at a time.");
+                String name=Objects.toString(column.get("column"),"");
+                var finding=allFindings.stream().filter(e->table.getKey().equals(e.getTableName())&&name.equals(e.getColumnName())).findFirst().orElse(null);
+                List<String> values=List.of(nz(schema),table.getKey(),name,Objects.toString(column.get("type"),"UNKNOWN"),
+                        Objects.toString(column.get("size"),"UNKNOWN"),finding==null?"NOT CLASSIFIED":assessment(finding),
+                        finding==null?"":finding.getPiiType(),finding==null?"NO FINDING":finding.getStatus());
+                Row row=inventory.createRow(inventoryIndex++);for(int col=0;col<values.size();col++)row.createCell(col,CellType.STRING).setCellValue(values.get(col));
+            }
+            inventory.createFreezePane(3,1);
             var helper=sheet.getDataValidationHelper();
             var validation=helper.createValidation(helper.createExplicitListConstraint(new String[]{"KEEP","PII","NOT_PII","REVIEW"}),
                     new CellRangeAddressList(1,index-1,11,11));
@@ -80,13 +109,21 @@ public class DiscoveryReviewWorkbookService {
                     "Save as .xlsx, upload, inspect preview, then Apply. Existing policies and source/target data are not modified.",
                     "Stale or invalid rows block the entire import. Deleted rows are ignored; added findings are not supported. Refresh and re-export after a rescan.",
                     "Maximum 5000 findings and 2 MB uploaded XLSX. CSV reports are separate and cannot be imported here.",
-                    "Rejected manual marks are removed, matching online review; their review event is recorded in the audit trail."};
+                    "Rejected manual marks are removed, matching online review; their review event is recorded in the audit trail.",
+                    "Data type, declared size and PII assessment are informational. Declared size is JDBC column size (characters or numeric precision), not observed value length.",
+                    "Table column inventory includes every current column in the tables selected for this export, not every table in the schema. It uses current metadata and current findings, not a historical scan snapshot.",
+                    "NOT CLASSIFIED means no finding exists; it does not prove the column was scanned or contains no PII. NO means a reviewer rejected the finding; REVIEW means it is unconfirmed.",
+                    "Inventory edits are not imported. Mark previously unclassified columns in online column review, then export them for offline decisions."};
             for(int i=0;i<lines.length;i++)instructions.createRow(i).createCell(0).setCellValue(lines[i]);instructions.setColumnWidth(0,120*256);
             Sheet types=book.createSheet("PII types");int t=0;for(String type:discovery.piiTypeCatalog())types.createRow(t++).createCell(0).setCellValue(type);
             types.setColumnWidth(0,35*256);book.write(out);
+            if(out.size()>MAX_BYTES)throw ApiException.bad("Workbook exceeds the 2 MB import limit. Export fewer tables or findings.");
             audit.log(actor(),"DISCOVERY_REVIEW_EXPORTED","source="+source+", findings="+findings.size());
             return new Export("pii-review-"+source+".xlsx",Base64.getEncoder().encodeToString(out.toByteArray()),findings.size());
         } catch(IOException e) { throw ApiException.bad("Could not create the review workbook."); }
+    }
+    private static String assessment(ClassificationEntity finding) {
+        return switch(finding.getStatus()){case "APPROVED"->"YES";case "REJECTED"->"NO (REVIEWER DECISION)";default->"REVIEW";};
     }
 
     @Transactional

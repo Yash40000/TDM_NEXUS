@@ -11,6 +11,11 @@ public class DataSourceEntity {
     @Column(nullable = false, unique = true) private String name;
     @Column(nullable = false) private String kind;        // POSTGRES | H2 | DB2 | DB2UDB | ORACLE | SQLSERVER | GENERIC
     @Column(name = "jdbc_url", nullable = false) private String jdbcUrl;
+    @Column(name = "schema_scope", length = 128) private String schemaScope;
+    @com.fasterxml.jackson.annotation.JsonIgnore private transient boolean schemaScopeProvided;
+    public String getSchemaScope() { return schemaScope; }
+    public void setSchemaScope(String value) { schemaScope = value == null || value.isBlank() ? null : value.trim(); schemaScopeProvided = true; }
+    @com.fasterxml.jackson.annotation.JsonIgnore public boolean isSchemaScopeProvided() { return schemaScopeProvided; }
     private String username;
     @JsonProperty(access = JsonProperty.Access.WRITE_ONLY)
     private String password;

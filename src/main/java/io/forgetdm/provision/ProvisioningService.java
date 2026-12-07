@@ -5038,7 +5038,7 @@ public class ProvisioningService {
             if (sameIgnoreCase(sourceTable, targetTable)) {
                 throw ApiException.bad("Source and target resolve to the same table "
                         + q(sourceSchema, sourceTable)
-                        + ". Choose a different target data source, schema, or target table before provisioning.");
+                        + ". Use loadAction IN_PLACE to mask this table directly, or choose a different target data source, schema, or target table for a copy. Replace/delete preparation cannot safely copy a table onto itself.");
             }
         }
     }
@@ -5922,7 +5922,12 @@ public class ProvisioningService {
         try {
             if (isCharacterType(sqlType)) {
                 if (!(value instanceof CharSequence text) || size <= 0 || isUnboundedTextType(sqlType)) return value;
-                return truncateCodePoints(text.toString(), size);
+                String output = text.toString();
+                int length = output.codePointCount(0, output.length());
+                if (length > size) throw ApiException.bad("Masked value for target " + target
+                        + " has " + length + " characters; column capacity is " + size
+                        + ". Choose a length-preserving rule or increase target capacity. Values are not silently truncated.");
+                return output;
             }
             if (value instanceof String text) {
                 String trimmed = text.trim();
@@ -5982,11 +5987,6 @@ public class ProvisioningService {
     private static boolean isUnboundedTextType(int sqlType) {
         return sqlType == Types.LONGVARCHAR || sqlType == Types.LONGNVARCHAR
                 || sqlType == Types.CLOB || sqlType == Types.NCLOB || sqlType == Types.SQLXML;
-    }
-
-    private static String truncateCodePoints(String value, int maxCodePoints) {
-        if (maxCodePoints <= 0 || value.codePointCount(0, value.length()) <= maxCodePoints) return value;
-        return value.substring(0, value.offsetByCodePoints(0, maxCodePoints));
     }
 
     private static String jdbcTypeName(int sqlType) {

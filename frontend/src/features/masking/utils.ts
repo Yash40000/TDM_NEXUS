@@ -24,7 +24,7 @@ export const maskParamMeta: Record<string, [string | null, string | null]> = {
   PHONE: ['Phone mode', 'Phone handling'],
   SSN: ['SSN mode', 'SSN format'],
   CREDIT_CARD: ['Card mode', 'Card format'],
-  COMPANY: [null, 'Output case'],
+  COMPANY: ['Company catalogue', 'Output case'],
   ADDRESS_STREET: [null, 'Output case'],
   ADDRESS_US: ['Address part', 'Address options'],
   ADDRESS_IN: ['Indian address part', 'Indian address options'],
@@ -188,6 +188,12 @@ const optionSets: Record<string, Array<string | [string, string]>> = {
 };
 
 export const scriptSamples = [
+  {
+    name: "aadhaar-invalid-test-token",
+    flavour: "Test-only",
+    description: "T + eleven digits; intentionally invalid Aadhaar. Requires a text column. Unique only with distinct row indexes and disjoint offsets; not source-keyed.",
+    luaSource: "-- Deliberately invalid Aadhaar test token for TEXT columns only.\n-- param = non-negative starting offset; use disjoint ranges across jobs.\n-- Unique only for distinct rowIndex values in the allocated range; not source-keyed.\nif value == nil or value == \"\" then return value end\nlocal offset = 0\nif param ~= nil and param ~= \"\" then offset = tonumber(param) end\nif offset == nil or offset < 0 or offset ~= math.floor(offset) then error(\"Starting offset must be a non-negative integer\") end\nlocal r = tonumber(rowIndex)\nif r == nil or r < 1 or r ~= math.floor(r) then error(\"A distinct 1-based row index is required\") end\nlocal capacity = 100000000000\nif offset >= capacity or r > capacity - offset then error(\"Aadhaar test-token range exhausted\") end\nlocal n = ((offset + r - 1) * 3 + 7919) % capacity\n-- Keep T intact: this is NOT a valid Aadhaar and cannot be used for positive validation.\nreturn \"T\" .. string.format(\"%011d\", n)"
+  },
   {
     name: "pan-invalid-test-token",
     flavour: "Test-only",

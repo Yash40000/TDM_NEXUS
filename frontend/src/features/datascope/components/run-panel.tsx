@@ -218,7 +218,7 @@ export function RunPanel({
         notifications.show({
           color: 'red',
           title: 'Source and target are the same table',
-          message: `${selfLoad.tableName}: choose a different target data source, schema, or target table.`
+          message: `${selfLoad.tableName}: choose “In-place mask (source itself!)” to mask this table directly, or select a different target table for a copy. Replace/delete preparation cannot safely copy a table onto itself.`
         });
         return null;
       }

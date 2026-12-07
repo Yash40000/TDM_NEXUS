@@ -44,6 +44,16 @@ class DiscoveryGapCoverageTest {
         assertEquals("COMPANY", type("company", List.of("Acme Ltd", "Globex", "Initech")));
     }
 
+    @Test void clientQuestionnaireColumnAbbreviationsAreCovered() {
+        assertEquals("FIRST_NAME", type("FRST_NM", List.of("Priya", "James", "Maria")));
+        assertEquals("USERNAME", type("USR_NM", List.of("jdoe", "asmith", "rpatel")));
+        for(String column:List.of("PHN_NMBR","PH_NM"))
+            assertEquals("PHONE",type(column,List.of("(513) 555-0142","(614) 555-0101","(212) 555-0199")));
+        for(String column:List.of("BDATE","BRTH_DATE"))
+            assertEquals("DOB",type(column,List.of("1980-02-11","1975-07-30","1990-12-01")));
+        assertNull(type("candidate_update_flag",List.of("A","B","C")),"An unrelated date-like substring must not become a date of birth");
+    }
+
     // ---- 9. several matching types: most specific wins, others kept ----------------------------------
 
     @Test void mostSpecificNameWinsAndAlternativesAreKept() {

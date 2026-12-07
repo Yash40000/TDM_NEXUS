@@ -107,3 +107,4 @@ scenara-root-ca.crt
 /integrations/tdm-nexus-mcp/.venv/
 /integrations/tdm-nexus-mcp/js-client/node_modules/
 **/*.egg-info/
+/target-usage-review/

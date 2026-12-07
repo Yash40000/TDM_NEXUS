@@ -14,15 +14,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ProvisioningTargetFitTest {
 
     @Test
-    void preservesNullAndTruncatesTextByUnicodeCodePoint() {
+    void preservesNullAndRejectsOverflowWithoutSilentlyChangingMaskedValues() {
         assertNull(ProvisioningService.fitValueForTarget(
                 null, "public", "customers", "display_name", Types.VARCHAR, 4, 0));
 
-        String fitted = (String) ProvisioningService.fitValueForTarget(
-                "ab\uD83D\uDE00\u00E7de", "public", "customers", "display_name", Types.VARCHAR, 4, 0);
-
-        assertEquals("ab\uD83D\uDE00\u00E7", fitted);
-        assertEquals(4, fitted.codePointCount(0, fitted.length()));
+        ApiException error = assertThrows(ApiException.class, () -> ProvisioningService.fitValueForTarget(
+                "ab\uD83D\uDE00\u00E7de", "public", "customers", "display_name", Types.VARCHAR, 4, 0));
+        assertTrue(error.getMessage().contains("public.customers.display_name"));
+        assertTrue(error.getMessage().contains("6 characters"));
+        assertTrue(!error.getMessage().contains("ab\uD83D\uDE00"));
+        assertEquals("ab\uD83D\uDE00\u00E7", ProvisioningService.fitValueForTarget(
+                "ab\uD83D\uDE00\u00E7", "public", "customers", "display_name", Types.VARCHAR, 4, 0));
     }
 
     @Test

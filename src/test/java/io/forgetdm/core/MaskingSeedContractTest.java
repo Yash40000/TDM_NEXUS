@@ -167,6 +167,7 @@ class MaskingSeedContractTest {
     private static Map<MaskFunction, SeedCase> cases() {
         Map<MaskFunction, SeedCase> cases = new EnumMap<>(MaskFunction.class);
         add(cases, MaskFunction.FIRST_NAME, "Jane", null, "PROPER");
+        add(cases, MaskFunction.MIDDLE_NAME, "Anand", null, "PROPER");
         add(cases, MaskFunction.LAST_NAME, "Doe", null, "UPPER");
         add(cases, MaskFunction.FULL_NAME, "Jane Q Doe", "FIRST MIDDLE LAST", "PROPER");
         add(cases, MaskFunction.EMAIL, "jane.doe@example.com", "NAME_SAFE", "SAFE_DOMAIN");
@@ -177,6 +178,7 @@ class MaskingSeedContractTest {
         add(cases, MaskFunction.DOB_AGE_BAND, "1987-04-12", "5", "yyyy-MM-dd");
         add(cases, MaskFunction.ADDRESS_STREET, "12 Rosewood Ave", null, "PROPER");
         add(cases, MaskFunction.ADDRESS_US, "12 Rosewood Ave, Austin, TX 73301, USA", "FULL", "PRESERVE_STATE");
+        add(cases, MaskFunction.ADDRESS_IN, "12 MG Road, Bengaluru, Karnataka 560001, India", "FULL", "SOURCE=full_address");
         add(cases, MaskFunction.CITY_STATE_ZIP, "Austin, TX 73301", "FULL", "PRESERVE_STATE");
         add(cases, MaskFunction.COMPANY, "Forge Bank", null, "PROPER");
         add(cases, MaskFunction.FORMAT_PRESERVE, "AB-1234-xy-9876", null, "AS_IS");
@@ -257,6 +259,7 @@ class MaskingSeedContractTest {
     private static MaskContext context() {
         MaskContext context = new MaskContext(7);
         context.row.put("type_ind", "P");
+        context.row.put("full_address", "12 MG Road, Bengaluru, Karnataka 560001, India");
         context.row.put("first_name", "Jane");
         context.row.put("last_name", "Doe");
         context.masked.put("first_name", "Avery");

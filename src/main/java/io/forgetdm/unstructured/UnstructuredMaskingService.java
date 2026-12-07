@@ -596,7 +596,7 @@ public class UnstructuredMaskingService {
                 }
                 String salt = "unstructured." + rule.piiType().toLowerCase(Locale.ROOT);
                 if (("NATIONAL_ID".equalsIgnoreCase(rule.function()) && rule.param1() != null && rule.param1().startsWith("IN_"))
-                        || "LOCALE_IN".equalsIgnoreCase(rule.param2()))
+                        || "LOCALE_IN".equalsIgnoreCase(rule.param2()) || "LOCALE_IN_V2".equalsIgnoreCase(rule.param2()))
                     salt = io.forgetdm.core.mask.MaskingSemantics.canonicalSalt(rule.function(), null);
                 if (rule.param2() != null && rule.param2().toUpperCase(Locale.ROOT).startsWith("PERSON_IN_"))
                     salt = io.forgetdm.core.mask.MaskingSemantics.canonicalSalt(rule.function(), null);

@@ -1,18 +1,20 @@
 # Scenara — Intelligent Test Data & Automation
 
 Current project repository: [Yash40000/TDM_NEXUS](https://github.com/Yash40000/TDM_NEXUS).
+For the **latest code**, download [main.zip](https://github.com/Yash40000/TDM_NEXUS/archive/refs/heads/main.zip) while signed in with repository access. Build the backend and frontend on the destination laptop; this source archive does not contain local credentials, installed dependencies or a current database backup. Packaged Releases below may be older than `main`.
 Download the [complete Nexus source + runnable banking demo ZIP from Releases](https://github.com/Yash40000/TDM_NEXUS/releases/latest). See [what the complete download contains and how to start it](docs/COMPLETE_BANKING_DOWNLOAD.md). Repository access is required because this repository is private.
 For another Windows laptop, use Git LFS and the [portable workspace migration guide](docs/enterprise/PORTABLE_WORKSPACE_MIGRATION.md). A source ZIP alone does not restore saved architectures, flows or local demo databases; the encrypted state bundle also needs its separately transferred recovery key.
 
 ## Latest updates
 
+- Company-name normalization: COMPANY rules now have an opt-in **Normalize common company suffixes** switch (`Ltd/Limited`, `Pvt Ltd/Private Limited`, `Inc/Incorporated`, etc.). Existing mappings remain unchanged unless enabled. Expanded Indian-name/company catalogues, optional connection schema scope, persistent terminal scan summaries, richer PII review workbooks and strict target text-length checks are included. See [client answers](docs/enterprise/TDM_PORTAL_CLIENT_ANSWERS.md) and [engineering verification](docs/enterprise/TDM_PORTAL_USAGE_REVIEW_2026-12-06.md).
 - [Portable banking demo](demo/banking-lab/README.md): separate Meridian Bank and Nexus engine workbench, H2 source/QA data, seven generation/masking/hybrid journeys and just-in-time fixtures for API payloads and UI transactions. Includes a full-platform connector installer; the offline demo does not require the main platform database.
 - [Continuous masked CDC sync](docs/enterprise/CDC_CONTINUOUS_MASKED_SYNC.md): PostgreSQL-to-PostgreSQL and the limited Oracle-to-Oracle route, with setup requirements, recovery behavior and validation limits.
 - [PII Excel review](docs/enterprise/PII_OFFLINE_REVIEW.md): export findings for review and import reviewed decisions with validation.
 - [Value-based PII discovery](docs/enterprise/DISCOVERY_VALUE_ONLY_AFTER_FIXES.md): detection improvements and evidence boundaries.
 - [Unique and keyed generation](docs/enterprise/SYNTHETIC_UNIQUE_AND_KEYED_VALUES.md) and [test-only masking templates](docs/enterprise/TEST_ONLY_MASKING_SCRIPT_TEMPLATES.md).
 
-Build and restart the backend after updating; migrations V136 and V137 add discovery-review and masked-sync storage. Local credentials, build outputs and live database state are not included in the source ZIP. SSO remains planned, not implemented.
+Build and restart the backend after updating; migrations V136 and V137 add discovery-review and masked-sync storage, and V138 adds schema scope and terminal scan history. Rebuild the frontend for the new controls. Text overflow now fails with a target-column diagnostic instead of silently truncating masked output. Local credentials, build outputs and live database state are not included in the source ZIP. SSO remains planned, not implemented.
 
 ## Technical specification and client onboarding
 

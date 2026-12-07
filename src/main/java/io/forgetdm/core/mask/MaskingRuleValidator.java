@@ -27,9 +27,14 @@ public final class MaskingRuleValidator {
             case FIRST_NAME, MIDDLE_NAME, LAST_NAME -> {
                 optionalCase(param1, fn.name() + " param1");
                 if (IndianPersonNameMask.configured(param2)) IndianPersonNameMask.options(param2);
-                else if (!"LOCALE_IN".equalsIgnoreCase(param2)) optionalCase(param2, fn.name() + " param2");
+                else if (!"LOCALE_IN".equalsIgnoreCase(param2) && !"LOCALE_IN_V2".equalsIgnoreCase(param2)) optionalCase(param2, fn.name() + " param2");
             }
-            case COMPANY, ADDRESS_STREET, FORMAT_PRESERVE -> {
+            case COMPANY -> {
+                var options = CompanyNameNormalization.options(param1);
+                if (!"CATALOG_V2".equalsIgnoreCase(options.catalogue())) optionalCase(options.catalogue(), "COMPANY param1");
+                optionalCase(param2, "COMPANY param2");
+            }
+            case ADDRESS_STREET, FORMAT_PRESERVE -> {
                 optionalCase(param1, fn.name() + " param1");
                 optionalCase(param2, fn.name() + " param2");
             }
@@ -39,7 +44,7 @@ public final class MaskingRuleValidator {
                         "LAST MIDDLE FIRST", "LAST MID FIRST", "LAST, FIRST",
                         "LAST, FIRST MIDDLE", "FIRST, LAST"));
                 if (IndianPersonNameMask.configured(param2)) IndianPersonNameMask.options(param2);
-                else if (!"LOCALE_IN".equalsIgnoreCase(param2)) optionalCase(param2, "FULL_NAME param2");
+                else if (!"LOCALE_IN".equalsIgnoreCase(param2) && !"LOCALE_IN_V2".equalsIgnoreCase(param2)) optionalCase(param2, "FULL_NAME param2");
             }
             case EMAIL -> {
                 if (param1 != null && !param1.toLowerCase(Locale.ROOT).endsWith(".txt")) {

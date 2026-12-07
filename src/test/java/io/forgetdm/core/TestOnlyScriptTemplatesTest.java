@@ -24,9 +24,9 @@ class TestOnlyScriptTemplatesTest {
         return engine.mask(MaskFunction.SCRIPT, "test", value, "template", offset, new MaskContext(index));
     }
     @Test void templatesHaveDistinctInvalidIdentifiersAndDisjointOffsets() throws Exception {
-        for (String name : new String[]{"pan-invalid-test-token", "phone-in-test-token"}) {
+        for (String name : new String[]{"pan-invalid-test-token", "phone-in-test-token", "aadhaar-invalid-test-token"}) {
             String code = source(name);
-            String pattern = name.startsWith("pan") ? "[A-Z]{5}[0-9]{5}" : "T[0-9]{9}";
+            String pattern = name.startsWith("pan") ? "[A-Z]{5}[0-9]{5}" : name.startsWith("aadhaar") ? "T[0-9]{11}" : "T[0-9]{9}";
             var seen = new HashSet<String>();
             for (int i = 1; i <= 1000; i++) {
                 String a = run(code, "fictional-source", i, "0");
@@ -40,12 +40,12 @@ class TestOnlyScriptTemplatesTest {
         }
     }
     @Test void invalidOffsetsAndExhaustedRangesFailInsteadOfWrapping() throws Exception {
-        for (String name : new String[]{"pan-invalid-test-token", "phone-in-test-token"}) {
+        for (String name : new String[]{"pan-invalid-test-token", "phone-in-test-token", "aadhaar-invalid-test-token"}) {
             String code = source(name);
             for (String offset : new String[]{"-1", "1.5", "abc"})
                 assertThrows(RuntimeException.class, () -> run(code, "sample", 1, offset));
             assertThrows(RuntimeException.class, () -> run(code, "sample", 0, "0"));
-            long capacity = name.startsWith("pan") ? 1188137600000L : 1000000000L;
+            long capacity = name.startsWith("pan") ? 1188137600000L : name.startsWith("aadhaar") ? 100000000000L : 1000000000L;
             assertNotNull(run(code, "sample", 1, Long.toString(capacity - 1)));
             assertThrows(RuntimeException.class, () -> run(code, "sample", 2, Long.toString(capacity - 1)));
         }

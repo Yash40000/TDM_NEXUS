@@ -116,6 +116,10 @@ public class DbMaskPushdown {
     /** The seedlist a single-pick generator draws from, or null if this mask isn't a pushdownable generator. */
     public String seedlistFor(MaskFunction fn, String p1, String p2) {
         if (fn == null) return null;
+        // Locale/person identity and versioned dictionaries require the Java engine. Never silently
+        // optimize them into a default global dictionary with different deterministic mappings.
+        if ((fn == MaskFunction.FIRST_NAME || fn == MaskFunction.LAST_NAME || fn == MaskFunction.COMPANY)
+                && ((p1 != null && !p1.isBlank()) || (p2 != null && !p2.isBlank()))) return null;
         return switch (fn) {
             case FIRST_NAME -> caseMode(p1, p2) == null ? "first_names.txt" : null;
             case LAST_NAME  -> caseMode(p1, p2) == null ? "last_names.txt"  : null;

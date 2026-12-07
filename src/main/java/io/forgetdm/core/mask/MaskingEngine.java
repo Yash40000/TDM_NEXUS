@@ -135,7 +135,12 @@ public class MaskingEngine {
             case FIRST_NAME: return applyCase(pickName("first_names.txt", salt, value, param2), caseMode(param1, param2));
             case MIDDLE_NAME: return applyCase(pickName("first_names.txt", salt, value, param2), caseMode(param1, param2));
             case LAST_NAME:  return applyCase(pickName("last_names.txt", salt, value, param2), caseMode(param1, param2));
-            case COMPANY:    return applyCase(pick("companies.txt", salt, value), caseMode(param1, param2));
+            case COMPANY: {
+                var options = CompanyNameNormalization.options(param1);
+                String source = options.normalize() ? CompanyNameNormalization.canonical(value) : value;
+                return applyCase("CATALOG_V2".equalsIgnoreCase(options.catalogue())
+                        ? expandedCompany(salt, source) : pick("companies.txt", salt, source), caseMode(options.catalogue(), param2));
+            }
             case FULL_NAME:  return fullName(salt, value, param1, param2, ctx);
             case EMAIL:      return email(salt, value, param1, param2, ctx);
             case PHONE:      return phone(salt, value, param1, param2);
@@ -403,12 +408,22 @@ public class MaskingEngine {
         };
     }
 
+    private String expandedCompany(String salt, String value) {
+        List<String> names = io.forgetdm.core.synth.ExpandedIdentityCatalog.companyNames();
+        return names.get(Determinism.pick(secret, salt + "|COMPANY_V2", normalize(value), names.size()));
+    }
     private String pick(String seedlist, String salt, String value) {
         List<String> list = substitutionList(seedlist);
         return list.get(Determinism.pick(secret, salt + "|" + seedlist, normalize(value), list.size()));
     }
 
     private String pickName(String seedlist, String salt, String value, String localeOption) {
+        if ("LOCALE_IN_V2".equalsIgnoreCase(localeOption)) {
+            List<String> names = "last_names.txt".equals(seedlist)
+                    ? io.forgetdm.core.synth.ExpandedIdentityCatalog.indianLastNames()
+                    : io.forgetdm.core.synth.ExpandedIdentityCatalog.indianFirstNames();
+            return names.get(Determinism.pick(secret, salt + "|" + seedlist + "|IN_V2", normalize(value), names.size()));
+        }
         if (!"LOCALE_IN".equalsIgnoreCase(localeOption)) return pick(seedlist, salt, value);
         List<String> names = "last_names.txt".equals(seedlist)
                 ? io.forgetdm.core.synth.SyntheticNameCatalog.lastNames("IN")

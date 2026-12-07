@@ -22,6 +22,8 @@ import java.util.concurrent.ExecutorService;
 public class DiscoveryJobService {
     private static final int MAX_JOBS = 80;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private DiscoveryRunHistory history;
     private final DiscoveryService discovery;
     private final ExecutorService executor;
     private final AuditService audit;
@@ -69,7 +71,7 @@ public class DiscoveryJobService {
             throw e;
         }
         DiscoveryJob job = new DiscoveryJob(
-                "disc-" + UUID.randomUUID().toString().substring(0, 8),
+                "disc-" + UUID.randomUUID().toString(),
                 dataSourceId,
                 blankNull(schemaName),
                 selectedTypes == null ? Set.of() : Set.copyOf(selectedTypes),
@@ -93,19 +95,22 @@ public class DiscoveryJobService {
 
     public JobSnapshot get(String jobId) {
         DiscoveryJob job = jobs.get(jobId);
+        if (job == null && history != null) return history.find(jobId)
+                .orElseThrow(() -> ApiException.notFound("Discovery job not found: " + jobId));
         if (job == null || !canSee(job)) throw ApiException.notFound("Discovery job not found: " + jobId);
         return job.snapshot();
     }
 
     public List<JobSnapshot> list(Long dataSourceId, String schemaName) {
         String schema = blankNull(schemaName);
-        return jobs.values().stream()
-                .filter(this::canSee)
-                .filter(j -> dataSourceId == null || dataSourceId.equals(j.dataSourceId))
-                .filter(j -> schema == null || eq(schema, j.requestedSchemaName) || eq(schema, j.schemaName))
-                .sorted(Comparator.comparing((DiscoveryJob j) -> j.startedAt).reversed())
+        Map<String, JobSnapshot> all = new LinkedHashMap<>();
+        if (history != null) history.list(dataSourceId, schema).forEach(s -> all.put(s.jobId(), s));
+        jobs.values().stream().filter(this::canSee).map(DiscoveryJob::snapshot).forEach(s -> all.put(s.jobId(), s));
+        return all.values().stream()
+                .filter(j -> dataSourceId == null || dataSourceId.equals(j.dataSourceId()))
+                .filter(j -> schema == null || eq(schema, j.requestedSchemaName()) || eq(schema, j.schemaName()))
+                .sorted(Comparator.comparing(JobSnapshot::startedAt).reversed())
                 .limit(50)
-                .map(DiscoveryJob::snapshot)
                 .toList();
     }
 
@@ -149,6 +154,18 @@ public class DiscoveryJobService {
                 audit.record(job.ownerUsername, "DISCOVERY_JOB_FAILED", "DISCOVERY", "DISCOVERY_JOB",
                         job.jobId, job.schemaName, "FAILURE", "Discovery failed", null);
             }
+        } finally {
+            persistHistory(job);
+        }
+    }
+
+    private void persistHistory(DiscoveryJob job) {
+        if (history == null) return;
+        try { history.save(job.snapshot()); }
+        catch (Exception e) {
+            org.slf4j.LoggerFactory.getLogger(DiscoveryJobService.class).error("Could not persist discovery summary for {}", job.jobId, e);
+            audit.record(job.ownerUsername, "DISCOVERY_HISTORY_SAVE_FAILED", "DISCOVERY", "DISCOVERY_JOB", job.jobId,
+                    job.schemaName, "FAILURE", "Scan summary could not be archived", null);
         }
     }
 

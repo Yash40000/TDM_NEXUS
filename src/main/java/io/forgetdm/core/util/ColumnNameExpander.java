@@ -33,6 +33,7 @@ public final class ColumnNameExpander {
         abbr("address", "adr", "addr", "adrs", "addrs", "adress", "addres");
         abbr("street", "strt");
         abbr("birth", "brth", "brt", "bth", "brith");
+        abbr("dob", "bdate");
         abbr("date", "dt", "dte");
         abbr("phone", "ph", "phn", "phon", "tel", "tele", "telno");
         abbr("mobile", "mob", "mbl", "mobl");

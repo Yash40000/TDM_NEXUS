@@ -22,6 +22,22 @@ import static org.mockito.Mockito.when;
 class DataSourceMetadataContractTest {
 
     @Test
+    void scopedSourceBrowsesOnlyConfiguredSchemaAndRejectsOtherSchema() throws Exception {
+        Fixture fixture = fixture();
+        fixture.createCoreObjects();
+        fixture.service.get(1L).setSchemaScope("APP_A");
+        assertEquals(List.of("APP_A"), fixture.service.schemas(1L).stream().map(r -> r.get("schema")).toList());
+        assertEquals(4, fixture.service.tables(1L, null).size());
+        assertThrows(ApiException.class, () -> fixture.service.tables(1L, "APP_B"));
+        assertThrows(ApiException.class, () -> fixture.service.columns(1L, "APP_B", "customers"));
+        try (var c = DriverManager.getConnection(fixture.url, "sa", "")) {
+            assertThrows(ApiException.class, () -> fixture.service.resolveTableMetadata(1L, c, "APP_B", "customers"));
+        }
+        fixture.service.get(1L).setSchemaScope("DOES_NOT_EXIST");
+        assertThrows(ApiException.class, () -> fixture.service.schemas(1L));
+    }
+
+    @Test
     void browseAndTypedResolutionReturnCanonicalMetadataForTablesColumnsViewsAndFks() throws Exception {
         Fixture fixture = fixture();
         fixture.createCoreObjects();

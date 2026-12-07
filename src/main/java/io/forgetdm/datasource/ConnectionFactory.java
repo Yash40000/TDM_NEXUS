@@ -60,7 +60,7 @@ public class ConnectionFactory implements DisposableBean {
         try {
             Connection c = poolFor(ds).getConnection();
             try { c.setNetworkTimeout(Runnable::run, READ_TIMEOUT_SECONDS * 1000); } catch (Exception ignored) {}
-            return c;
+            return SchemaScope.attach(c, ds.getSchemaScope());
         } catch (Exception e) {
             throw ApiException.bad("Cannot connect to '" + ds.getName() + "': " + rootMessage(e));
         }
@@ -102,7 +102,7 @@ public class ConnectionFactory implements DisposableBean {
             vendorProperties(ds, readTimeout).forEach(p::setProperty);
             Connection c = DriverManager.getConnection(ds.getJdbcUrl(), p);
             try { c.setNetworkTimeout(Runnable::run, readTimeout * 1000); } catch (Exception ignored) {}
-            return c;
+            return SchemaScope.attach(c, ds.getSchemaScope());
         } catch (Exception e) {
             throw ApiException.bad("Cannot connect to '" + ds.getName() + "': " + e.getMessage());
         }

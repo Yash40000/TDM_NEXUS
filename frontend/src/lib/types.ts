@@ -1,4 +1,5 @@
 export type DataSource = {
+  schemaScope?: string | null;
   id: number;
   version: number;
   name: string;

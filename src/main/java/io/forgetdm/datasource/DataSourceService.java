@@ -118,6 +118,7 @@ public class DataSourceService {
      * @param id the row being updated, or null when creating (so a rename can keep its own name)
      */
     private void validate(DataSourceEntity ds, Long id) {
+        if (ds.getSchemaScope() != null && (ds.getSchemaScope().length() > 128 || ds.getSchemaScope().chars().anyMatch(Character::isISOControl))) throw ApiException.bad("Schema scope must be a schema name of at most 128 characters");
         String name = ds.getName() == null ? "" : ds.getName().trim();
         if (name.length() < 3 || name.length() > 120) {
             throw ApiException.bad("Connection name must be between 3 and 120 characters");
@@ -198,6 +199,7 @@ public class DataSourceService {
         if (in.getPassword() != null && !in.getPassword().isBlank()) ds.setPassword(in.getPassword());
         ds.setEnvironment(in.getEnvironment());
         ds.setTags(in.getTags());
+        if (in.isSchemaScopeProvided()) ds.setSchemaScope(in.getSchemaScope());
         validate(ds, id);                       // edits must not bypass the create-time rules (DEF-0017)
         DataSourceEntity saved = repo.save(ds);
         connections.evict(id);
@@ -504,6 +506,7 @@ public class DataSourceService {
         if (connection == null) throw ApiException.bad("Metadata connection is required");
         validateMetadataReference(schemaName, tableName, null);
         DataSourceEntity ds = get(id);
+        SchemaScope.attach(connection, ds.getSchemaScope());
         try {
             Map<String, Object> reference = resolveMetadataReference(
                     connection, ds, schemaName, tableName, null);
@@ -556,6 +559,7 @@ public class DataSourceService {
         List<Map<String, Object>> out = new ArrayList<>();
         Set<String> seen = new HashSet<>();
         try (Connection c = connections.openPooled(ds)) {
+            if (ds.getSchemaScope() != null) return List.of(Map.of("schema", resolveSchema(c, ds, ds.getSchemaScope()), "current", true));
             if (isPostgres(ds)) return postgresSchemas(c);
             if (SqlDialect.of(ds) == SqlDialect.MYSQL) return catalogSchemas(c);
             String current = schemaOf(c);
@@ -675,11 +679,14 @@ public class DataSourceService {
     }
 
     public static String schemaOf(Connection c) {
+        String scoped = SchemaScope.resolve(c, null);
+        if (scoped != null) return scoped;
         try { String s = c.getSchema(); return (s == null || s.isBlank()) ? null : s; }
         catch (Exception e) { return null; }
     }
 
     public static String normalizeSchema(Connection c, String schemaName) {
+        schemaName = SchemaScope.resolve(c, schemaName);
         if (schemaName == null || schemaName.isBlank() || "__default__".equals(schemaName)) {
             return schemaOf(c);
         }

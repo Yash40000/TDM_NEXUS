@@ -55,7 +55,8 @@ class ProvisioningTargetFitLiveTest {
                     profileId = rows.getLong(1);
                 }
                 String longName = "\uD83D\uDE00".repeat(121);
-                Object fittedName = fit(longName, fixture, shapes.get("display_name"), "display_name");
+                assertThrows(ApiException.class, () -> fit(longName, fixture, shapes.get("display_name"), "display_name"));
+                Object fittedName = fit("\uD83D\uDE00".repeat(120), fixture, shapes.get("display_name"), "display_name");
                 assertEquals(120, fittedName.toString().codePointCount(0, fittedName.toString().length()));
 
                 try (PreparedStatement update = connection.prepareStatement(
@@ -93,7 +94,8 @@ class ProvisioningTargetFitLiveTest {
             try {
                 Map<String, Shape> shapes = shapes(connection.getMetaData(), fixture);
                 Object id = fit("42", fixture, shapes.get("id"), "id");
-                Object text = fit("ab\uD83D\uDE00\u00E7de", fixture, shapes.get("short_text"), "short_text");
+                assertThrows(ApiException.class, () -> fit("ab\uD83D\uDE00\u00E7de", fixture, shapes.get("short_text"), "short_text"));
+                Object text = fit("ab\uD83D\uDE00\u00E7", fixture, shapes.get("short_text"), "short_text");
                 Object amount = fit("924.41", fixture, shapes.get("amount"), "amount");
                 Object active = fit("1", fixture, shapes.get("active"), "active");
                 Object date = fit("2026-07-22", fixture, shapes.get("event_date"), "event_date");

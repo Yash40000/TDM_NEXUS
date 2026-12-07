@@ -75,6 +75,21 @@ export function ParamControl({
   size?: 'xs' | 'sm';
 }) {
   const label = maskParamLabel(functionName, index);
+  if (functionName === 'COMPANY' && index === 1) {
+    const [catalogue, ...settings] = value.split(';');
+    const normalize = settings.some(setting => setting.trim().toUpperCase() === 'NORMALIZE=LEGAL_V1');
+    const update = (nextCatalogue: string, enabled: boolean) => onChange(enabled ? `${nextCatalogue || 'LEGACY'};NORMALIZE=LEGAL_V1` : nextCatalogue);
+    return <Stack gap="xs"><Select size={size} label="Company catalogue" clearable searchable value={catalogue === 'LEGACY' ? null : catalogue || null}
+      placeholder="Original catalogue (keeps existing mappings)"
+      data={[{ value: 'CATALOG_V2', label: 'Expanded fictional companies · version 2' }, ...['PROPER', 'UPPER', 'LOWER', 'AS_IS']]}
+      description="Opt in for more variety. Repeated source values stay consistent; distinct sources can still collide. Changing catalogue changes mappings."
+      onChange={next => update(next || '', normalize)} />
+      <Switch label="Normalize common company suffixes" checked={normalize}
+        onChange={event => update(catalogue === 'LEGACY' ? '' : catalogue, event.currentTarget.checked)} />
+      <Text size="xs" c="dimmed">When enabled, “Capgemini LTD” and “Capgemini Limited” use the same input identity. Also handles Pvt/Private Ltd, Inc/Incorporated, Corp/Corporation and dotted LLC/LLP, with spacing and Unicode normalization.</Text>
+      {normalize && <Text size="xs" c="orange">Legal forms are retained: Ltd and LLP remain different. This does not match typos, aliases or subsidiaries, or guarantee unique replacements. Enable the same option, catalogue and seed in every related rule; existing mappings can change.</Text>}
+    </Stack>;
+  }
   if (functionName === 'ADDRESS_IN' && index === 1) {
     return <Select size={size} label="Address component" placeholder="Choose the part stored in this column" searchable allowDeselect={false}
       data={indianAddressParts} value={value || 'FULL'} onChange={part => onChange(part || 'FULL')}
@@ -88,12 +103,13 @@ export function ParamControl({
       ? `${nextMode};KEY=${key}${group ? `;GROUP=${group}` : ''}` : nextMode);
     return <Stack gap="xs"><Select size={size} searchable clearable label="Name locale / output case" value={mode || null}
       data={[{ value: 'PERSON_IN_HI', label: 'Hindi · shared person identity' }, { value: 'PERSON_IN_LATIN', label: 'Latin companion · shared person identity' },
-        { value: 'LOCALE_IN', label: 'Indian Latin names · source-value mapping' }, ...['PROPER', 'UPPER', 'LOWER', 'AS_IS']]}
+        { value: 'LOCALE_IN', label: 'Indian Latin names · original catalogue' }, { value: 'LOCALE_IN_V2', label: 'Indian Latin names · expanded version 2' }, ...['PROPER', 'UPPER', 'LOWER', 'AS_IS']]}
       onChange={next => setPerson(next || '', settings.KEY || '', settings.GROUP || '')} />
       {mode.startsWith('PERSON_IN_') && <><Autocomplete size={size} label="Shared person identity column" value={settings.KEY || ''} data={columns || []}
         onChange={key => setPerson(mode, key, settings.GROUP || '')} />
         <TextInput size={size} label="Person group (optional)" value={settings.GROUP || ''} onChange={event => setPerson(mode, settings.KEY || '', event.currentTarget.value)} />
         <Text size="xs" c="dimmed">Hindi and Latin companion names use paired fictional spellings. Share the same identity, group and seed across tables. This does not transliterate arbitrary source names or guarantee unique names.</Text></>}
+      {mode === 'LOCALE_IN_V2' && <Text size="xs" c="dimmed">Expanded fictional combinations include compound given names and surnames. Opting in changes mappings; this is not a uniqueness guarantee. Check destination lengths before loading.</Text>}
     </Stack>;
   }
   if (functionName === 'NATIONAL_ID' && index === 2) {
@@ -730,7 +746,11 @@ export function PreviewResult({ original, masked }: { original?: string | null; 
     <div className="masking-preview-result">
       <div style={{ minWidth: 0 }}><Text size="xs" fw={700}>Original</Text><code style={{ display: 'block', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{display(original)}</code></div>
       <IconArrowRight size={18} />
-      <div style={{ minWidth: 0 }}><Text size="xs" fw={700}>Masked</Text><code className="is-masked" style={{ display: 'block', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{display(masked)}</code></div>
+      <div style={{ minWidth: 0 }}><Text size="xs" fw={700}>Masked</Text><code className="is-masked" style={{ display: 'block', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{display(masked)}</code>
+        {typeof original === 'string' && typeof masked === 'string' && <Text size="xs" c={Array.from(original).length === Array.from(masked).length ? 'dimmed' : 'orange'}>
+          Characters: {Array.from(original).length} → {Array.from(masked).length}. {Array.from(original).length !== Array.from(masked).length ? 'Length changed; check target capacity. No silent truncation is applied by this preview.' : 'Character length preserved.'} Database byte limits can differ.
+        </Text>}
+      </div>
     </div>
   );
 }

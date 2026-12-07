@@ -47,6 +47,7 @@ export function ReviewWorkbook({ source, schema, ids, onApplied }: {
     <Modal opened={opened} onClose={() => { if (!busy) setOpened(false); }} title="Review findings in Excel" size="xl" closeOnClickOutside={!busy} closeOnEscape={!busy}>
       <Stack gap="sm">
         <Text size="sm">Download the currently filtered findings, review with your team, then upload the edited XLSX. Source samples are excluded.</Text>
+        <Text size="sm" c="dimmed">Includes datatype, declared size and a read-only inventory of all current columns in the selected tables. “Not classified” means no finding exists, not proof that a column is safe. Mark missing findings in online column review before exporting them for review.</Text>
         <Group><Button variant="light" onClick={() => void download()} disabled={busy || !ids.length || ids.length > 5000}>Download {ids.length} findings (.xlsx)</Button><Text size="xs" c="dimmed">Up to 5,000 findings</Text></Group>
         <Text size="sm">Edit Decision, Reviewed PII type, and Reviewer comment. PII approves; NOT_PII rejects; REVIEW leaves it unresolved. KEEP makes no change. Structured-column decisions cover all nested fields; edit individual paths online.</Text>
         <FileInput label="Upload reviewed workbook" description="Use the exported .xlsx, at most 2 MB. CSV reports cannot be imported here." accept=".xlsx" value={file} disabled={busy} onChange={next => { setFile(next); setPreview(null); setError(''); setDone(''); }} clearable />

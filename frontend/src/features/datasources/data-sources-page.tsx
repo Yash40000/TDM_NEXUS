@@ -70,6 +70,7 @@ import { useMainframeConnections } from '@/features/mainframe/hooks';
 import { dataSourceSchemasPath, useDataSources, useDb2ZosLoadProfiles, useNativeLoaders } from './hooks';
 
 type Draft = {
+  schemaScope: string;
   version: number | null;
   name: string;
   kind: string;
@@ -152,6 +153,7 @@ const ENGINE_CATALOG: Array<{ value: string; label: string; family: string; desc
 const ROLE_OPTIONS = ['SOURCE', 'TARGET', 'BOTH'].map((role) => ({ value: role, label: role }));
 
 const EMPTY_DRAFT: Draft = {
+  schemaScope: '',
   version: null,
   name: '',
   kind: 'POSTGRES',
@@ -718,6 +720,9 @@ export function DataSourcesPage() {
                     spellCheck={false}
                   />
                 </Group>
+                <TextInput label="Schema scope (optional)" placeholder="Blank: keep all accessible schemas"
+                  description="Limits managed schema selection. For strict isolation, also restrict the database user's grants; custom SQL uses those grants."
+                  value={draft.schemaScope} disabled={!canManage} onChange={event => updateDraft({ schemaScope: event.currentTarget.value })} />
                 <Textarea
                   label="JDBC URL"
                   autosize
@@ -1443,6 +1448,7 @@ function NativeLoaderCard({ loader, onConfigure }: { loader: NativeLoaderStatus;
 
 function payloadFromDraft(draft: Draft) {
   return {
+    schemaScope: emptyToNull(draft.schemaScope),
     version: draft.version,
     name: draft.name.trim(),
     kind: draft.kind.trim() || 'GENERIC',
@@ -1457,6 +1463,7 @@ function payloadFromDraft(draft: Draft) {
 
 function draftFromDataSource(source: DataSource): Draft {
   return {
+    schemaScope: source.schemaScope || '',
     version: source.version,
     name: source.name || '',
     kind: source.kind || 'GENERIC',

@@ -226,7 +226,7 @@ export const MASK_PARAM_META: Record<string, Array<string | null>> = {
   PHONE: ['Phone mode', 'Phone handling'],
   SSN: ['SSN mode', 'SSN format'],
   CREDIT_CARD: ['Card mode', 'Card format'],
-  COMPANY: [null, 'Output case'],
+  COMPANY: ['Company catalogue', 'Output case'],
   ADDRESS_STREET: [null, 'Output case'],
   ADDRESS_US: ['Address part', 'Address options'],
   ADDRESS_IN: ['Indian address part', 'Indian address options'],
